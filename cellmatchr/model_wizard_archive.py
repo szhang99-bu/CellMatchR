@@ -23,6 +23,7 @@ def capture(folder, comparison, chosen, signature, model_identity):
     cards = []
     for index, item in enumerate(comparison["results"], 1):
         card = {"name": item["name"]}
+        card.update({key: item[key] for key in ("model", "preprocessing") if key in item})
         if item.get("overlay"):
             card.update(count=item["count"], overlay=f"model-{index}.png",
                         labels=f"model-{index}-labels.tif", raw="raw.tif")

@@ -10,9 +10,14 @@ from tkinter import filedialog, scrolledtext, ttk
 
 from PIL import Image, ImageTk
 
+from .config import PREPROCESS_LABELS, per_channel_model_enabled
 from .model_download import (DOWNLOADS_TITLE, built_in_model_id, model_choice_label,
                              model_is_downloaded, model_stage)
-from .model_wizard_compute import crop_box, display_image, patch_pixels, write_json
+from .model_wizard_compute import crop_box, display_image, patch_pixels, preprocessing_choices, write_json
+
+
+# Set only after a manual comparison. Keys are (signal type, displayed model name).
+SUGGESTED_PREPROCESSING = {}
 
 
 def open_model_downloads(parent, models, track_process):
@@ -175,27 +180,29 @@ def open_model_downloads(parent, models, track_process):
 
 
 class ModelWizard:
-    def __init__(self, root, config, models, defaults, apply_model, open_filters, track_process,
-                 saved=None, can_reuse=False):
+    def __init__(self, root, config, models, defaults, apply_model, track_process, saved=None):
         self.config = config
         self.models = models
         self.selected = list(defaults)
         self.apply_model = apply_model
-        self.open_filters = open_filters
         self.track_process = track_process
         self.preview = None
         self.center = None
         self.box = None
         self.process = None
         self.job = None
-        self.chosen_model = None
-        self.applied_model = None
         self.model_stage = ("", "")
-        self.can_use_filters = False
         self.stop_requested = False
         self.closing = False
         self.applying = False
         self.images = {}
+        self._result_tiles = {}
+        self._selected_result = None
+        self._selected_tile = None
+        self._mask_holds = set()
+        self._mask_release_job = None
+        self._mask_focus_job = None
+        self._fullscreen_button = None
         self._patch_redraw_job = None
         self._rendered_canvas_sizes = None
         self._overview_preview = (None, None)
@@ -205,13 +212,19 @@ class ModelWizard:
 
         self.window = tk.Toplevel(root)
         self.window.title("Model Selection Wizard")
-        self.window.transient(root)
+        # Aqua transient windows cannot enter a full-screen Space.
+        if sys.platform != "darwin":
+            self.window.transient(root)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
-        self.window.geometry(f"{min(1140, root.winfo_screenwidth() - 65)}x"
-                             f"{min(810, root.winfo_screenheight() - 100)}")
+        self.window.geometry(f"{min(1420, root.winfo_screenwidth() - 65)}x"
+                             f"{min(880, root.winfo_screenheight() - 100)}")
         self.window.columnconfigure(0, weight=1)
         self.window.rowconfigure(1, weight=1)
-        self.window.bind("<Escape>", lambda _event: self.close())
+        self.window.bind("<Escape>", self._escape)
+        for key in ("h", "H"):
+            self.window.bind(f"<KeyPress-{key}>", self._hold_masks_with_key)
+            self.window.bind(f"<KeyRelease-{key}>", self._release_masks_with_key)
+        self.window.bind("<FocusOut>", self._check_mask_focus)
 
         self.heading = ttk.Label(self.window, text="Choose a patch", font=("TkDefaultFont", 16, "bold"))
         self.heading.grid(row=0, column=0, sticky="w", padx=18, pady=(14, 7))
@@ -228,9 +241,8 @@ class ModelWizard:
         self.primary.grid(row=2, column=2, sticky="e", padx=(8, 0))
         self.close_button = ttk.Button(self.footer, text="Close", command=self.close)
         self.close_button.grid(row=2, column=1, sticky="e")
-        self.download_button = ttk.Button(self.footer, text=f"{DOWNLOADS_TITLE}…",
-                                          command=self._open_downloads)
-        self.download_button.grid(row=2, column=0, sticky="w")
+        self.change_button = ttk.Button(self.footer, text="Change channel, patch, or models",
+                                        command=self._change_comparison)
         self.window.grab_set()
 
         if saved:
@@ -238,9 +250,6 @@ class ModelWizard:
             self.job = saved["folder"]
             self.box = saved["box"]
             self.result_models = saved["models"]
-            self.chosen_model = saved["chosen"]
-            self.applied_model = saved["chosen"] if can_reuse else None
-            self.can_use_filters = can_reuse
             self.channel = tk.StringVar(self.window, value=str(saved["channel"]))
             self.size = tk.StringVar(self.window, value="1024")
             self.progress.grid_remove()
@@ -249,9 +258,13 @@ class ModelWizard:
         else:
             self._prepare()
 
-    def _open_downloads(self):
-        if self.process is None:
-            open_model_downloads(self.window, self.models, self.track_process)
+    def _change_comparison(self):
+        self.change_button.grid_remove()
+        self.primary.configure(text="Compare models", command=self._compare, state="disabled")
+        if "channels" in self.preview:
+            self._show_picker()
+        else:
+            self._prepare()
 
     def _prepare(self):
         if self.applying:
@@ -279,7 +292,6 @@ class ModelWizard:
                 [sys.executable, "-u", "-m", "cellmatchr.model_wizard_compute", action, str(settings)],
                 cwd=Path(__file__).resolve().parents[1], stdout=stream, stderr=subprocess.STDOUT)
         self.track_process(self.process, "Model Selection Wizard")
-        self.download_button.configure(state="disabled")
         self.window.after(120, self._poll, action, log)
 
     def _poll(self, action, log):
@@ -287,10 +299,13 @@ class ModelWizard:
         data = json.loads(progress.read_text(encoding="utf-8")) if progress.exists() else None
         if action == "compare" and data:
             count = len(data["results"])
+            partial = data.get("current_results")
+            if partial and Path(partial).is_file():
+                count += len(json.loads(Path(partial).read_text(encoding="utf-8")))
             self.progress.configure(value=count)
             current = data["current"]
             if current:
-                info = f"Comparing {count + 1} of {data['total']} · {current}"
+                info = f"{count} of {data['total']} previews finished · {current}"
                 detail = model_stage(data["current_log"]) if data.get("current_log") else ""
                 if detail:
                     self.model_stage = (current, detail)
@@ -299,14 +314,13 @@ class ModelWizard:
                 if detail:
                     info += f"\n{detail}"
                 if self.stop_requested:
-                    info += " · Stopping after this model"
+                    info += " · Stopping after this preview"
                 self.status.configure(text=info)
         exit_code = self.process.poll()
         if exit_code is None:
             self.window.after(350, self._poll, action, log)
             return
         self.process = None
-        self.download_button.configure(state="normal")
         if self.closing:
             self.close()
             return
@@ -358,6 +372,11 @@ class ModelWizard:
     def _clear(self):
         self._cancel_patch_redraw()
         self._rendered_canvas_sizes = None
+        self._cancel_mask_timers()
+        self._mask_holds.clear()
+        self._result_tiles.clear()
+        self._selected_result = self._selected_tile = None
+        self._fullscreen_button = None
         for child in self.body.winfo_children():
             child.destroy()
         self.images.clear()
@@ -370,13 +389,21 @@ class ModelWizard:
         self.heading.configure(text="Choose a patch")
         ttk.Label(self.body, text=self.preview["sample"], font=("TkDefaultFont", 11, "bold"),
                   wraplength=890).pack(anchor="w")
-        ttk.Label(self.body, text="Click where you can see several cells. Include some dim cells or uneven background.").pack(
+        ttk.Label(self.body, text="Compare one channel at a time. Pick a patch with clear cells and some dim cells.").pack(
             anchor="w", pady=(2, 6))
 
         channels = self.preview["channels"]
+        requested = [part.strip() for part in self.config.get("seg_channels", "").split(",") if part.strip()]
+        separate = per_channel_model_enabled(self.config, requested)
+        if separate:
+            channels = {channel: channels[channel] for channel in requested if channel in channels}
+            if not channels:
+                self.primary.configure(state="disabled")
+                self._show_error("None of the selected channels are available in the first image.")
+                return
         if not hasattr(self, "channel"):
-            requested = [part.strip() for part in self.config.get("seg_channels", "").split(",")]
-            first = next((part for part in requested if part in channels), next(iter(channels)))
+            assigned = (self.config.get("seg_per_channel_models") or {}) if separate else {}
+            first = next((part for part in requested if part in channels and part not in assigned), next(iter(channels)))
             self.channel = tk.StringVar(self.window, value=first)
             self.size = tk.StringVar(self.window, value="1024")
         elif self.channel.get() not in channels:
@@ -544,8 +571,8 @@ class ModelWizard:
         self._update_compare_button()
 
     def _update_compare_button(self):
-        self.primary.configure(state="normal" if self.box and len(self.selected) >= 2 and
-                               self.process is None else "disabled")
+        self.primary.configure(text="Compare previews" if len(self.selected) == 1 else "Compare models",
+                               state="normal" if self.box and self.selected and self.process is None else "disabled")
 
     def _add_model(self):
         name = self._additional_models.get(self.add_choice.get())
@@ -561,146 +588,361 @@ class ModelWizard:
             self._refresh_models()
 
     def _compare(self):
-        if self.process or self.box is None or len(self.selected) < 2:
-            return
-        downloads = getattr(self.window, "_cellmatchr_download_window", None)
-        if getattr(downloads, "_download_active", False):
-            self.status.configure(text="Wait for the model download to finish before comparing.")
+        if self.process or self.box is None or not self.selected:
             return
         try:
             job = Path(mkdtemp(prefix="comparison-", dir=self.scratch))
             settings = job / "settings.json"
+            models = [(name, self.models[name]) for name in self.selected]
+            brightfield = self.preview["brightfield"]
             write_json(settings, {"config": self.config, "source": self._source(), "box": self.box,
-                                  "brightfield": self.preview["brightfield"],
-                                  "models": [(name, self.models[name]) for name in self.selected]})
+                                  "brightfield": brightfield, "models": models,
+                                  "compare_preprocessing": True})
             self._start("compare", settings)
         except (OSError, ValueError) as exc:
             self._show_error(f"Could not start the comparison. {exc}")
             return
         self.stop_requested = False
-        self.chosen_model = None
-        self.applied_model = None
-        self.can_use_filters = False
-        self.result_models = {name: self.models[name] for name in self.selected}
+        self.result_models = dict(models)
         self._set_picker_enabled(False)
         self.primary.configure(state="disabled")
-        self.close_button.configure(text="Stop after current model")
-        self.status.configure(text=f"Preparing {len(self.selected)} model previews…")
-        self.progress.configure(mode="determinate", maximum=len(self.selected), value=0)
+        self.close_button.configure(text="Stop after current preview")
+        self.status.configure(text="Preparing the preprocessing comparisons…")
+        total = sum(len(preprocessing_choices(settings, brightfield)) for _, settings in models)
+        self.progress.configure(mode="determinate", maximum=total, value=0)
         self.progress.grid()
 
-    def _show_results(self, results, zoom=None):
-        if self.applying:
-            return
+    def _show_results(self, results):
         self.comparison_results = results
+        self.result_models.update({item["name"]: item["settings"] for item in results if "settings" in item})
+        rows = {}
+        for result in results:
+            model = result.get("model", result["name"])
+            settings = self.result_models[result["name"]]
+            key = ("seg_microsam2_preprocess_mode" if settings.get("seg_backend") == "microsam2"
+                   else "seg_preprocess_mode")
+            method = result.get("preprocessing") or settings.get(key) or ""
+            rows.setdefault(model, {})[method] = result
+        available = dict.fromkeys(method for row in rows.values() for method in row)
+        methods = ["native"] + [method for method in PREPROCESS_LABELS if method != "native" and method in available]
+        methods.extend(method for method in available if method not in methods)
+
         self._clear()
         self.heading.configure(text=f"Compare predictions · Channel {self.channel.get()}")
-        ttk.Label(self.body, text="Look for missed cells first. Click a preview, then choose Use selected model.").pack(
-            anchor="w", pady=(1, 8))
-        # The same zoom window is applied to every model and the original image.
-        controls = ttk.Frame(self.body)
-        controls.pack(fill="x", pady=(0, 8))
-        ttk.Button(controls, text="Full patch", command=lambda: self._show_results(results)).pack(side="left")
-        patch_side = self.box[2] - self.box[0]
-        center_crop = crop_box(patch_side // 2, patch_side // 2, patch_side // 2, patch_side, patch_side)
-        ttk.Button(controls, text="2× center", command=lambda: self._show_results(results, center_crop)).pack(
-            side="left", padx=6)
-        ttk.Label(controls, text="Click the original image to zoom on a specific area.").pack(side="left", padx=6)
-        canvas = tk.Canvas(self.body, highlightthickness=0, background=self.window.cget("background"))
-        canvas.pack(fill="both", expand=True)
-        scroll_x = ttk.Scrollbar(self.body, orient="horizontal", command=canvas.xview)
-        scroll_x.pack(fill="x")
-        canvas.configure(xscrollcommand=scroll_x.set)
-        strip = ttk.Frame(canvas)
-        canvas.create_window(0, 0, window=strip, anchor="nw")
-        strip.bind("<Configure>", lambda event: canvas.configure(scrollregion=(0, 0, event.width, event.height)))
-        display = [("Original patch", self.job / "original.png", "Source", None)]
-        for result in results:
-            overlay = result.get("overlay")
-            note = f"{result['count']} proposals" if overlay else result["error"]
-            display.append((result["name"], overlay, note, result))
-        side = max(130, min(255, (self.window.winfo_width() - 46) // 5 - 18))
-        selected = {}
-        for i, (name, overlay, note, result) in enumerate(display):
-            card = ttk.Frame(strip, padding=(0, 0, 10, 0))
-            card.grid(row=0, column=i, sticky="n", pady=4)
-            tk.Label(card, text=name, height=2, anchor="sw", justify="left", wraplength=side,
-                     font=("TkDefaultFont", 10, "bold")).pack(anchor="w")
-            if overlay:
-                with Image.open(overlay) as image:
-                    region = image.crop(zoom) if zoom else image
-                    thumb = region.resize((side, side), Image.Resampling.LANCZOS)
-                    photo = ImageTk.PhotoImage(thumb, master=card)
-                self.images[card] = photo
-                tile = tk.Canvas(card, width=side+8, height=side+8, highlightthickness=0,
-                                 background=self.window.cget("background"), cursor="hand2")
-                tile.create_image(4, 4, image=photo, anchor="nw")
-                tile.pack(anchor="w", pady=(4, 2))
-                if result is None:
-                    def magnify(event):
-                        left, top, right, bottom = zoom or (0, 0, patch_side, patch_side)
-                        x = left + (event.x - 4) * (right - left) / side
-                        y = top + (event.y - 4) * (bottom - top) / side
-                        self._show_results(results, crop_box(x, y, patch_side // 2, patch_side, patch_side))
-                    tile.bind("<Button-1>", magnify)
-                else:
-                    selected[name] = tile
-                    tile.bind("<Button-1>", lambda _event, item=result: self._use_model(item, selected))
-                    tile.bind("<Return>", lambda _event, item=result: self._use_model(item, selected))
-                    tile.bind("<space>", lambda _event, item=result: self._use_model(item, selected))
-                    tile.configure(takefocus=True)
-            else:
-                placeholder = tk.Canvas(card, width=side+8, height=side+8, background="#252736", highlightthickness=0)
-                placeholder.create_text(side / 2, side / 2, text="No preview generated", fill="#cdd6f4")
-                placeholder.pack(anchor="w", pady=(4, 2))
-            ttk.Label(card, text=note, wraplength=side).pack(anchor="w", pady=(3, 7))
-            if result and not overlay:
-                ttk.Button(card, text="View log", command=lambda path=result["log"]: self._show_log(path)).pack(anchor="w")
+        self.primary.configure(text="Confirm selection", command=self._apply_selection, state="disabled")
+        self.change_button.grid(row=2, column=0, sticky="w")
+        width = self.box[2] - self.box[0]
+        height = self.box[3] - self.box[1]
+        ttk.Label(self.body, text="Click a result, then confirm to apply its model and preprocessing.",
+                  font=("TkDefaultFont", 12, "bold")).pack(anchor="w")
+        ttk.Label(self.body, text=f"Each column uses a different way to prepare the same {width} × {height} "
+                  "pixel patch before segmentation. Outlines are shown on the original image.",
+                  wraplength=940).pack(anchor="w", pady=(4, 0))
+        ttk.Label(self.body, text="Suggested highlights mark methods that have worked well in practice. "
+                  "Results vary by image.", wraplength=940).pack(anchor="w", pady=(3, 10))
 
+        if rows:
+            self._zoomed = False
+            self._result_controls()
+            self._show_result_grid(rows, methods)
         successful = sum("overlay" in result for result in results)
-        self.status.configure(text=f"{successful} of {len(self.result_models)} model previews ready."
-                              + (" Scroll sideways to see more models." if len(display) > 5 else ""))
-        self.filter_button = ttk.Button(controls, text="Open Parameter Wizard", command=self._open_filters,
-                                        state="disabled")
-        self.filter_button.pack(side="right")
-        picker = self._show_picker if "channels" in self.preview else self._prepare
-        ttk.Button(controls, text="Change patch or models", command=picker).pack(side="right", padx=6)
-        self.primary.configure(text="Use selected model",
-                               command=lambda: self._apply_selection(selected))
-        self._mark_selection(selected)
+        message = (f"{successful} of {len(results)} previews ready. Scroll across for more methods "
+                   "and down for more models." if results else "The comparison stopped before any previews were ready.")
+        self.status.configure(text=message)
 
-    def _mark_selection(self, tiles):
-        for name, tile in tiles.items():
-            tile.delete("selection")
-            if self.chosen_model == name:
-                side = int(tile.cget("width"))
-                tile.create_rectangle(2, 2, side-2, side-2, width=4, outline="#39b967", tags="selection")
-        if self.chosen_model:
-            if self.chosen_model != self.applied_model:
-                message = "Click Use selected model to apply it to Step 3."
-            elif self.can_use_filters:
-                message = "Open the Parameter Wizard to reuse this patch."
-            elif self.channel.get() not in {part.strip() for part in self.config["seg_channels"].split(",")}:
-                message = f"Add channel {self.channel.get()} in Step 3 to reuse this patch."
+    def _result_controls(self):
+        controls = ttk.Frame(self.body)
+        controls.pack(fill="x", pady=(0, 9))
+        self._full_patch_button = ttk.Button(controls, text="Full patch", state="disabled",
+                                             command=lambda: self._zoom_results(False))
+        self._full_patch_button.pack(side="left")
+        self._zoom_button = ttk.Button(controls, text="2× center", command=lambda: self._zoom_results(True))
+        self._zoom_button.pack(side="left", padx=(6, 16))
+        self._hide_roi_button = ttk.Button(controls, text="Hold to hide ROIs (H)", takefocus=False)
+        self._hide_roi_button.pack(side="left")
+        self._hide_roi_button.bind("<ButtonPress-1>", lambda _event: self._hold_masks("mouse", True))
+        self._hide_roi_button.bind("<ButtonRelease-1>", lambda _event: self._hold_masks("mouse", False))
+        self._fullscreen_button = ttk.Button(controls, text="Full screen", command=self._toggle_fullscreen)
+        self._fullscreen_button.pack(side="right")
+        self._update_fullscreen_button()
+
+    def _toggle_fullscreen(self):
+        self.window.attributes("-fullscreen", not self.window.attributes("-fullscreen"))
+        self._update_fullscreen_button()
+
+    def _update_fullscreen_button(self):
+        if self._fullscreen_button is not None:
+            self._fullscreen_button.configure(text="Exit full screen" if self.window.attributes("-fullscreen")
+                                             else "Full screen")
+
+    def _escape(self, _event):
+        if self.window.attributes("-fullscreen"):
+            self._toggle_fullscreen()
+        else:
+            self.close()
+        return "break"
+
+    def _show_result_grid(self, rows, methods):
+        grid = ttk.Frame(self.body)
+        grid.pack(fill="both", expand=True)
+        grid.columnconfigure(1, weight=1)
+        grid.rowconfigure(1, weight=1)
+        label_width = 174
+        header_height = 52
+        side = max(172, min(260, (self.window.winfo_width() - label_width - 64) // 4 - 28))
+        self._result_side = side
+        self._source_side = label_width - 20
+        column_width, row_height = side + 16, side + 50
+        content_width, content_height = column_width * len(methods), row_height * len(rows)
+        background = self.window.cget("background")
+        dark = sum(self.window.winfo_rgb(background)) < 1.5 * 65535
+        model_ink, muted = ("#a9c0ff", "#b5bfca") if dark else ("#294fa0", "#516071")
+        header_color, header_ink = ("#27354a", "#dcecff") if dark else ("#e4edf8", "#153b64")
+        line, highlight = ("#667487", "#80c8bb") if dark else ("#bbc5d1", "#267868")
+        font = ("TkDefaultFont", 10, "bold")
+        model_font = ("TkDefaultFont", 16, "bold")
+        checkpoint_font = ("TkDefaultFont", 13)
+
+        corner = tk.Canvas(grid, width=label_width, height=header_height, bg=header_color, highlightthickness=0)
+        headers = tk.Canvas(grid, height=header_height, bg=header_color, highlightthickness=0)
+        models = tk.Canvas(grid, width=label_width, bg=background, highlightthickness=0)
+        self._source_canvas = models
+        results = tk.Canvas(grid, bg=background, highlightthickness=0, xscrollincrement=1, yscrollincrement=1)
+        corner.grid(row=0, column=0, sticky="nsew")
+        headers.grid(row=0, column=1, sticky="ew")
+        models.grid(row=1, column=0, sticky="ns")
+        results.grid(row=1, column=1, sticky="nsew")
+        corner.create_text(10, header_height / 2, anchor="w", text="Model / source patch",
+                           fill=header_ink, font=font)
+        xbar = ttk.Scrollbar(grid, orient="horizontal", command=results.xview)
+        ybar = ttk.Scrollbar(grid, orient="vertical", command=results.yview)
+        xbar.grid(row=2, column=1, sticky="ew")
+        ybar.grid(row=1, column=2, sticky="ns")
+        headers.configure(scrollregion=(0, 0, content_width, header_height))
+        models.configure(scrollregion=(0, 0, label_width, content_height))
+        results.configure(scrollregion=(0, 0, content_width, content_height))
+        for column, method in enumerate(methods):
+            label = "Raw input" if method == "native" else PREPROCESS_LABELS.get(method, method or "Saved settings")
+            headers.create_text(column * column_width + 8, header_height / 2, anchor="w",
+                                text=label, width=side, fill=header_ink, font=font)
+
+        model_titles = []
+
+        def scroll_headers(first, last):
+            xbar.set(first, last)
+            headers.xview_moveto(first)
+
+        def scroll_models(first, last):
+            ybar.set(first, last)
+            models.yview_moveto(first)
+            top = models.canvasy(0)
+            for row_top, banner, banner_height, labels in model_titles:
+                y = max(row_top, min(top, row_top + row_height - banner_height - 2))
+                models.coords(banner, 0, y, label_width, y + banner_height)
+                for item, offset in labels:
+                    models.coords(item, 10, y + offset)
+
+        results.configure(xscrollcommand=scroll_headers, yscrollcommand=scroll_models)
+
+        def scroll(event):
+            horizontal = bool(event.state & 1)
+            view = results.xview_scroll if horizontal else results.yview_scroll
+            if event.num in (4, 5):
+                delta = -48 if event.num == 4 else 48
+            elif sys.platform == "darwin":
+                delta = -16 * event.delta
             else:
-                message = "The comparison uses different input or model settings."
-            self.status.configure(text=f"Selected {self.chosen_model}. {message}")
-        pending = bool(self.chosen_model and self.chosen_model != self.applied_model)
-        self.primary.configure(state="normal" if pending else "disabled")
-        self.filter_button.configure(state="normal" if self.can_use_filters and not pending else "disabled")
-        self.close_button.configure(text="Done" if self.applied_model and not pending else "Close")
+                delta = round(-48 * event.delta / 120)
+            view(delta, "units")
+            return "break"
 
-    def _use_model(self, result, tiles):
+        def bind_scroll(widget):
+            for sequence in ("<MouseWheel>", "<Shift-MouseWheel>", "<Button-4>", "<Button-5>"):
+                widget.bind(sequence, scroll)
+
+        for widget in (corner, headers, models, results):
+            bind_scroll(widget)
+
+        def show_focused_tile(_event, x, y):
+            left, top = results.canvasx(0), results.canvasy(0)
+            width, height = results.winfo_width(), results.winfo_height()
+            if x < left:
+                results.xview_moveto(x / content_width)
+            elif x + side + 4 > left + width:
+                results.xview_moveto(min(x, x + side + 4 - width) / content_width)
+            if y < top:
+                results.yview_moveto(y / content_height)
+            elif y + side + 4 > top + height:
+                results.yview_moveto(min(y, y + side + 4 - height) / content_height)
+
+        signal_type = "brightfield" if self.preview["brightfield"] else "fluorescence"
+        for row_index, (model, variants) in enumerate(rows.items()):
+            top = row_index * row_height
+            bottom = top + row_height - 1
+            for canvas, end in ((models, label_width), (results, content_width)):
+                canvas.create_line(0, bottom, end, bottom, fill=line)
+            source = models.create_image(10, top, anchor="nw", tags=("source_patch",))
+            banner = models.create_rectangle(0, top, label_width, top, fill=background, outline="")
+            name, _, checkpoint = model.partition(" · ")
+            title = models.create_text(10, top + 10, anchor="nw", text=name, tags=("model_title",),
+                                       width=label_width - 20, fill=model_ink, font=model_font)
+            labels = [(title, 10)]
+            if checkpoint:
+                offset = models.bbox(title)[3] - top + 3
+                detail = models.create_text(10, top + offset, anchor="nw", text=checkpoint,
+                                            tags=("model_checkpoint",), width=label_width - 20,
+                                            fill=model_ink, font=checkpoint_font)
+                labels.append((detail, offset))
+            banner_height = max(62, models.bbox(labels[-1][0])[3] - top + 8)
+            models.coords(banner, 0, top, label_width, top + banner_height)
+            models.coords(source, 10, top + banner_height + 2)
+            self._source_side = min(self._source_side, max(1, row_height - banner_height - 12))
+            model_titles.append((top, banner, banner_height, labels))
+            for column, method in enumerate(methods):
+                x, y = column * column_width + 8, top + 10
+                result = variants.get(method)
+                if result and result.get("overlay"):
+                    suggested = SUGGESTED_PREPROCESSING.get((signal_type, model)) == method
+                    tile = self._result_tile(results, result, side, background, line, highlight, suggested)
+                    results.create_window(x, y, window=tile, anchor="nw")
+                    bind_scroll(tile)
+                    tile.bind("<FocusIn>", lambda event, left=x, top=y: show_focused_tile(event, left, top))
+                    note = f"{result['count']} proposals"
+                    if suggested:
+                        note = f"Suggested · {note}"
+                    results.create_text(x, y + side + 10, anchor="nw", text=note,
+                                        fill=highlight if suggested else muted)
+                elif result:
+                    message = result["error"]
+                    results.create_text(x + 8, y + 18, anchor="nw", text=message, width=side - 16, fill=muted)
+                    if result.get("log"):
+                        button = ttk.Button(results, text="View log",
+                                            command=lambda path=result["log"]: self._show_log(path))
+                        results.create_window(x + 8, y + 75, window=button, anchor="nw")
+                        bind_scroll(button)
+                elif method == "native":
+                    results.create_text(x + 8, y + 18, anchor="nw", text="Raw input unavailable",
+                                        width=side - 16, fill=muted)
+        self._render_result_images()
+
+    def _result_tile(self, parent, result, side, background, line, highlight, suggested):
+        border = highlight if suggested else line
+        tile = tk.Canvas(parent, width=side, height=side, bg=background,
+                         highlightbackground=border, highlightcolor=highlight, highlightthickness=2,
+                         takefocus=True, cursor="hand2")
+        image_id = tile.create_image(side / 2 + 2, side / 2 + 2)
+        self._result_tiles[tile] = (image_id, result["overlay"])
+        tile.create_rectangle(4, 4, side, side, outline="#39b967", width=4,
+                              tags=("selection",), state="hidden")
+        tile.bind("<Enter>", lambda _event: tile.configure(highlightbackground=highlight))
+        tile.bind("<Leave>", lambda _event: tile.configure(highlightbackground=border))
+        for sequence in ("<ButtonRelease-1>", "<Return>", "<space>"):
+            tile.bind(sequence, lambda _event: self._select_result(tile, result))
+        return tile
+
+    def _result_photo(self, path, side):
+        with Image.open(path) as image:
+            if self._zoomed:
+                left, top = image.width // 4, image.height // 4
+                image = image.crop((left, top, image.width - left, image.height - top))
+            ratio = min(side / image.width, side / image.height)
+            resized = image.resize((max(1, round(image.width * ratio)), max(1, round(image.height * ratio))),
+                                   Image.Resampling.LANCZOS)
+        return ImageTk.PhotoImage(resized, master=self.window)
+
+    def _render_result_images(self):
+        original = self.job / "original.png"
+        self.images["comparison_source"] = self._result_photo(original, self._source_side)
+        self._source_canvas.itemconfigure("source_patch", image=self.images["comparison_source"])
+        self.images["clean_result"] = self._result_photo(original, self._result_side)
+        for tile, (_, path) in self._result_tiles.items():
+            self.images[tile] = self._result_photo(path, self._result_side)
+        self._update_mask_visibility()
+
+    def _zoom_results(self, zoomed):
+        if self.applying or self._zoomed == zoomed:
+            return
+        self._zoomed = zoomed
+        self._full_patch_button.configure(state="normal" if zoomed else "disabled")
+        self._zoom_button.configure(state="disabled" if zoomed else "normal")
+        self._render_result_images()
+
+    def _update_mask_visibility(self):
+        clean = self.images["clean_result"]
+        for tile, (item, _) in self._result_tiles.items():
+            tile.itemconfigure(item, image=clean if self._mask_holds else self.images[tile])
+
+    def _hold_masks(self, source, hidden):
+        if self._result_tiles and (source in self._mask_holds) != hidden:
+            previously_hidden = bool(self._mask_holds)
+            if hidden:
+                self._mask_holds.add(source)
+            else:
+                self._mask_holds.discard(source)
+            if previously_hidden != bool(self._mask_holds):
+                self._update_mask_visibility()
+                self._hide_roi_button.state(["pressed" if self._mask_holds else "!pressed"])
+        return "break"
+
+    def _cancel_mask_release(self):
+        if self._mask_release_job is not None:
+            self.window.after_cancel(self._mask_release_job)
+            self._mask_release_job = None
+
+    def _cancel_mask_timers(self):
+        self._cancel_mask_release()
+        if self._mask_focus_job is not None:
+            self.window.after_cancel(self._mask_focus_job)
+            self._mask_focus_job = None
+
+    def _hold_masks_with_key(self, _event):
+        if not self._result_tiles:
+            return
+        self._cancel_mask_release()
+        return self._hold_masks("keyboard", True)
+
+    def _release_masks_with_key(self, _event):
+        if not self._result_tiles:
+            return
+        self._cancel_mask_release()
+
+        def release():
+            self._mask_release_job = None
+            self._hold_masks("keyboard", False)
+
+        # Some window systems emit a release followed by a press during key repeat.
+        self._mask_release_job = self.window.after(25, release)
+        return "break"
+
+    def _check_mask_focus(self, _event):
+        if not self._mask_holds or self._mask_focus_job is not None:
+            return
+
+        def restore_if_unfocused():
+            self._mask_focus_job = None
+            focused = self.window.focus_displayof()
+            if self._mask_holds and (focused is None or focused.winfo_toplevel() is not self.window):
+                self._cancel_mask_release()
+                self._hold_masks("mouse", False)
+                self._hold_masks("keyboard", False)
+
+        self._mask_focus_job = self.window.after_idle(restore_if_unfocused)
+
+    def _select_result(self, tile, result):
         if self.applying:
             return
-        self.chosen_model = result["name"]
-        self._mark_selection(tiles)
+        if self._selected_tile is not None:
+            self._selected_tile.itemconfigure("selection", state="hidden")
+        self._selected_result, self._selected_tile = result, tile
+        tile.itemconfigure("selection", state="normal")
+        self.primary.configure(state="normal")
+        self.status.configure(text=f"Selected {result['name']}. Confirm to apply.")
 
-    def _apply_selection(self, tiles):
-        name = self.chosen_model
-        if self.applying or not name or name == self.applied_model:
+    def _apply_selection(self):
+        result = self._selected_result
+        if self.applying or result is None:
             return
-        result = next(item for item in self.comparison_results if item["name"] == name)
+        name = result["name"]
         comparison = {
             "original": str(self.job / "original.png"),
             "results": self.comparison_results, "models": self.result_models,
@@ -709,30 +951,24 @@ class ModelWizard:
         }
         self.applying = True
         self.primary.configure(state="disabled")
-        self.filter_button.configure(state="disabled")
         self.close_button.configure(state="disabled")
-        self.download_button.configure(state="disabled")
+        self.change_button.configure(state="disabled")
         self.status.configure(text=f"Applying {name} and saving its preview…")
 
         def finished(error=None):
             self.applying = False
             if error is None:
-                self.applied_model = name
                 self.close()
                 return
+            self.primary.configure(state="normal")
             self.close_button.configure(state="normal")
-            self.download_button.configure(state="normal")
-            self._mark_selection(tiles)
+            self.change_button.configure(state="normal")
             self.status.configure(text=f"Could not use the selected model. {error}")
 
         try:
             self.apply_model(self.result_models[name], result, comparison, finished)
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             finished(error)
-
-    def _open_filters(self):
-        self.close()
-        self.open_filters()
 
     def close(self):
         if self.applying:
@@ -742,7 +978,7 @@ class ModelWizard:
                 (self.job / "stop").touch()
                 self.stop_requested = True
                 self.close_button.configure(state="disabled")
-                self.status.configure(text="Stopping after the current model…")
+                self.status.configure(text="Stopping after the current preview…")
                 return
             self.closing = True
             if self.process.poll() is None:
@@ -750,6 +986,7 @@ class ModelWizard:
             self.close_button.configure(state="disabled")
             return
         self._cancel_patch_redraw()
+        self._cancel_mask_timers()
         self.window.destroy()
         self.images.clear()
         self._overview_preview = (None, None)

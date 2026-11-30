@@ -17,7 +17,9 @@ MODELS = ("hvit_t_cells", "hvit_s_cells", DEFAULT_MODEL, "hvit_l_cells",
 DISPLAY_NAME = "micro-SAM2"
 
 
-def preprocessing_name(brightfield):
+def preprocessing_name(brightfield, mode="native"):
+    if mode and mode != "native":
+        return mode
     return "native_rgb" if brightfield else "native_channel"
 
 

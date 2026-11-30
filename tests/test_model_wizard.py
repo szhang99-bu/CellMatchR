@@ -2,6 +2,7 @@
 
 import json
 import os
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,12 +18,116 @@ import tifffile
 from cellmatchr import model_wizard_compute as wizard
 from cellmatchr import model_wizard_archive as archives
 from cellmatchr import parameter_wizard_compute as parameters
-from cellmatchr.config import DEFAULT_CONFIG
+from cellmatchr.config import DEFAULT_CONFIG, channel_model_groups, channel_model_passes, channel_model_run_identity
 from cellmatchr.launcher import CellMatchrLauncher, _model_wizard_options
 from cellmatchr.model_wizard import ModelWizard
 
 
 class ModelWizardTests(unittest.TestCase):
+    def test_channel_profiles_group_all_channels_for_each_model(self):
+        cfg = dict(DEFAULT_CONFIG, seg_channels="2,0,1,2", seg_per_channel_models_enabled=True,
+                   seg_per_channel_models={
+                       "2": {"seg_backend": "microsam2", "seg_microsam2_preprocess_mode": "local_bg_subtract"},
+                       "0": {"seg_backend": "cellpose", "seg_preprocess_mode": "native"},
+                       "1": {"seg_backend": "microsam2", "seg_microsam2_preprocess_mode": "local_bg_subtract"},
+                   })
+        groups = channel_model_groups(cfg)
+        self.assertEqual([channels for channels, _ in groups], [[2, 1], [0]])
+        self.assertEqual(channel_model_run_identity(cfg, groups)["channels"], [2, 0, 1])
+        self.assertEqual(groups[0][1]["seg_microsam2_preprocess_mode"], "local_bg_subtract")
+        self.assertEqual(groups[1][1]["seg_preprocess_mode"], "native")
+        self.assertEqual(channel_model_groups(dict(cfg, seg_channels="2")), [])
+        cfg["seg_per_channel_models"]["1"]["seg_microsam2_preprocess_mode"] = "native"
+        passes = channel_model_passes(channel_model_groups(cfg))
+        self.assertEqual([list(model_pass) for model_pass in passes], [[2, 1], [0]])
+        self.assertEqual(passes[0][2]["seg_microsam2_preprocess_mode"], "local_bg_subtract")
+        self.assertEqual(passes[0][1]["seg_microsam2_preprocess_mode"], "native")
+
+    def test_all_preprocessing_results_survive_reopening_without_automatic_suggestions(self):
+        run = self.root / "preprocessing"
+        run.mkdir()
+        raw = np.zeros((64, 64), dtype=np.uint16)
+        raw[21:29, 21:29] = 900
+        source = run / "source.tif"
+        tifffile.imwrite(source, raw)
+        settings = {"seg_backend": "microsam2", "seg_microsam2_preprocess_mode": "native"}
+
+        def simulate_worker(command, **_):
+            plan_path = Path(command[-1])
+            plan = json.loads(plan_path.read_text())
+            results = []
+            for index, variant in enumerate(plan["variants"]):
+                labels = np.zeros_like(raw)
+                labels[21:29, 21:29] = 1
+                path = plan_path.parent / f"labels-{index}.tif"
+                overlay = plan_path.parent / f"overlay-{index}.png"
+                tifffile.imwrite(path, labels)
+                count = wizard._overlay(raw, path, overlay)
+                results.append({**variant, "raw": str(source), "labels": str(path),
+                                "overlay": str(overlay), "count": count})
+            wizard.write_json(plan_path.parent / "results.json", results)
+
+        request = dict(config=self.cfg, brightfield=False, source={"path": str(source)},
+                       box=[0, 0, 64, 64], models=[("SAM2", settings)], compare_preprocessing=True)
+        with patch.object(wizard.subprocess, "run", side_effect=simulate_worker) as start:
+            wizard.compare(request, run)
+        start.assert_called_once()
+        results = json.loads((run / "progress.json").read_text())["results"]
+        self.assertGreater(len(results), 2)
+        self.assertFalse(any("suggested" in result for result in results))
+        alternate = next(item for item in results if item["preprocessing"] == "native")
+        comparison = {"original": str(run / "original.png"), "results": results,
+                      "models": {item["name"]: item["settings"] for item in results}, "box": request["box"],
+                      "channel": 0, "preview": {"sample": "fixture", "brightfield": False,
+                                                "source_path": wizard.file_identity(source), "scene": None}}
+        folder = run / "archive"
+        archives.capture(folder, comparison, alternate, alternate["settings"], None)
+        restored = archives.load(folder)
+        self.assertEqual(restored["models"][restored["chosen"]]["seg_microsam2_preprocess_mode"], "native")
+        self.assertEqual([item["preprocessing"] for item in restored["results"]],
+                         [item["preprocessing"] for item in results])
+
+    def test_microsam_fallback_checks_mirror_hash_and_reuses_cache(self):
+        import pooch
+        import requests
+        from cellmatchr import model_download
+
+        encoder = b"encoder bytes"
+        decoder = b"decoder bytes"
+        files = {"vit_b_lm": encoder, "vit_b_lm_decoder": decoder}
+        primary = "https://primary.example/"
+        mirror = "https://mirror.example/"
+        mirrors = {name: mirror + name for name in files}
+        primary_hashes = {name: f"md5:{hashlib.md5(data).hexdigest()}" for name, data in files.items()}
+        mirror_hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+
+        with tempfile.TemporaryDirectory() as folder:
+            registry = pooch.create(path=folder, base_url=primary, registry=primary_hashes)
+            attempts = []
+
+            def download(url, output, _registry):
+                attempts.append(url)
+                if url.startswith(primary):
+                    raise requests.ConnectionError("connection refused")
+                Path(output).write_bytes(files[url.rsplit("/", 1)[-1]])
+
+            with (patch.object(model_download, "MICROSAM_MIRRORS", mirrors),
+                  patch.object(model_download, "MICROSAM_MIRROR_SHA256", mirror_hashes),
+                  patch.object(pooch, "HTTPDownloader", return_value=download)):
+                for name, expected in files.items():
+                    path = Path(model_download.fetch_microsam_weight(registry, name))
+                    self.assertEqual(path.read_bytes(), expected)
+                    self.assertEqual(model_download.fetch_microsam_weight(registry, name), str(path))
+                self.assertEqual(attempts, [primary + "vit_b_lm", mirror + "vit_b_lm",
+                                            primary + "vit_b_lm_decoder", mirror + "vit_b_lm_decoder"])
+                self.assertEqual(registry.get_url("vit_b_lm"), primary + "vit_b_lm")
+
+                (registry.abspath / "vit_b_lm").unlink()
+                mirror_hashes["vit_b_lm"] = hashlib.sha256(b"different bytes").hexdigest()
+                with self.assertRaisesRegex(RuntimeError, "Import Micro-SAM weights"):
+                    model_download.fetch_microsam_weight(registry, "vit_b_lm")
+                self.assertFalse((registry.abspath / "vit_b_lm").exists())
+
     def test_parameter_wizard_no_pick_leaves_launcher_filter_controls_alone(self):
         launcher = CellMatchrLauncher.__new__(CellMatchrLauncher)
         launcher.config = dict(self.cfg, project_output_folder=str(self.root),
@@ -31,7 +136,8 @@ class ModelWizardTests(unittest.TestCase):
         launcher.root.after.side_effect = lambda _delay, callback, *args: callback(*args)
         launcher._is_running = Mock(return_value=False)
         launcher._sync_vars_to_config = Mock()
-        launcher._matching_model_preview = Mock(return_value={"channel": 1, "manifest": "cached.json"})
+        launcher._matching_model_preview = Mock(return_value={"channel": 1, "manifest": "cached.json",
+                                                              "box": [0, 0, 16, 16]})
         launcher._track_proc = Mock()
         launcher._wizard_status = Mock()
         launcher._wizard_btn = Mock()
@@ -41,45 +147,53 @@ class ModelWizardTests(unittest.TestCase):
         process = Mock(stdout=[], returncode=0)
         with (patch("cellmatchr.launcher.save_config"), patch("cellmatchr.launcher.save_project_config"),
               patch("cellmatchr.launcher.load_config", return_value=dict(launcher.config)),
-              patch("cellmatchr.launcher.subprocess.Popen", return_value=process),
+              patch("cellmatchr.launcher.subprocess.Popen", return_value=process) as launch,
               patch("cellmatchr.launcher.threading.Thread",
                     side_effect=lambda target, daemon: SimpleNamespace(start=target))):
             launcher._launch_parameter_wizard()
+        self.assertEqual(launch.call_count, 2)
+        self.assertEqual(launch.call_args_list[0].args[0][-2:], ["--reuse-manifest", "cached.json"])
         launcher._per_ch_filt_enabled.set.assert_not_called()
         launcher._toggle_per_ch_filters.assert_not_called()
         self.assertEqual(launcher.config["seg_min_object_size"], 70)
         self.assertEqual(launcher._wizard_status.config.call_args.kwargs["text"], "Filter settings unchanged.")
 
-    def test_using_selected_model_closes_after_save_and_can_retry_failure(self):
+    def test_confirming_a_preview_applies_exact_settings_and_can_retry_failure(self):
         dialog = ModelWizard.__new__(ModelWizard)
         result = {"name": "Micro-SAM"}
         settings = {"seg_backend": "microsam", "seg_model_type": "vit_b_lm"}
         dialog.applying = False
-        dialog.chosen_model = result["name"]
-        dialog.applied_model = None
+        dialog._selected_result = dialog._selected_tile = None
         dialog.comparison_results = [result]
         dialog.result_models = {result["name"]: settings}
         dialog.job = Path("comparison")
         dialog.box = (0, 0, 32, 32)
         dialog.channel = SimpleNamespace(get=lambda: "0")
         dialog.preview = {}
-        for control in ("primary", "filter_button", "close_button", "download_button", "status"):
+        for control in ("primary", "change_button", "close_button", "status"):
             setattr(dialog, control, Mock())
         dialog.apply_model = Mock()
-        dialog._mark_selection = Mock()
         dialog.close = Mock()
 
-        dialog._apply_selection({})
+        dialog._apply_selection()
+        dialog.apply_model.assert_not_called()
+        tile = Mock()
+        dialog._select_result(tile, result)
+        dialog.apply_model.assert_not_called()
+        tile.itemconfigure.assert_called_once_with("selection", state="normal")
+        dialog._apply_selection()
         self.assertTrue(dialog.applying)
+        self.assertEqual(dialog.apply_model.call_args.args[:2], (settings, result))
+        dialog._apply_selection()
+        dialog.apply_model.assert_called_once()
         dialog.close.assert_not_called()
         dialog.apply_model.call_args.args[-1]("Preview could not be written")
         self.assertFalse(dialog.applying)
         dialog.close.assert_not_called()
         self.assertIn("Preview could not be written", dialog.status.configure.call_args.kwargs["text"])
 
-        dialog._apply_selection({})
+        dialog._apply_selection()
         dialog.apply_model.call_args.args[-1]()
-        self.assertEqual(dialog.applied_model, result["name"])
         dialog.close.assert_called_once()
 
     def test_patch_move_skips_redraw_and_resize_coalesces_events(self):
@@ -214,6 +328,8 @@ class ModelWizardTests(unittest.TestCase):
         np.testing.assert_array_equal(wizard.patch_pixels(source, box, False),
                                       self.pixels[1, :32, 28:60])
         self.assertFalse(list(self.crop.glob("*.tif")))
+        self.assertEqual(wizard.calibration_box(box, 60, 51), (0, 0, 60, 51))
+        self.assertEqual(wizard.calibration_box((42, 0, 60, 16), 60, 51), (24, 0, 60, 32))
 
     def test_brightfield_crop_keeps_original_planar_rgb(self):
         self.cfg["slide_signal_type"] = "brightfield"
@@ -224,6 +340,40 @@ class ModelWizardTests(unittest.TestCase):
         data = json.loads((self.crop / "preview.json").read_text())
         preview = wizard.patch_pixels(data["channels"]["0"], (12, 11, 38, 37), True)
         np.testing.assert_array_equal(preview, np.moveaxis(stained[:, 11:37, 12:38], 0, -1))
+        calibration = self.root / "calibration"
+        calibration.mkdir()
+        reused = {0: {"model_preview": True}}
+        channels, rgb_path, native = parameters._prepare_calibration_patch(
+            str(self.source), None, "slide", str(calibration), [0],
+            {"channel": 0, "box": [14, 12, 30, 28]}, reused, True, True)
+        self.assertFalse(reused)
+        np.testing.assert_array_equal(native, np.moveaxis(stained[:, 4:36, 6:38], 0, -1))
+        np.testing.assert_array_equal(tifffile.imread(rgb_path), native)
+        np.testing.assert_array_equal(tifffile.imread(channels[0]), parameters.seg._brightfield_gray(native, "YXS"))
+
+    def test_calibration_reuses_prediction_if_preview_already_covers_image(self):
+        config = self.root / "settings.json"
+        config.write_text(json.dumps(self.cfg))
+        labels = self.root / "labels.tif"
+        raw = self.root / "raw.tif"
+        tifffile.imwrite(raw, self.pixels[1])
+        tifffile.imwrite(labels, np.zeros_like(self.pixels[1]))
+        entry = {"channel": 1, "raw": str(raw), "labels": str(labels), "model_preview": True}
+        cached = self.root / "reuse.json"
+        cached.write_text(json.dumps({
+            "channels": [entry], "comparison": {"channel": 1, "box": [0, 0, 60, 51],
+                                                 "source": wizard.file_identity(self.source), "scene": None},
+        }))
+        target = self.root / "calibration"
+        with (patch.object(parameters, "_setup_backend") as setup,
+              patch.object(parameters.seg, "segment_by_tiling") as predict,
+              patch("sys.argv", ["wizard", "--config", str(config), "--out-dir", str(target),
+                                 "--reuse-manifest", str(cached)])):
+            parameters.main()
+        setup.assert_not_called()
+        predict.assert_not_called()
+        manifest = json.loads((target / "parameter_wizard_manifest.json").read_text())
+        self.assertEqual(manifest["channels"], [entry])
 
     def test_model_failure_preserves_success_and_cache_paths(self):
         wizard.prepare(self.cfg, self.crop)
@@ -231,20 +381,23 @@ class ModelWizardTests(unittest.TestCase):
         run = self.root / "run"
         run.mkdir()
         choices, defaults = _model_wizard_options(self.cfg)
-        request = {"config": self.cfg, "source": preview["channels"]["1"], "box": [8, 6, 40, 38],
+        request = {"config": self.cfg, "source": preview["channels"]["1"], "box": [14, 12, 30, 28],
                    "brightfield": False, "models": [(label, choices[label]) for label in defaults]}
         seen = []
 
         def fake_run(command, stdout, **_kwargs):
             config = json.loads(Path(command[-1]).read_text())
             seen.append(config["seg_backend"])
+            expected_preprocess = ("raw_percentile" if config["seg_backend"] == "cellpose"
+                                   else self.cfg["seg_preprocess_mode"])
+            self.assertEqual(config["seg_preprocess_mode"], expected_preprocess)
             if config["seg_backend"] == "stardist":
                 stdout.write(b"No module named 'stardist'")
                 return subprocess.CompletedProcess(command, 1)
             self.assertEqual(config["seg_min_object_size"], 0)
             self.assertFalse(config["seg_per_channel_filters_enabled"])
             raw = tifffile.imread(Path(config["input_root_folder"]) / "patch.tif")
-            np.testing.assert_array_equal(raw, self.pixels[1, 6:38, 8:40])
+            np.testing.assert_array_equal(raw, self.pixels[1, 12:28, 14:30])
             out = Path(config["output_root_folder"]) / "patch"
             out.mkdir(parents=True)
             labels = np.zeros_like(raw)
@@ -274,7 +427,7 @@ class ModelWizardTests(unittest.TestCase):
         self.assertIsNone(launcher._matching_model_preview(dict(self.cfg, seg_model_type="vit_l"), {1}))
         self.assertIsNotNone(launcher._matching_model_preview(dict(self.cfg, seg_min_object_size=500), {1}))
 
-        # Other configured channels can still be calibrated on a fresh prediction.
+        # Every requested channel uses the enlarged area in the original image.
         supplied = launcher._model_preview_cache["manifest"]
         target = self.root / "calibration"
         config = self.root / "multi.json"
@@ -288,15 +441,17 @@ class ModelWizardTests(unittest.TestCase):
                             RAW_MEAN_MIN=0, RAW_MEAN_MAX=0), \
                 patch.object(parameters, "_setup_backend", return_value=(None,) * 5), \
                 patch.object(seg, "_free_memory"), \
-                patch.object(seg, "segment_by_tiling", return_value=np.zeros_like(self.pixels[0])) as predict, \
+                patch.object(seg, "segment_by_tiling", return_value=np.zeros((32, 32), dtype=np.uint16)) as predict, \
                 patch("sys.argv", ["wizard", "--config", str(config), "--out-dir", str(target),
                                    "--reuse-manifest", supplied]):
             parameters.main()
-        predict.assert_called_once()
-        np.testing.assert_array_equal(predict.call_args.args[2], self.pixels[0])
+        self.assertEqual(predict.call_count, 2)
+        for call, channel in zip(predict.call_args_list, (1, 0)):
+            np.testing.assert_array_equal(call.args[2], self.pixels[channel, 4:36, 6:38])
         manifest = json.loads((target / "parameter_wizard_manifest.json").read_text())
         self.assertEqual([row["channel"] for row in manifest["channels"]], [1, 0])
-        self.assertTrue(manifest["channels"][0]["model_preview"])
+        for row in manifest["channels"]:
+            np.testing.assert_array_equal(tifffile.imread(row["raw"]), self.pixels[row["channel"], 4:36, 6:38])
 
         logs = []
         output = self.root / "Segmentation"
@@ -321,7 +476,9 @@ class ModelWizardTests(unittest.TestCase):
         self.assertIsNone(reopened._matching_model_preview(dict(self.cfg, seg_model_type="vit_l"), {1}))
         restored = reopened._matching_model_preview(self.cfg, {1})
         self.addCleanup(restored["directory"].cleanup)
-        raw = json.loads(Path(restored["manifest"]).read_text())["channels"][0]
+        restored_manifest = json.loads(Path(restored["manifest"]).read_text())
+        self.assertEqual(restored_manifest["comparison"]["box"], request["box"])
+        raw = restored_manifest["channels"][0]
         np.testing.assert_array_equal(tifffile.imread(raw["labels"]), tifffile.imread(first["labels"]))
 
         self.source.unlink()

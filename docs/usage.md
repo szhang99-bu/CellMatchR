@@ -362,38 +362,54 @@ previews the selected patch at a larger scale. Use **1,024 pixels** to include
 more cells, or select **768** or **512** for a smaller area. Pick a patch
 that includes dim cells or uneven background as well as obvious cells.
 
-Click **Compare models** to run Micro-SAM, micro-SAM2, Cellpose-SAM and
-StarDist on the same patch. You can remove a model or add another built-in
-or saved model before starting. The progress bar advances as each model
-finishes. The status line shows when a backend is being set up, when it is
-downloading weights, and when it starts predicting. If a model fails, use
-**View log** on its card. Other previews can still finish.
+Click **Compare models** to test Micro-SAM, micro-SAM2, Cellpose-SAM and
+StarDist on the same patch of the selected channel. Add or remove models as
+needed. Keep one model to compare just its preprocessing methods. The wizard
+tests each compatible method and displays all results in a grid. Scroll down
+for more models and sideways for more preprocessing methods. Model names
+stay on the left and method headings stay at the top. **Raw input** uses
+original pixel values with the model's own normalization and is available
+for micro-SAM2 and Cellpose-SAM. **Suggested** highlights mark methods chosen
+from experience. Results can vary by image. If a preview fails, open **View log**.
 
-The first panel shows the source patch. The other panels show proposed
-masks before size, shape and intensity filters. Click the source panel to
-zoom every preview to the same location. Look for visible cells the model
-missed, then check for excess masks. Click the prediction you prefer. A green
-outline marks your choice. Click **Use selected model** at the bottom to apply
-the model and the tested settings. The comparison closes and returns you to
-Step 3 once the preview is saved.
+Compare the predicted outlines with the source patch at the left. Hold
+**H** or **Hold to hide ROIs** to see the images without outlines, then
+release to show them again. **2× center** zooms all previews together.
+Use **Full patch** to reset the zoom or **Full screen** for more room.
+Click a result to highlight it, then click **Confirm selection** to apply
+its model and preprocessing and return to Step 3. Each comparison uses
+one channel at a time.
 
-Use **Parameter Wizard** in Step 3 to set filters from the same patch.
-It reuses the prediction while the input and model settings match. If you configured
-multiple channels, it computes fresh masks only for the other channels.
-Without a matching preview, it uses the first image as usual.
+To use different models on different fluorescence channels, first select
+two or more channels in Step 3 and enable **Use different models and
+preprocessing per channel**. Open the Model Selection Wizard, select a
+channel, compare its previews, and apply the one you want. Reopen the wizard
+for the next channel. The assignments appear below the wizard button.
+Channels without an assignment use the shared settings above. The Parameter
+Wizard uses the assignment for each channel when it prepares filter previews.
+During a full run, CellMatchR keeps each model loaded while it processes
+every image for the channels assigned to that model. Each channel still
+uses its own preprocessing.
+
+Use **Parameter Wizard** in Step 3 to set filters from a larger area around
+the comparison patch. When the input and model settings match, it doubles
+the width and height where the image allows (up to four times the area).
+It runs the selected model on that crop for each configured channel. If the
+comparison patch already covers the image, it reuses that channel's saved
+prediction. Without a matching preview, it uses the first image as usual.
 
 Starting a full segmentation run after choosing a model saves the source
 patch, prediction images, masks and model settings under the project's
 `Model_Wizard_Previews/<segmentation run>` folder. When you reopen the
 project, **Model Selection Wizard** opens the saved comparison. Choose
-**Change patch or models** to run a new comparison. The **Parameter
-Wizard** can also reuse the saved mask after a restart.
+**Change channel, patch, or models** to run a new comparison. The **Parameter
+Wizard** can use the saved patch location after a restart.
 
 ### Additional Pretrained Model Downloads
 
 Open **Additional Pretrained Model Downloads** beside **Segmentation backend**
-in Step 3 or from the Model Selection Wizard. Use it to prepare a model ahead
-of time. The Model Selection Wizard and segmentation can also download the
+in Step 3 to prepare a model ahead of time. The Model Selection Wizard
+and segmentation can also download the
 weights they need on first use.
 
 1. Choose a model in the dropdown. It lists models that still need weights
@@ -408,10 +424,11 @@ weights they need on first use.
    Selection Wizard and Step 3 share the same model cache across projects.
    Choose the model in Step 3, or add it to a wizard comparison.
 
-If the Micro-SAM host is unavailable, select the pending model and use
-**Import Micro-SAM weights** to add the original checkpoint and decoder from
-another computer. CellMatchR checks both files against the published
-checksums before adding them to the cache.
+Micro-SAM checks for cached weights first, then tries its official source.
+If that source fails for `vit_b_lm`, CellMatchR tries a pinned Hugging Face
+mirror and verifies that the files match the official encoder and decoder.
+You can also use **Import Micro-SAM weights** to add verified files from
+another computer.
 
 ### Run micro-SAM2
 
@@ -456,7 +473,7 @@ darker stained cells can be kept. Per-channel filter overrides are available
 for fluorescence. Be careful with strict filters: an object removed here will
 not appear for later validation or analysis.
 
-The **Parameter Wizard** segments the first sample without object filters,
+The **Parameter Wizard** segments the calibration area without object filters,
 then lets you pick example cells to derive size, shape, and signal thresholds.
 For brightfield it shows the original stain brightness. You can leave a bound
 unset to keep that filter off when you make a selection. Closing the wizard

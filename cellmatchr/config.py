@@ -14,6 +14,26 @@ else:
 
 CONFIG_PATH = os.path.expanduser("~/.cellmatchr/config.json")
 
+PREPROCESS_LABELS = {
+    "native": "Original values",
+    "raw_percentile": "Percentile scaling",
+    "local_bg_subtract": "Background subtraction",
+    "local_bg_subtract_mild": "Mild background subtraction",
+    "tile_clahe_mild": "Mild local contrast (CLAHE)",
+    "tile_clahe": "Local contrast (CLAHE)",
+    "brightfield_invert": "Inverted brightfield",
+}
+
+
+def segmentation_preprocessing_modes(backend, brightfield, variant="cpsam"):
+    modes = list(PREPROCESS_LABELS)
+    if backend != "microsam2" and not (backend == "cellpose" and variant == "cpsam"):
+        modes.remove("native")
+    if not brightfield:
+        modes.remove("brightfield_invert")
+    return modes
+
+
 DEFAULT_CONFIG: dict = {
     # --- Project identity ---
     "project_name": "",
@@ -30,6 +50,7 @@ DEFAULT_CONFIG: dict = {
     "seg_backend": "microsam",          # "microsam" | "microsam2" | "cellpose" | "stardist"
     "seg_model_type": "vit_b_lm",       # Micro-SAM model (when backend == microsam)
     "seg_microsam2_model": "hvit_b_cells",
+    "seg_microsam2_preprocess_mode": "native",
     "seg_custom_model_path": "",       # optional fine-tuned Micro-SAM checkpoint
     "seg_cellpose_model_path": "",     # optional fine-tuned Cellpose checkpoint
     "seg_cellpose_variant": "cpsam",   # cpsam | cyto2 | rat_nissl_v2
@@ -54,6 +75,8 @@ DEFAULT_CONFIG: dict = {
     "seg_skip_subdirs": False,
     "seg_per_channel_filters_enabled": False,
     "seg_per_channel_filters": "{}",    # JSON: {channel_int: size/shape/intensity bounds}
+    "seg_per_channel_models_enabled": False,
+    "seg_per_channel_models": {},
     "seg_input_subfolder": "",          # launcher-internal: which converter output Steps 3/4/5 currently point at
 
     # --- Validation ---
@@ -80,6 +103,70 @@ DEFAULT_CONFIG: dict = {
     #     Segmentation/Validation/Analysis subprocess run) ---
     "output_root_folder": "",
 }
+
+
+MODEL_PROFILE_KEYS = {
+    "microsam": ("seg_model_type", "seg_custom_model_path", "seg_preprocess_mode"),
+    "microsam2": ("seg_microsam2_model", "seg_microsam2_preprocess_mode"),
+    "cellpose": ("seg_cellpose_variant", "seg_cellpose_model_path", "seg_preprocess_mode",
+                 "seg_cellpose_diameter", "seg_cellpose_flow_threshold", "seg_cellpose_cellprob_threshold"),
+    "stardist": ("seg_stardist_model_path", "seg_preprocess_mode"),
+}
+
+MODEL_CHECKPOINT_KEYS = {
+    "microsam": ("seg_model_type", "seg_custom_model_path"),
+    "microsam2": ("seg_microsam2_model",),
+    "cellpose": ("seg_cellpose_variant", "seg_cellpose_model_path"),
+    "stardist": ("seg_stardist_model_path",),
+}
+
+
+def segmentation_model_profile(config):
+    backend = config.get("seg_backend") or DEFAULT_CONFIG["seg_backend"]
+    return {"seg_backend": backend, **{key: config.get(key, DEFAULT_CONFIG[key])
+                                       for key in MODEL_PROFILE_KEYS[backend]}}
+
+
+def per_channel_model_enabled(config, channels):
+    return (bool(config.get("seg_per_channel_models_enabled")) and len(set(channels)) > 1
+            and not (config.get("input_type") == "vsi" and config.get("slide_signal_type") == "brightfield"))
+
+
+def channel_model_profile(config, channel):
+    saved = config.get("seg_per_channel_models") or {}
+    profile = saved.get(str(channel)) if isinstance(saved, dict) else None
+    return segmentation_model_profile(profile or config)
+
+
+def channel_model_groups(config):
+    if not config.get("seg_per_channel_models_enabled"):
+        return []
+    channels = list(dict.fromkeys(int(part) for part in str(config.get("seg_channels") or "").split(",")
+                                  if part.strip()))
+    if not per_channel_model_enabled(config, channels):
+        return []
+    groups = {}
+    for channel in channels:
+        profile = channel_model_profile(config, channel)
+        key = tuple(profile.items())
+        groups.setdefault(key, []).append(channel)
+    return [(channels, dict(profile)) for profile, channels in groups.items()]
+
+
+def channel_model_passes(groups):
+    """Collect channels that can use the same loaded model."""
+    passes = {}
+    for channels, profile in groups:
+        backend = profile["seg_backend"]
+        key = (backend, *(profile[field] for field in MODEL_CHECKPOINT_KEYS[backend]))
+        passes.setdefault(key, {}).update((channel, profile) for channel in channels)
+    return list(passes.values())
+
+
+def channel_model_run_identity(config, groups):
+    channels = list(dict.fromkeys(int(part) for part in str(config["seg_channels"]).split(",") if part.strip()))
+    return {"backend": "per_channel", "channels": channels,
+            "channel_models": {str(channel): profile for subset, profile in groups for channel in subset}}
 
 
 PROJECT_CONFIG_FILE = "cellmatchr_project.json"

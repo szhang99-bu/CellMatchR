@@ -2,7 +2,8 @@
 parameter_wizard_compute.py
 ============================
 Stage 1 (headless) of the Parameter Wizard: runs UNFILTERED segmentation
-on the first sample for every channel configured in Step 3, and writes
+on an expanded model comparison patch, or on the first sample when there
+is no comparison, for every channel configured in Step 3, and writes
 the raw channel image + raw label mask for each to disk, plus a manifest
 describing what was produced.
 
@@ -26,7 +27,10 @@ import argparse
 from contextlib import ExitStack
 import json
 import os
+from pathlib import Path
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 # Standalone-subprocess bootstrap -- see parameter_wizard.py for why.
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -34,11 +38,13 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import numpy as np
+import tifffile
 
 from cellmatchr import segmentation as seg
-from cellmatchr.config import DEFAULT_CONFIG
-from cellmatchr.file_paths import read_tiff
+from cellmatchr.config import DEFAULT_CONFIG, channel_model_groups
+from cellmatchr.file_paths import read_tiff, write_json_atomically
 from cellmatchr.microsam2 import DEFAULT_MODEL as MICROSAM2_DEFAULT_MODEL, MicroSam2
+from cellmatchr.model_wizard_compute import calibration_box, file_identity, patch_pixels, prediction_sources, source_pixels
 
 
 def _load_cfg(path: str) -> dict:
@@ -104,46 +110,46 @@ def _setup_backend(cfg: dict, resources):
             gpu=(device != "cpu"), pretrained_model=checkpoint or "cpsam"), None, None)
 
     if cfg.get("seg_backend") == "stardist":
-        from stardist.models import StarDist2D
+        from cellmatchr.stardist_runtime import StarDistRuntime
+
         checkpoint = str(cfg.get("seg_stardist_model_path") or "").strip()
-        if checkpoint:
-            source = os.path.abspath(checkpoint)
-            model = StarDist2D(None, name=os.path.basename(source),
-                               basedir=os.path.dirname(source))
-        else:
-            model = StarDist2D.from_pretrained("2D_versatile_fluo")
-        print("[parameter_wizard_compute] Backend: StarDist 2D")
-        return None, None, None, model, None
+        return None, None, None, resources.enter_context(StarDistRuntime(checkpoint)), None
 
-    import micro_sam.automatic_segmentation
-    model_type = cfg.get("seg_model_type", "vit_b_lm")
+    model_type = cfg.get("seg_model_type") or DEFAULT_CONFIG["seg_model_type"]
     print(f"[parameter_wizard_compute] Backend: Micro-SAM (model {model_type})")
-    print(f"[parameter_wizard_compute] Loading model '{model_type}' -- if this is the first "
-          "time this model has been used on this machine, it downloads once (can be a few "
-          "hundred MB) and is cached at ~/Library/Caches/micro_sam/models for every future "
-          "run, including normal Run Segmentation.")
     checkpoint = str(cfg.get("seg_custom_model_path") or "").strip() or None
-    if checkpoint:
-        from cellmatchr.retraining import microsam_architecture
-        model_type = microsam_architecture(checkpoint)
-    else:
-        seg._restore_cached_microsam_decoder(model_type)
+    predictor, segmenter = seg.load_microsam_model(model_type, device, checkpoint)
+    return predictor, segmenter, None, None, None
 
-    last_exc = None
-    for attempt in range(1, 4):
-        try:
-            predictor, segmenter = micro_sam.automatic_segmentation.get_predictor_and_segmenter(
-                model_type=model_type,
-                device=device,
-                checkpoint=checkpoint)
-            return predictor, segmenter, None, None, None
-        except Exception as exc:
-            last_exc = exc
-            print(f"[parameter_wizard_compute] Model load attempt {attempt}/3 failed: {exc}")
-            if attempt < 3:
-                print("[parameter_wizard_compute] Retrying -- this is usually a dropped "
-                      "connection during the model download, not a real error.")
-    raise last_exc
+
+def _prepare_calibration_patch(image_path, scene, base_name, out_dir, channels, comparison, reused,
+                               brightfield, native_color):
+    selected = comparison["channel"]
+    original = tuple(comparison["box"])
+    split_paths = {}
+    source_rgb = native_brightfield = None
+    with TemporaryDirectory(prefix="cellmatchr-calibration-") as scratch:
+        sources = prediction_sources(image_path, scene, Path(scratch), brightfield)
+        height, width = source_pixels(sources[selected]).shape[:2]
+        box = calibration_box(original, width, height)
+        if box != original:
+            reused.clear()
+        left, top, right, bottom = box
+        print(f"[parameter_wizard_compute] Calibration area: {right - left} × {bottom - top} pixels "
+              f"around the model comparison, at ({left}, {top}).")
+        for channel in channels:
+            if channel in reused or channel not in sources:
+                continue
+            pixels = patch_pixels(sources[channel], box, brightfield)
+            if brightfield:
+                if pixels.ndim == 3:
+                    source_rgb = str(Path(out_dir) / f"{base_name}_calibration_rgb.tif")
+                    tifffile.imwrite(source_rgb, pixels, photometric="rgb")
+                if native_color:
+                    native_brightfield = pixels
+                pixels = seg._brightfield_gray(pixels, "YXS").astype(np.uint16)
+            seg._save_split_tiff(pixels, channel, out_dir, base_name, split_paths)
+    return split_paths, source_rgb, native_brightfield
 
 
 def main() -> None:
@@ -151,14 +157,49 @@ def main() -> None:
         _run(resources)
 
 
+def _calibrate_channel_model_groups(args, cfg, groups):
+    from cellmatchr.legacy_cellpose import segmentation_command
+
+    target = Path(args.out_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    manifest = None
+    with TemporaryDirectory(prefix="cellmatchr-calibration-models-") as scratch:
+        for index, (channels, profile) in enumerate(groups, 1):
+            channel_list = ",".join(map(str, channels))
+            print(f"[MODEL] Calibrating channels {channel_list} with {profile['seg_backend']}.", flush=True)
+            job = {**cfg, **profile, "seg_channels": channel_list, "seg_per_channel_models_enabled": False}
+            config_path = str(Path(scratch) / f"group-{index}.json")
+            write_json_atomically(config_path, job)
+            group_output = target / f"model-group-{index}"
+            command, env = segmentation_command(__file__, config_path, job)
+            args_for_group = ["--out-dir", str(group_output)]
+            if args.reuse_manifest:
+                args_for_group += ["--reuse-manifest", args.reuse_manifest]
+            completed = subprocess.run(command + args_for_group, env=dict(env, PYTHONUNBUFFERED="1"))
+            if completed.returncode:
+                raise SystemExit(completed.returncode)
+            entries = json.loads((group_output / "parameter_wizard_manifest.json").read_text(encoding="utf-8"))
+            if manifest is None:
+                manifest = entries
+            else:
+                manifest["channels"].extend(entries["channels"])
+    order = {int(channel): index for index, channel in enumerate(cfg["seg_channels"].split(",")) if channel.strip()}
+    manifest["channels"].sort(key=lambda item: order[item["channel"]])
+    write_json_atomically(target / "parameter_wizard_manifest.json", manifest)
+
+
 def _run(resources):
     parser = argparse.ArgumentParser(description="CellMatchR Parameter Wizard -- compute stage")
     parser.add_argument("--config", required=True)
     parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--reuse-manifest", help="Use an existing model preview for its channel.")
+    parser.add_argument("--reuse-manifest", help="Use a saved model comparison to locate the calibration area.")
     args = parser.parse_args()
 
     cfg = _load_cfg(args.config)
+    groups = channel_model_groups(cfg)
+    if groups:
+        _calibrate_channel_model_groups(args, cfg, groups)
+        return
     seg.SKIP_SUBDIRS = bool(cfg.get("seg_skip_subdirs"))
     channels = [int(x.strip()) for x in str(cfg.get("seg_channels", "")).split(",") if x.strip()]
     if not channels:
@@ -166,11 +207,14 @@ def _run(resources):
         sys.exit(1)
 
     reused = {}
+    comparison = None
     if args.reuse_manifest:
         with open(args.reuse_manifest, encoding="utf-8") as source:
-            for entry in json.load(source)["channels"]:
-                if all(entry.get(key) and os.path.isfile(entry[key]) for key in ("raw", "labels")):
-                    reused[entry["channel"]] = entry
+            saved = json.load(source)
+        comparison = saved.get("comparison")
+        for entry in saved["channels"]:
+            if all(entry.get(key) and os.path.isfile(entry[key]) for key in ("raw", "labels")):
+                reused[entry["channel"]] = entry
 
     image_path, lif_scene, base_name = _find_first_sample(cfg)
     if image_path is None:
@@ -180,16 +224,30 @@ def _run(resources):
     print(f"[parameter_wizard_compute] Channels to calibrate: {channels}")
 
     os.makedirs(args.out_dir, exist_ok=True)
-    print("[parameter_wizard_compute] Splitting channels...")
     brightfield = (cfg.get("input_type") == "vsi"
                    and cfg.get("slide_signal_type") == "brightfield")
-    use_microsam2 = cfg.get("seg_backend") == "microsam2"
-    split_paths, native_brightfield = seg.prepare_prediction_channels(
-        image_path, args.out_dir, base_name, lif_scene=lif_scene,
-        brightfield=brightfield, use_microsam2=use_microsam2)
-
-    predictor, segmenter, cellpose_model, stardist_model, microsam2_model = _setup_backend(
-        cfg, resources)
+    backend = cfg.get("seg_backend")
+    native_color = ((backend == "microsam2" and cfg.get("seg_microsam2_preprocess_mode") == "native")
+                    or (backend == "cellpose" and cfg.get("seg_preprocess_mode") == "native"))
+    if comparison and (comparison["scene"] != lif_scene or
+                       tuple(comparison["source"]) != file_identity(image_path)):
+        print("[parameter_wizard_compute] The input changed since the model comparison. "
+              "Using the first image for calibration.")
+        comparison = None
+        reused.clear()
+    print("[parameter_wizard_compute] Preparing channels for calibration...")
+    if comparison:
+        split_paths, source_rgb, native_brightfield = _prepare_calibration_patch(
+            image_path, lif_scene, base_name, args.out_dir, channels, comparison, reused,
+            brightfield, native_color)
+    else:
+        split_paths, native_brightfield = seg.prepare_prediction_channels(
+            image_path, args.out_dir, base_name, lif_scene=lif_scene,
+            brightfield=brightfield, native_color=native_color)
+        source_rgb = image_path if brightfield else None
+    if any(ch in split_paths and ch not in reused for ch in channels):
+        predictor, segmenter, cellpose_model, stardist_model, microsam2_model = _setup_backend(
+            cfg, resources)
 
     # Match the configured tiling/preprocessing exactly, and disable every
     # post-filter (size/ratio/intensity) so the user sees every object the
@@ -197,6 +255,7 @@ def _run(resources):
     # Match production tile behavior. Brightfield runs process every tile
     # because the fluorescence-style empty-tile rule would miss dark cells.
     seg.PREPROCESS_MODE = cfg.get("seg_preprocess_mode", "local_bg_subtract")
+    seg.MICROSAM2_PREPROCESS_MODE = cfg.get("seg_microsam2_preprocess_mode") or "native"
     seg.SLIDE_SIGNAL_TYPE = "brightfield" if brightfield else "fluorescence"
     seg.SEG_BACKEND = str(cfg.get("seg_backend") or "microsam")
     seg.CELLPOSE_VARIANT = str(cfg.get("seg_cellpose_variant") or "cpsam")
@@ -255,7 +314,7 @@ def _run(resources):
 
         manifest["channels"].append({
             "channel": ch, "raw": tiff_path, "labels": labels_path, "n_objects": n_objects,
-            "source_rgb": image_path if brightfield else None,
+            "source_rgb": source_rgb,
         })
         seg._free_memory()
 

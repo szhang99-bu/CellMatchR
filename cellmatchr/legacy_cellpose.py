@@ -84,10 +84,12 @@ def ensure_runtime(variant: str) -> tuple[str, str]:
 
 def segmentation_command(script: str, config_path: str, config: dict) -> tuple[list[str], dict]:
     """Use the isolated runtime for legacy Cellpose prediction and wizard runs."""
+    from cellmatchr.config import channel_model_groups
+
     variant = str(config.get("seg_cellpose_variant") or "cpsam").strip().lower()
     if (Path(script).name not in {"segmentation.py", "parameter_wizard_compute.py"}
             or str(config.get("seg_backend") or "").lower() != "cellpose"
-            or variant == "cpsam"):
+            or variant == "cpsam" or channel_model_groups(config)):
         return [sys.executable, script, "--config", config_path], os.environ.copy()
     python, model = ensure_runtime(variant)
     environment = os.environ.copy()

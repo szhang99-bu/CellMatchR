@@ -33,6 +33,7 @@ else:
 
 from cellmatchr.microsam2 import DEFAULT_MODEL as MICROSAM2_DEFAULT_MODEL
 from cellmatchr.microsam2 import DISPLAY_NAME as MICROSAM2_DISPLAY, MicroSam2, preprocessing_name
+from cellmatchr.file_paths import prediction_channel
 
 
 def _save_png(path, image):
@@ -117,6 +118,7 @@ CELLPOSE_CELLPROB_THRESHOLD = 0.0  # lower = more (smaller/dimmer) cells
 
 MODEL_TYPE = "vit_b_lm"
 MICROSAM2_MODEL = MICROSAM2_DEFAULT_MODEL
+MICROSAM2_PREPROCESS_MODE = "native"
 
 # Options:
 # "raw_percentile"
@@ -805,6 +807,7 @@ def segment_by_tiling(
     stardist_model=None,
     microsam2_model=None,
     native_brightfield=None,
+    channel_profile=None,
     **generate_kwargs
 ):
     if ndim != 2:
@@ -862,8 +865,13 @@ def segment_by_tiling(
     _min_raw_max  = MIN_TILE_RAW_MAX * _sig_scale
     _bright_thresh = BRIGHT_PIXEL_THRESHOLD * _sig_scale
 
-    preprocess = (preprocessing_name(SLIDE_SIGNAL_TYPE == "brightfield")
-                  if microsam2_model is not None else PREPROCESS_MODE)
+    mode = MICROSAM2_PREPROCESS_MODE if microsam2_model is not None else PREPROCESS_MODE
+    if channel_profile:
+        mode = channel_profile["seg_microsam2_preprocess_mode" if microsam2_model is not None
+                               else "seg_preprocess_mode"]
+    native_input = mode == "native" and (microsam2_model is not None or cellpose_model is not None)
+    preprocess = (preprocessing_name(SLIDE_SIGNAL_TYPE == "brightfield", mode)
+                  if microsam2_model is not None else mode)
     print(f"    Preprocess mode: {preprocess}")
     print(f"    Tiles: {len(coords)} | skip-empty: {do_skip_empty} | "
           f"data max≈{_gmax:.0f} (signal thresh scaled ×{_sig_scale:.3f})")
@@ -872,6 +880,17 @@ def segment_by_tiling(
         print(f"    Debug folder: {debug_folder}")
     else:
         print("    Tile PNG debug saving is OFF.")
+
+    if cellpose_model is not None:
+        profile = channel_profile or {}
+        diameter = float(profile.get("seg_cellpose_diameter", CELLPOSE_DIAMETER))
+        cellpose_options = {
+            "diameter": diameter if diameter > 0 else None,
+            "flow_threshold": float(profile.get("seg_cellpose_flow_threshold", CELLPOSE_FLOW_THRESHOLD)),
+            "cellprob_threshold": float(profile.get("seg_cellpose_cellprob_threshold", CELLPOSE_CELLPROB_THRESHOLD)),
+        }
+        if CELLPOSE_VARIANT != "cpsam":
+            cellpose_options["channels"] = [0, 0]
 
     debug_saved = 0
     skipped_empty_tiles = 0
@@ -930,15 +949,19 @@ def segment_by_tiling(
 
         processed_tiles += 1
 
-        if microsam2_model is None:
+        if not native_input:
             processed_uint8, tile_data_rgb = preprocess_tile_for_sam(
-                tile_data, mode=PREPROCESS_MODE)
+                tile_data, mode=mode)
         elif should_save_debug_images():
             processed_uint8 = robust_percentile_normalize_to_uint8(tile_data)
 
-        if microsam2_model is not None:
+        if native_input:
             model_input = (native_brightfield[tile_slices_global]
                            if native_brightfield is not None else tile_data)
+        else:
+            model_input = processed_uint8
+
+        if microsam2_model is not None:
             labeled_tile = microsam2_model.predict(model_input)
         elif stardist_model is not None:
             labeled_tile, _details = stardist_model.predict_instances(
@@ -947,15 +970,8 @@ def segment_by_tiling(
             labeled_tile = np.asarray(labeled_tile, dtype=np.uint32)
         elif cellpose_model is not None:
             # ── Cellpose backend ─────────────────────────────────────────────
-            # Cellpose returns a labelled mask directly. Feed it the same
-            # preprocessed grayscale tile the SAM path uses.
-            _diam = CELLPOSE_DIAMETER if (CELLPOSE_DIAMETER and CELLPOSE_DIAMETER > 0) else None
-            _cp_kwargs = dict(diameter=_diam,
-                              flow_threshold=CELLPOSE_FLOW_THRESHOLD,
-                              cellprob_threshold=CELLPOSE_CELLPROB_THRESHOLD)
-            if CELLPOSE_VARIANT != "cpsam":
-                _cp_kwargs["channels"] = [0, 0]
-            _cp_out = cellpose_model.eval(processed_uint8, **_cp_kwargs)
+            # Cellpose normalizes its input internally, including native channels.
+            _cp_out = cellpose_model.eval(model_input, **cellpose_options)
             labeled_tile = np.asarray(_cp_out[0]).astype(np.uint32)
         else:
             # ── Micro-SAM backend ────────────────────────────────────────────
@@ -1734,9 +1750,9 @@ def save_raw_split_tiffs(file_path, output_subfolder, base_name, lif_scene=None,
 
 
 def prepare_prediction_channels(file_path, output_subfolder, base_name, lif_scene,
-                                brightfield, use_microsam2):
-    """Keep original stain colors available for micro-SAM2 and save gray for measurement."""
-    if not (brightfield and use_microsam2):
+                                brightfield, use_microsam2=False, *, native_color=False):
+    """Keep original stain colors available to the model and save gray for measurement."""
+    if not (brightfield and (use_microsam2 or native_color)):
         return save_raw_split_tiffs(file_path, output_subfolder, base_name,
                                    lif_scene=lif_scene, brightfield=brightfield), None
     with tifffile.TiffFile(filesystem_path(file_path)) as tif:
@@ -1868,15 +1884,49 @@ def _restore_cached_microsam_decoder(model_type: str) -> None:
             print(f"[INFO] Restored the original cached decoder for '{model_type}'.")
 
 
+def load_microsam_model(model_type, device, checkpoint=None):
+    """Prepare the selected Micro-SAM model for prediction or filter calibration."""
+    if checkpoint:
+        from cellmatchr.retraining import microsam_architecture
+        model_type = microsam_architecture(checkpoint)
+    else:
+        from cellmatchr.model_download import (enable_mobile_sam, fetch_microsam_weight,
+                                                microsam_weights)
+        enable_mobile_sam(model_type)
+        _restore_cached_microsam_decoder(model_type)
+        registry, names = microsam_weights(model_type)
+        print(f"[MODEL] Checking Micro-SAM weights for {model_type}. "
+              "Missing files download on first use.", flush=True)
+        for name in names:
+            fetch_microsam_weight(registry, name)
+
+    try:
+        predictor, segmenter = micro_sam.automatic_segmentation.get_predictor_and_segmenter(
+            model_type=model_type, device=device, checkpoint=checkpoint or None)
+    except (KeyError, RuntimeError) as exc:
+        if checkpoint or "decoder.samplers." not in str(exc):
+            raise
+        raise RuntimeError(f"Micro-SAM could not load the {model_type} decoder. "
+                           "Update the cellmatchr environment using environment.yml.") from exc
+    print("[MODEL] Micro-SAM weights ready. Generating predictions…", flush=True)
+    return predictor, segmenter
+
+
 # =============================================================================
 # RUN PROGRESS  (lets the GUI offer "Continue a previous run")
 # =============================================================================
 
 RUN_PROGRESS_FILENAME = "_run_progress.json"
+CHANNEL_MODEL_GROUP = None
+CHANNEL_MODEL_PROFILES = {}
 
 
 def _run_progress_path(out_dir: str) -> str:
     return filesystem_path(os.path.join(out_dir, RUN_PROGRESS_FILENAME))
+
+
+def _group_progress_filename(index):
+    return f"_run_progress_model_group_{index}.json"
 
 
 def _run_identity() -> dict:
@@ -1886,10 +1936,12 @@ def _run_identity() -> dict:
         "model": (MICROSAM2_MODEL if SEG_BACKEND == "microsam2" else
                   MODEL_TYPE if SEG_BACKEND == "microsam" else
                   CELLPOSE_VARIANT if SEG_BACKEND == "cellpose" else "2D_versatile_fluo"),
-        "preprocess": (preprocessing_name(SLIDE_SIGNAL_TYPE == "brightfield")
+        "preprocess": (preprocessing_name(SLIDE_SIGNAL_TYPE == "brightfield", MICROSAM2_PREPROCESS_MODE)
                        if SEG_BACKEND == "microsam2" else PREPROCESS_MODE),
         "channels": list(CHANNELS_TO_PREDICT),
     }
+    if CHANNEL_MODEL_PROFILES:
+        identity["channel_models"] = CHANNEL_MODEL_PROFILES
     if SLIDE_SIGNAL_TYPE == "brightfield":
         identity["slide_signal_type"] = "brightfield"
     chosen = {"microsam": CUSTOM_MODEL_PATH,
@@ -2006,7 +2058,7 @@ def _check_resume_sources(out_dir: str, sources: dict,
         )
 
 
-def _check_new_run_output(out_dir: str) -> None:
+def _check_new_run_output(out_dir: str, channels=None) -> None:
     """Keep a new run from overwriting masks and their validation in place."""
     if RESUME or not os.path.isdir(out_dir):
         return
@@ -2017,7 +2069,8 @@ def _check_new_run_output(out_dir: str) -> None:
             with os.scandir(sample.path) as items:
                 for item in items:
                     if (item.is_file() and "_predict_original_ch" in item.name
-                            and item.name.lower().endswith((".tif", ".tiff"))):
+                            and item.name.lower().endswith((".tif", ".tiff"))
+                            and (channels is None or prediction_channel(item.name) in channels)):
                         raise RuntimeError(
                             "This segmentation folder already contains prediction "
                             "masks. Start a new run in a different folder, or use "
@@ -2047,6 +2100,95 @@ def _write_run_progress(out_dir, total, completed, finished, channels=None,
         print(f"  [WARNING] Could not write run progress: {exc}")
 
 
+def _run_channel_model_groups(config, groups):
+    """Process the whole image folder with one model profile at a time."""
+    from datetime import datetime
+    import json
+    from pathlib import Path
+    import subprocess
+    from tempfile import TemporaryDirectory
+    from time import sleep
+
+    from cellmatchr.config import channel_model_passes, channel_model_run_identity
+    from cellmatchr.legacy_cellpose import segmentation_command
+
+    out = config["output_root_folder"]
+    target = _run_progress_path(out)
+    identity = channel_model_run_identity(config, groups)
+    passes = channel_model_passes(groups)
+    dry = DRY_RUN and not TEST_RUN
+
+    def read_progress(path):
+        if not os.path.isfile(path):
+            return {}
+        with open(path, encoding="utf-8") as source:
+            return json.load(source)
+
+    history = [filesystem_path(os.path.join(out, _group_progress_filename(index)))
+               for index in range(1, len(passes) + 1)]
+    last = None
+
+    def update_progress():
+        nonlocal last
+        records = [read_progress(path) for path in history]
+        completed = set.intersection(*(set(item.get("completed", [])) for item in records))
+        data = {"total": max(item.get("total", 0) for item in records),
+                "completed": sorted(completed), "n_completed": len(completed),
+                "finished": all(item.get("finished") for item in records),
+                "channels": identity["channels"], "run_identity": identity,
+                "input_sources": next((item["input_sources"] for item in records if item.get("input_sources")), None)}
+        if data != last:
+            write_json_atomically(target, {**data, "updated_at": datetime.now().isoformat(timespec="seconds")})
+            last = data
+
+    if not dry:
+        _check_new_run_output(out)
+        os.makedirs(filesystem_path(out), exist_ok=True)
+        previous = read_progress(target) if RESUME else {}
+        if RESUME and previous.get("run_identity") != identity:
+            raise ValueError("The per-channel model assignments differ from the unfinished run. "
+                             "Restore its settings before continuing.")
+        if RESUME and previous.get("input_sources"):
+            files = find_input_files(ROOT_INPUT_FOLDER)
+            work, collisions = _plan_work_items(files, ROOT_INPUT_FOLDER, return_collisions=True)
+            sources = _input_source_record(ROOT_INPUT_FOLDER, files, work,
+                                           project_root=os.path.dirname(os.path.abspath(out)), input_type=INPUT_TYPE)
+            _check_resume_sources(out, sources, has_name_collisions=collisions)
+        update_progress()
+
+    failed = False
+    with TemporaryDirectory(prefix="cellmatchr-model-groups-") as scratch:
+        for index, profiles in enumerate(passes, 1):
+            prior = read_progress(history[index - 1]) if RESUME and not dry else {}
+            channel_list = ",".join(map(str, profiles))
+            if prior.get("finished"):
+                print(f"[RESUME] Model group {index} already finished (channels {channel_list}).", flush=True)
+                continue
+            profile = next(iter(profiles.values()))
+            job = {**config, **profile, "seg_channels": channel_list,
+                   "seg_per_channel_models_enabled": False, "seg_per_channel_models": profiles,
+                   "seg_resume": bool(prior)}
+            path = str(Path(scratch) / f"group-{index}.json")
+            write_json_atomically(path, job)
+            print(f"\n[MODEL] Group {index} of {len(passes)} · {profile['seg_backend']} · "
+                  f"channels {channel_list} · processing the full image folder", flush=True)
+            cmd, env = segmentation_command(__file__, path, job)
+            with subprocess.Popen(cmd + ["--channel-model-group", str(index)],
+                                  env=dict(env, PYTHONUNBUFFERED="1")) as process:
+                try:
+                    while process.poll() is None:
+                        if not dry:
+                            update_progress()
+                        sleep(0.5)
+                except BaseException:
+                    process.terminate()
+                    raise
+            failed |= process.returncode != 0
+            if not dry:
+                update_progress()
+    return int(failed or (not dry and not last["finished"]))
+
+
 # =============================================================================
 # MAIN
 # =============================================================================
@@ -2061,7 +2203,8 @@ def _run(resources):
     is_dry_run = DRY_RUN and not TEST_RUN
 
     if not is_dry_run:
-        _check_new_run_output(MAIN_OUTPUT_FOLDER)
+        group_channels = CHANNELS_TO_PREDICT if CHANNEL_MODEL_GROUP is not None else None
+        _check_new_run_output(MAIN_OUTPUT_FOLDER, group_channels)
         _check_resume_identity(MAIN_OUTPUT_FOLDER)
 
     all_files = find_input_files(ROOT_INPUT_FOLDER)
@@ -2137,40 +2280,18 @@ def _run(resources):
                 gpu=(device != "cpu"),
                 pretrained_model=chosen_model)
             print("[MODEL] Cellpose weights ready. Generating predictions…", flush=True)
-            print(f"  diameter={CELLPOSE_DIAMETER or 'auto'}  "
-                  f"flow_threshold={CELLPOSE_FLOW_THRESHOLD}  "
-                  f"cellprob_threshold={CELLPOSE_CELLPROB_THRESHOLD}")
+            if not CHANNEL_MODEL_PROFILES:
+                print(f"  diameter={CELLPOSE_DIAMETER or 'auto'}  "
+                      f"flow_threshold={CELLPOSE_FLOW_THRESHOLD}  "
+                      f"cellprob_threshold={CELLPOSE_CELLPROB_THRESHOLD}")
         elif SEG_BACKEND == "stardist":
             from cellmatchr.stardist_runtime import StarDistRuntime
             stardist_model = resources.enter_context(StarDistRuntime(STARDIST_MODEL_PATH))
             print("[MODEL] StarDist weights ready. Generating predictions…", flush=True)
             print("Segmentation backend: StarDist 2D")
         else:
-            from cellmatchr.model_download import (MICROSAM_MIRRORS, enable_mobile_sam,
-                                                    fetch_microsam_weight, microsam_weights)
             print(f"Segmentation backend: Micro-SAM (model {MODEL_TYPE})")
-            model_type = MODEL_TYPE
-            if CUSTOM_MODEL_PATH:
-                from cellmatchr.retraining import microsam_architecture
-                model_type = microsam_architecture(CUSTOM_MODEL_PATH)
-            else:
-                enable_mobile_sam(model_type)
-                _restore_cached_microsam_decoder(model_type)
-                registry, names = microsam_weights(model_type)
-                if any(not os.path.isfile(registry.abspath / name) for name in names):
-                    print(f"[MODEL] Downloading Micro-SAM weights for {model_type}. "
-                          "First use may take several minutes.", flush=True)
-                    for name in names:
-                        if name in MICROSAM_MIRRORS and not os.path.isfile(registry.abspath / name):
-                            fetch_microsam_weight(registry, name)
-                else:
-                    print(f"[MODEL] Loading Micro-SAM model {model_type} from the cache…", flush=True)
-            predictor, segmenter = micro_sam.automatic_segmentation.get_predictor_and_segmenter(
-                model_type=model_type,
-                device=device,
-                checkpoint=CUSTOM_MODEL_PATH or None,
-            )
-            print("[MODEL] Micro-SAM weights ready. Generating predictions…", flush=True)
+            predictor, segmenter = load_microsam_model(MODEL_TYPE, device, CUSTOM_MODEL_PATH)
 
     generate_kwargs = {
         "min_size": MIN_OBJECT_SIZE,
@@ -2189,7 +2310,14 @@ def _run(resources):
     _completed = set()
     failures = 0
     brightfield = INPUT_TYPE == "vsi" and SLIDE_SIGNAL_TYPE == "brightfield"
-    preprocess = preprocessing_name(brightfield) if microsam2_model is not None else PREPROCESS_MODE
+    preprocess_key = "seg_microsam2_preprocess_mode" if microsam2_model is not None else "seg_preprocess_mode"
+    default_preprocess = MICROSAM2_PREPROCESS_MODE if microsam2_model is not None else PREPROCESS_MODE
+    channel_preprocessing = {}
+    for channel in CHANNELS_TO_PREDICT:
+        profile = CHANNEL_MODEL_PROFILES.get(str(channel), {})
+        mode = profile.get(preprocess_key, default_preprocess)
+        channel_preprocessing[channel] = (preprocessing_name(brightfield, mode)
+                                          if microsam2_model is not None else mode)
     if not RESUME or not os.path.isfile(_run_progress_path(MAIN_OUTPUT_FOLDER)):
         _write_run_progress(MAIN_OUTPUT_FOLDER, _total_samples, _completed,
                             finished=False, channels=CHANNELS_TO_PREDICT,
@@ -2205,7 +2333,7 @@ def _run(resources):
         def _predict_path(ch):
             return filesystem_path(os.path.join(
                 output_subfolder,
-                f"{base_name}_predict_original_ch{ch}_{preprocess}_tile2048.tif"))
+                f"{base_name}_predict_original_ch{ch}_{channel_preprocessing[ch]}_tile2048.tif"))
 
         # Resume: if every requested channel for this sample is already
         # segmented, skip it entirely (don't even re-read/re-split the file).
@@ -2229,7 +2357,8 @@ def _run(resources):
                 base_name,
                 lif_scene=lif_scene,
                 brightfield=brightfield,
-                use_microsam2=microsam2_model is not None,
+                native_color=((microsam2_model is not None and MICROSAM2_PREPROCESS_MODE == "native")
+                              or (cellpose_model is not None and PREPROCESS_MODE == "native")),
             )
 
             for ch_to_predict in CHANNELS_TO_PREDICT:
@@ -2256,6 +2385,7 @@ def _run(resources):
 
                 print(f"\n  - Predicting on Channel {ch_to_predict}...")
 
+                preprocess = channel_preprocessing[ch_to_predict]
                 tiff_path = split_tiff_paths[ch_to_predict]
                 image_data = read_tiff(tiff_path).astype(np.uint16)
 
@@ -2288,6 +2418,7 @@ def _run(resources):
                     stardist_model=stardist_model,
                     microsam2_model=microsam2_model,
                     native_brightfield=native_brightfield,
+                    channel_profile=CHANNEL_MODEL_PROFILES.get(str(ch_to_predict)),
                     **generate_kwargs
                 )
 
@@ -2359,7 +2490,7 @@ def _apply_config(config_path: str) -> None:
     import json
     global ROOT_INPUT_FOLDER, MAIN_OUTPUT_FOLDER, CHANNELS_TO_PREDICT, PROJECT_OUTPUT_FOLDER
     global INPUT_TYPE, SLIDE_SIGNAL_TYPE
-    global MODEL_TYPE, MICROSAM2_MODEL, PREPROCESS_MODE
+    global MODEL_TYPE, MICROSAM2_MODEL, MICROSAM2_PREPROCESS_MODE, PREPROCESS_MODE
     global MIN_OBJECT_SIZE, MAX_OBJECT_SIZE, MAX_MAJOR_MINOR_RATIO, RAW_MEAN_MIN, RAW_MEAN_MAX
     global TILE_SHAPE_2D, HALO_2D, FINAL_QC_DOWNSAMPLE
     global DRY_RUN, TEST_RUN, SKIP_SUBDIRS
@@ -2387,6 +2518,7 @@ def _apply_config(config_path: str) -> None:
     if str(cfg.get("seg_backend", "")).strip().lower() in ("microsam", "microsam2", "cellpose", "stardist"):
         SEG_BACKEND = str(cfg["seg_backend"]).strip().lower()
     MICROSAM2_MODEL = str(cfg.get("seg_microsam2_model") or MICROSAM2_DEFAULT_MODEL)
+    MICROSAM2_PREPROCESS_MODE = str(cfg.get("seg_microsam2_preprocess_mode") or "native")
     CUSTOM_MODEL_PATH = str(cfg.get("seg_custom_model_path") or "").strip()
     CELLPOSE_MODEL_PATH = str(cfg.get("seg_cellpose_model_path") or "").strip()
     CELLPOSE_VARIANT = str(cfg.get("seg_cellpose_variant") or "cpsam").strip().lower()
@@ -2461,13 +2593,31 @@ def _apply_config(config_path: str) -> None:
 
 if __name__ == "__main__":
     import argparse
+    import json
+    import signal
+    from cellmatchr.config import channel_model_groups
     _parser = argparse.ArgumentParser(description="CellMatchr Segmentation")
     _parser.add_argument(
         "--config",
         default=os.path.expanduser("~/.cellmatchr/config.json"),
         help="Path to CellMatchr config JSON",
     )
+    _parser.add_argument("--channel-model-group", type=int, help=argparse.SUPPRESS)
     _args, _ = _parser.parse_known_args()
+    CHANNEL_MODEL_GROUP = _args.channel_model_group
+    if CHANNEL_MODEL_GROUP is not None:
+        RUN_PROGRESS_FILENAME = _group_progress_filename(CHANNEL_MODEL_GROUP)
     if os.path.exists(_args.config):
         _apply_config(_args.config)
+        with open(_args.config, encoding="utf-8") as _source:
+            _config = json.load(_source)
+        if CHANNEL_MODEL_GROUP is not None:
+            CHANNEL_MODEL_PROFILES = _config["seg_per_channel_models"]
+        _groups = channel_model_groups(_config) if CHANNEL_MODEL_GROUP is None else []
+        if _groups:
+            def _terminate_groups(_signum, _frame):
+                raise SystemExit(1)
+
+            signal.signal(signal.SIGTERM, _terminate_groups)
+            raise SystemExit(_run_channel_model_groups(_config, _groups))
     raise SystemExit(main())

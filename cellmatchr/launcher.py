@@ -20,7 +20,10 @@ from .batch_processing import (BATCH_FOLDER, automatic_batch_masks, batch_input_
                                batch_settings_issue, batch_target_problem, create_batch_folder,
                                run_batch)
 from .config import (load_config, save_config, save_project_config,
-                     load_project_config, CONFIG_PATH, DEFAULT_CONFIG, PROJECT_CONFIG_FILE)
+                     load_project_config, CONFIG_PATH, DEFAULT_CONFIG, PROJECT_CONFIG_FILE,
+                     PREPROCESS_LABELS, channel_model_groups, channel_model_profile,
+                     channel_model_run_identity, per_channel_model_enabled,
+                     segmentation_model_profile, segmentation_preprocessing_modes)
 from .legacy_cellpose import segmentation_command
 from .microsam2 import (
     DEFAULT_MODEL as MICROSAM2_DEFAULT_MODEL, DISPLAY_NAME as MICROSAM2_DISPLAY,
@@ -137,11 +140,17 @@ def _model_wizard_options(config):
                 recorded = (record or {}).get("preprocess")
                 preprocess = (recorded if recorded in PREPROCESS_MODES else
                               _brightfield_preprocess_for_model(backend, model or "cpsam", "", project))
+            elif backend == "cellpose" and model == "cpsam" and not path:
+                # Background subtraction can suppress dim nuclei across entire regions.
+                preprocess = "raw_percentile"
+            if preprocess not in segmentation_preprocessing_modes(backend, is_brightfield, model or "cpsam"):
+                preprocess = DEFAULT_CONFIG["seg_preprocess_mode"]
             settings["seg_preprocess_mode"] = preprocess
         if backend == "microsam":
             settings["seg_model_type"] = model or DEFAULT_CONFIG["seg_model_type"]
         elif backend == "microsam2":
             settings["seg_microsam2_model"] = model
+            settings["seg_microsam2_preprocess_mode"] = config.get("seg_microsam2_preprocess_mode") or "native"
         elif backend == "cellpose":
             settings["seg_cellpose_variant"] = model or DEFAULT_CONFIG["seg_cellpose_variant"]
             suggested = (record or {}).get("suggested_inference")
@@ -224,6 +233,22 @@ def _first_confocal_preview_input(folder: str, extensions: tuple[str, ...],
     return None
 
 
+def _stream_segmentation_output(process, write_line):
+    """Keep the actionable failure visible while streaming the full log."""
+    error = last_line = ""
+    for output in process.stdout:
+        line = output.rstrip()
+        write_line(line)
+        if line:
+            last_line = line.lstrip()
+            if not error and last_line.startswith("[ERROR] "):
+                error = last_line.removeprefix("[ERROR] ").removeprefix("Failed: ")
+    process.wait()
+    if not error and re.match(r"(?:[\w.]+(?:Error|Exception)|Exception): ", last_line):
+        error = last_line.split(": ", 1)[1]
+    return process.returncode, error
+
+
 def _has_converter_roi_masks(folder: str) -> bool:
     """Check mask names without treating project-path characters as globs."""
     try:
@@ -251,6 +276,10 @@ def _segmentation_run_details(project_folder: str, run_name: str) -> str:
         if not isinstance(identity, dict):
             raise ValueError("run identity unavailable")
         backend = str(identity["backend"]).strip().lower()
+        if backend == "per_channel":
+            return "Per-channel models · " + ", ".join(
+                f"Ch {channel}: {SEGMENTATION_BACKENDS.get(profile['seg_backend'], profile['seg_backend'])}"
+                for channel, profile in identity["channel_models"].items())
         method = {"microsam": "Micro-SAM", "microsam2": MICROSAM2_DISPLAY,
                   "cellpose": "Cellpose",
                   "stardist": "StarDist 2D"}.get(
@@ -637,7 +666,7 @@ class CellMatchrLauncher:
             "project_name", "project_output_folder",
             "input_type", "input_root_folder", "slide_signal_type",
             "seg_channels", "seg_backend", "seg_model_type", "seg_preprocess_mode",
-            "seg_microsam2_model",
+            "seg_microsam2_model", "seg_microsam2_preprocess_mode",
             "seg_custom_model_path", "seg_cellpose_model_path", "seg_cellpose_variant",
             "seg_stardist_model_path",
             "val_mask_pattern", "val_channel_names", "val_channel_colors",
@@ -654,6 +683,7 @@ class CellMatchrLauncher:
         ]
         bool_fields = [
             "seg_test_run", "seg_dry_run", "seg_skip_subdirs", "seg_resume",
+            "seg_per_channel_models_enabled",
             "ana_enabled", "ana_coloc_enabled", "ana_save_qc",
         ]
         for k in str_fields:
@@ -1364,6 +1394,8 @@ class CellMatchrLauncher:
             variant = str(self.config.get("seg_cellpose_variant") or "cpsam").strip()
             if variant != "cpsam":
                 backend = f"cellpose_{variant}"
+        if per_channel_model_enabled(self.config, self._configured_channels()):
+            backend = "per_channel"
         stem = f"{backend}_{datetime.now():%Y%m%d_%H%M%S}"
         proj = self.config.get("project_output_folder", "").strip()
         suffix = stem
@@ -1397,6 +1429,9 @@ class CellMatchrLauncher:
 
     def _segmentation_identity_from_config(self) -> dict:
         """Match the identity stored in a new segmentation progress file."""
+        groups = channel_model_groups(self.config)
+        if groups:
+            return channel_model_run_identity(self.config, groups)
         backend = str(self.config.get("seg_backend") or "microsam").strip().lower()
         brightfield = (self.config.get("input_type") == "vsi" and
                        self.config.get("slide_signal_type") == "brightfield")
@@ -1411,7 +1446,8 @@ class CellMatchrLauncher:
         identity = {
             "backend": backend,
             "model": model,
-            "preprocess": (microsam2_preprocessing(brightfield) if backend == "microsam2"
+            "preprocess": (microsam2_preprocessing(brightfield, self.config.get("seg_microsam2_preprocess_mode"))
+                           if backend == "microsam2"
                            else str(self.config.get("seg_preprocess_mode") or "local_bg_subtract")),
             "channels": channels,
         }
@@ -2461,7 +2497,7 @@ class CellMatchrLauncher:
             return
         profile_keys = (
             "seg_channels", "seg_backend", "seg_model_type", "seg_preprocess_mode",
-            "seg_microsam2_model",
+            "seg_microsam2_model", "seg_microsam2_preprocess_mode",
             "seg_custom_model_path", "seg_cellpose_model_path",
             "seg_cellpose_variant", "seg_stardist_model_path",
             "seg_min_object_size", "seg_max_object_size", "seg_max_ratio",
@@ -2486,6 +2522,8 @@ class CellMatchrLauncher:
                 self.config.get("project_output_folder", ""))
             if backend != "microsam2":
                 self._vars["seg_preprocess_mode"].set(mode)
+            else:
+                self._vars["seg_microsam2_preprocess_mode"].set("native")
             for key in ("seg_min_object_size", "seg_max_object_size",
                         "seg_max_ratio", "seg_raw_mean_min", "seg_raw_mean_max"):
                 self._vars[key].set("0")
@@ -2740,15 +2778,18 @@ class CellMatchrLauncher:
         selected_key = [model_keys.get(self.config.get("seg_backend"), "seg_custom_model_path")]
         custom_path.set(self._vars[selected_key[0]].get())
         def _model_path_changed(*_):
+            changed = custom_path.get() != self._vars[selected_key[0]].get()
             self._vars[selected_key[0]].set(custom_path.get())
             if (self._vars["seg_backend"].get() == "cellpose"
                     and custom_path.get().strip()):
                 self._vars["seg_cellpose_variant"].set("cpsam")
-            if is_brightfield:
+            if is_brightfield and changed:
                 self._vars["seg_preprocess_mode"].set(_brightfield_preprocess_for_model(
                     self._vars["seg_backend"].get(),
                     self._vars["seg_cellpose_variant"].get(), custom_path.get().strip(),
                     self.config.get("project_output_folder", "")))
+            if changed:
+                refresh_preprocessing(self._vars["seg_backend"].get())
             refresh_model_choices(self._vars["seg_backend"].get())
         custom_path.trace_add("write", _model_path_changed)
 
@@ -2794,20 +2835,23 @@ class CellMatchrLauncher:
                 self._vars["seg_preprocess_mode"].set(_brightfield_preprocess_for_model(
                     self._vars["seg_backend"].get(), variant, path,
                     self.config.get("project_output_folder", "")))
+            refresh_preprocessing(self._vars["seg_backend"].get())
         model_choice_box.bind("<<ComboboxSelected>>", choose_model)
 
         tk.Label(g, text="Preprocessing mode:", bg=CARD, fg=FG, font=FONT).grid(
             row=3, column=0, sticky="w", pady=3)
-        _cb_prep = ttk.Combobox(
-            g, textvariable=self._vars["seg_preprocess_mode"],
-            values=["local_bg_subtract", "local_bg_subtract_mild",
-                    "raw_percentile", "tile_clahe_mild", "tile_clahe"]
-                   + (["brightfield_invert"] if is_brightfield else []),
-            state="readonly", width=24,
-        )
+        _cb_prep = ttk.Combobox(g, state="readonly", width=24)
         _cb_prep.grid(row=3, column=1, sticky="w", pady=3, padx=8)
         self._bind_combobox_scroll(_cb_prep)
-        sam2_input = tk.StringVar(value="Original RGB" if is_brightfield else "Original channel")
+
+        def refresh_preprocessing(backend):
+            key = "seg_microsam2_preprocess_mode" if backend == "microsam2" else "seg_preprocess_mode"
+            options = segmentation_preprocessing_modes(
+                backend, is_brightfield, self._vars["seg_cellpose_variant"].get())
+            field = self._vars[key]
+            if field.get() not in options:
+                field.set(DEFAULT_CONFIG[key])
+            _cb_prep.configure(textvariable=field, values=options)
         sam2_hint = tk.Label(
             model_card,
             text=("Base is recommended for Nissl. The first run sets up micro-SAM2 "
@@ -2867,12 +2911,13 @@ class CellMatchrLauncher:
 
         def _on_seg_backend_changed(*_):
             bk = _BK_REVERSE.get(self._seg_backend_disp.get(), "microsam")
+            previous = self._vars["seg_backend"].get()
             self._vars["seg_backend"].set(bk)
+            refresh_preprocessing(bk)
             self._cellpose_frame.pack_forget()
             if bk == "microsam2":
                 _cb_model.configure(textvariable=self._vars["seg_microsam2_model"],
                                     values=MICROSAM2_MODELS, state="readonly")
-                _cb_prep.configure(textvariable=sam2_input, state="disabled")
                 legacy_model_card.pack_forget()
                 sam2_hint.pack(anchor="w", pady=(4, 8), after=g)
                 return
@@ -2881,13 +2926,12 @@ class CellMatchrLauncher:
             _cb_model.configure(textvariable=self._vars["seg_model_type"],
                                 values=sam1_models,
                                 state="readonly" if bk == "microsam" else "disabled")
-            _cb_prep.configure(textvariable=self._vars["seg_preprocess_mode"], state="readonly")
             if bk == "cellpose":
                 self._cellpose_frame.pack(fill="x", pady=(6, 0))
             selected_key[0] = model_keys[bk]
             custom_path.set(self._vars[selected_key[0]].get())
             refresh_model_choices(bk)
-            if is_brightfield:
+            if is_brightfield and bk != previous:
                 self._vars["seg_preprocess_mode"].set(_brightfield_preprocess_for_model(
                     bk, self._vars["seg_cellpose_variant"].get(),
                     custom_path.get().strip(),
@@ -2900,33 +2944,46 @@ class CellMatchrLauncher:
             backend = settings["seg_backend"]
             checkpoint = settings.get(model_keys.get(backend)) or ""
             self._sync_vars_to_config()
-            config = {**self.config, **settings}
+            channels = self._configured_channels()
+            separate_models = per_channel_model_enabled(self.config, channels)
+            if separate_models and channel not in channels:
+                finished(f"Add channel {channel} to Channels to predict before assigning its model.")
+                return
+            config = self.config.copy() if separate_models else {**self.config, **settings}
+            if separate_models:
+                profiles = dict(config.get("seg_per_channel_models") or {})
+                profiles[str(channel)] = segmentation_model_profile({**config, **settings})
+                config["seg_per_channel_models"] = profiles
             if not config["seg_channels"].strip():
                 config["seg_channels"] = str(channel)
 
             def apply_to_ui(cached, can_reuse):
                 try:
-                    backend_name = SEGMENTATION_BACKENDS[backend]
-                    if self._seg_backend_disp.get() != backend_name:
-                        self._seg_backend_disp.set(backend_name)
-                    if backend in model_keys and custom_path.get() != checkpoint:
-                        custom_path.set(checkpoint)
-                    variant_changed = (backend == "cellpose" and
-                                       self._vars["seg_cellpose_variant"].get() != config["seg_cellpose_variant"])
-                    for key in (*settings, "seg_channels"):
-                        if self._vars[key].get() != str(config[key]):
-                            self._vars[key].set(config[key])
-                    if variant_changed:
-                        refresh_model_choices(backend)
+                    if not separate_models:
+                        backend_name = SEGMENTATION_BACKENDS[backend]
+                        if self._seg_backend_disp.get() != backend_name:
+                            self._seg_backend_disp.set(backend_name)
+                        if backend in model_keys and custom_path.get() != checkpoint:
+                            custom_path.set(checkpoint)
+                        variant_changed = (backend == "cellpose" and
+                                           self._vars["seg_cellpose_variant"].get() != config["seg_cellpose_variant"])
+                        for key in (*settings, "seg_channels"):
+                            if self._vars[key].get() != str(config[key]):
+                                self._vars[key].set(config[key])
+                        if variant_changed:
+                            refresh_model_choices(backend)
+                            refresh_preprocessing(backend)
                 except (OSError, KeyError, ValueError, tk.TclError) as error:
                     cached["directory"].cleanup()
                     finished(str(error))
                     return
                 self.config.update(config)
                 self._replace_model_preview_cache(cached)
-                message = f"Selected {result['name']}."
+                update_channel_models()
+                message = (f"Channel {channel} uses {result['name']}. Run the wizard again for another channel."
+                           if separate_models else f"Selected {result['name']}.")
                 if can_reuse:
-                    message += " The Parameter Wizard can reuse this preview."
+                    message += " The Parameter Wizard will calibrate around this patch."
                 model_feedback.configure(text=message)
                 model_feedback.pack(anchor="w", pady=(4, 0))
                 finished()
@@ -2937,8 +2994,12 @@ class CellMatchrLauncher:
                     if checkpoint and not os.path.exists(filesystem_path(checkpoint)):
                         raise ValueError("This checkpoint is unavailable on this computer.")
                     cached = self._build_model_preview_cache(
-                        config, settings, result, channel, comparison["preview"], comparison)
+                        {**config, **settings}, settings, result, channel, comparison["preview"], comparison)
                     can_reuse = self._preview_matches(cached, config, self._configured_channels(config))
+                    project = config.get("project_output_folder")
+                    if separate_models and project and os.path.isdir(project):
+                        from .model_wizard_archive import publish
+                        publish(cached["archive"], project, f"channel-{channel}")
                     save_config(config)
                     save_project_config(config)
                 except Exception as error:
@@ -2950,23 +3011,80 @@ class CellMatchrLauncher:
 
             threading.Thread(target=worker, daemon=True).start()
 
-        wizard_row = tk.Frame(model_card, bg=CARD)
-        wizard_row.pack(fill="x", pady=(7, 0))
+        model_wizard_row = tk.Frame(model_card, bg=CARD)
+        model_wizard_row.pack(fill="x", pady=(7, 0))
         project_folder = self.config.get("project_output_folder", "")
         has_saved_preview = project_folder and (Path(project_folder) / MODEL_PREVIEW_FOLDER).is_dir()
         self._model_wizard_btn = tk.Button(
-            wizard_row, text="🪄  Model Selection Wizard",
+            model_wizard_row, text="🪄  Model Selection Wizard",
             command=lambda: self._launch_model_wizard(apply_model_preview),
             bg=ACCENT, fg="#000000", activeforeground="#000000", relief="flat",
             font=FONT_BOLD, padx=12, pady=6,
             state="normal" if _PIL and (input_ok or has_saved_preview) else "disabled",
         )
         self._model_wizard_btn.pack(side="left")
-        tk.Label(wizard_row, text="Recommended. Compare models on a small patch and apply "
+        tk.Label(model_wizard_row, text="Recommended. Compare models on a small patch and apply "
                  "the settings for the one you choose.",
                  bg=CARD, fg=FG, font=FONT, wraplength=410, justify="left").pack(side="left", padx=10)
         model_feedback = tk.Label(model_card, text="", bg=CARD, fg=GREEN, font=FONT,
                                   wraplength=650, justify="left")
+
+        channel_models_card = tk.Frame(model_card, bg=CARD)
+        channel_models_rows = tk.Frame(channel_models_card, bg=CARD)
+
+        def save_channel_models():
+            self._sync_vars_to_config()
+            save_config(self.config)
+            save_project_config(self.config)
+            update_channel_models()
+
+        tk.Checkbutton(channel_models_card, text="Use different models and preprocessing per channel",
+                       variable=self._vars["seg_per_channel_models_enabled"], command=save_channel_models,
+                       bg=CARD, fg=FG, selectcolor=CARD, activebackground=CARD, font=FONT).pack(anchor="w")
+
+        def reset_channel_model(channel):
+            profiles = dict(self.config.get("seg_per_channel_models") or {})
+            profiles.pop(str(channel), None)
+            self.config["seg_per_channel_models"] = profiles
+            save_channel_models()
+
+        def update_channel_models(*_):
+            if not channel_models_card.winfo_exists():
+                return
+            channels = sorted({int(part) for part in self._vars["seg_channels"].get().split(",")
+                               if part.strip().isdigit()})
+            if is_brightfield or len(channels) < 2:
+                channel_models_card.pack_forget()
+                return
+            channel_models_card.pack(fill="x", pady=(10, 0), after=model_wizard_row)
+            for widget in channel_models_rows.winfo_children():
+                widget.destroy()
+            if not self._vars["seg_per_channel_models_enabled"].get():
+                channel_models_rows.pack_forget()
+                return
+            channel_models_rows.pack(fill="x", padx=(16, 0))
+            tk.Label(channel_models_rows, text="In the Model Selection Wizard, compare and apply one channel. "
+                     "Reopen it and select another channel to assign its model.",
+                     bg=CARD, fg=FG, font=FONT, wraplength=720, justify="left").pack(anchor="w", pady=(3, 6))
+            profiles = self.config.get("seg_per_channel_models") or {}
+            for channel in channels:
+                row = tk.Frame(channel_models_rows, bg=CARD)
+                row.pack(fill="x", pady=2)
+                label = "Uses shared settings above"
+                if str(channel) in profiles:
+                    profile = channel_model_profile(self.config, channel)
+                    saved_backend = profile["seg_backend"]
+                    path = profile.get(model_keys.get(saved_backend), "")
+                    model = os.path.basename(path) if path else next((profile[key] for key in (
+                        "seg_model_type", "seg_microsam2_model", "seg_cellpose_variant") if key in profile), "")
+                    prep = profile.get("seg_microsam2_preprocess_mode") or profile.get("seg_preprocess_mode")
+                    label = " · ".join(part for part in (SEGMENTATION_BACKENDS[saved_backend], model,
+                                                        PREPROCESS_LABELS.get(prep, prep)) if part)
+                    ttk.Button(row, text="Use shared settings", command=lambda ch=channel: reset_channel_model(ch)).pack(side="right")
+                tk.Label(row, text=f"Channel {channel}   {label}", bg=CARD, fg=FG, font=FONT).pack(side="left")
+
+        self._vars["seg_channels"].trace_add("write", update_channel_models)
+        update_channel_models()
 
         filt_card = self._card(parent, "Object Filtering")
         wizard_row = tk.Frame(filt_card, bg=CARD)
@@ -2987,7 +3105,8 @@ class CellMatchrLauncher:
             state="normal" if input_ok else "disabled",
         )
         self._wizard_btn.pack(side="left")
-        self._wizard_status = tk.Label(_wiz_btn_row, text="", bg=CARD, fg=FG, font=FONT)
+        self._wizard_status = tk.Label(_wiz_btn_row, text="", bg=CARD, fg=FG, font=FONT,
+                                       wraplength=450, justify="left")
         self._wizard_status.pack(side="left", padx=10)
         self._wizard_progress = ttk.Progressbar(wizard_row, mode="indeterminate", length=400)
         self._wizard_progress.pack(anchor="w", pady=(6, 0))
@@ -3923,25 +4042,26 @@ class CellMatchrLauncher:
         # A named model is trained from one channel. Keep multi-channel runs
         # possible, but make cross-channel reuse an explicit choice.
         from .retraining import list_trained_models
-        backend = self.config.get("seg_backend", "microsam")
-        model_key = {"microsam": "seg_custom_model_path",
-                     "cellpose": "seg_cellpose_model_path",
-                     "stardist": "seg_stardist_model_path"}.get(backend)
-        selected_model = str(self.config.get(model_key) or "") if model_key else ""
-        if selected_model:
-            try:
-                requested_channels = {int(part.strip()) for part in channels.split(",")}
-            except ValueError:
-                requested_channels = set()
+        try:
+            requested_channels = {int(part) for part in channels.split(",") if part.strip()}
+            profiles = channel_model_groups(self.config) or [(requested_channels, self.config)]
+        except (ValueError, KeyError, TypeError):
+            self._seg_status.config(text="Use comma-separated channel numbers and valid models in Step 3.", fg=RED)
+            return
+        for used_channels, profile in profiles:
+            backend = profile.get("seg_backend", "microsam")
+            model_key = SEGMENTATION_CHECKPOINT_KEYS.get(backend)
+            selected_model = str(profile.get(model_key) or "") if model_key else ""
+            if not selected_model:
+                continue
             for record in list_trained_models(
                     self.config.get("project_output_folder", ""), backend):
                 if os.path.normpath(record["model_path"]) != os.path.normpath(selected_model):
                     continue
-                if requested_channels - {record["channel"]} and not messagebox.askyesno(
+                if set(used_channels) - {record["channel"]} and not messagebox.askyesno(
                     "Use a model on other channels?",
                     f"{record['name']} was trained on channel {record['channel']}, "
-                    f"but this run includes {channels}. The same model will be used "
-                    "on every selected channel. Continue?",
+                    f"but it is assigned to channels {', '.join(map(str, sorted(used_channels)))}. Continue?",
                     parent=self.root, default=messagebox.NO, icon="warning"):
                     return
                 break
@@ -4036,29 +4156,29 @@ class CellMatchrLauncher:
                                     "Preparing the selected Cellpose model; first use "
                                     "downloads its weights and separate runtime…")
                 command, environment = segmentation_command(script, CONFIG_PATH, self.config)
+                environment["PYTHONUNBUFFERED"] = "1"
                 proc = subprocess.Popen(
                     command, env=environment,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, bufsize=1,
                 )
                 self._track_proc(proc, "Segmentation")
-                for line in proc.stdout:
-                    self.root.after(0, _seg_log_line, line.rstrip())
-                proc.wait()
-                ok = proc.returncode == 0
+                rc, detail = _stream_segmentation_output(
+                    proc, lambda line: self.root.after(0, _seg_log_line, line))
+
                 def _done():
                     try:
                         self._seg_progress.stop()
                         self._seg_run_btn.config(state="normal", text="▶  Run Segmentation")
                         if hasattr(self, "_seg_resume_btn"):
                             self._seg_resume_btn.config(state="normal")
-                        if ok:
-                            self._seg_status.config(text="✔  Segmentation complete.", fg=GREEN)
+                        if rc == 0:
                             _seg_log_line("\n✔  Segmentation complete.")
+                            self._seg_status.config(text="✔  Segmentation complete.", fg=GREEN)
                         else:
-                            self._seg_status.config(
-                                text=f"✗  Failed (exit {proc.returncode}).", fg=RED)
-                            _seg_log_line(f"\n✗  Failed (exit code {proc.returncode}).")
+                            _seg_log_line(f"\n✗  Failed (exit code {rc}).")
+                            reason = detail[:140] or f"Failed (exit {rc}). See the log below."
+                            self._seg_status.config(text=f"✗  {reason}", fg=RED)
                     except tk.TclError:
                         pass
                 self.root.after(0, _done)
@@ -4112,6 +4232,11 @@ class CellMatchrLauncher:
                 review = load(recent["archive"])
             except (OSError, KeyError, TypeError, ValueError):
                 pass
+        channels = self._configured_channels(snapshot)
+        if per_channel_model_enabled(snapshot, channels):
+            profiles = snapshot.get("seg_per_channel_models") or {}
+            if any(str(channel) not in profiles for channel in channels):
+                review = None
         if review is None and not os.path.isdir(input_folder):
             messagebox.showwarning("Choose an input folder", "Select your images in Step 2.",
                                    parent=self.root)
@@ -4120,10 +4245,7 @@ class CellMatchrLauncher:
         try:
             models, defaults = _model_wizard_options(snapshot)
             self._model_wizard = ModelWizard(self.root, snapshot, models, defaults, apply_model,
-                                              self._launch_parameter_wizard, self._track_proc,
-                                              saved=review, can_reuse=bool(review and self._preview_matches(
-                                                  self._archived_preview_key(review), snapshot,
-                                                  self._configured_channels())))
+                                              self._track_proc, saved=review)
         except (OSError, ValueError) as error:
             messagebox.showerror("Could not open the Model Selection Wizard", str(error),
                                  parent=self.root)
@@ -4135,12 +4257,15 @@ class CellMatchrLauncher:
         return {int(part.strip()) for part in str(config.get("seg_channels") or "").split(",")
                 if part.strip().isdigit()}
 
-    def _cache_selected_model_preview(self, settings, result, channel, preview, comparison=None) -> None:
-        cached = self._build_model_preview_cache(self.config, settings, result, channel, preview, comparison)
+    def _cache_selected_model_preview(self, settings, result, channel, preview, comparison=None,
+                                      *, capture_archive=True) -> None:
+        cached = self._build_model_preview_cache(self.config, settings, result, channel, preview,
+                                                 comparison, capture_archive=capture_archive)
         self._replace_model_preview_cache(cached)
 
     @staticmethod
-    def _build_model_preview_cache(config, settings, result, channel, preview, comparison=None):
+    def _build_model_preview_cache(config, settings, result, channel, preview, comparison=None,
+                                   *, capture_archive=True):
         from .model_wizard_compute import file_identity, write_json
 
         inputs = ("project_output_folder", "input_root_folder", "input_type",
@@ -4159,18 +4284,23 @@ class CellMatchrLauncher:
                 shutil.copyfile(result[item], target)
                 entry[item] = str(target)
         manifest = dest / "parameter_wizard_manifest.json"
-        write_json(manifest, {
+        data = {
             "base_name": preview["sample"], "channels": [entry],
             "slide_signal_type": "brightfield" if preview["brightfield"] else "fluorescence",
-        })
+        }
+        box = comparison["box"] if comparison else None
+        if box:
+            data["comparison"] = {"channel": channel, "box": box, "source": preview["source_path"],
+                                  "scene": preview["scene"]}
+        write_json(manifest, data)
         archive = dest / "comparison"
-        if comparison:
+        if comparison and capture_archive:
             from .model_wizard_archive import capture
             capture(archive, comparison, result, signature, model_identity)
         return {
             "directory": directory, "manifest": str(manifest), "channel": channel,
             "signature": signature, "source": tuple(preview["source_path"]), "scene": preview["scene"],
-            "model": model_identity, "archive": archive,
+            "model": model_identity, "archive": archive, "box": box,
         }
 
     def _replace_model_preview_cache(self, cached):
@@ -4187,8 +4317,11 @@ class CellMatchrLauncher:
                 "model": tuple(comparison["model_identity"]) if comparison["model_identity"] else None}
 
     def _preview_matches(self, cached, config, channels):
-        if (not cached or cached["channel"] not in channels or
-                any(config.get(key) != value for key, value in cached["signature"].items())):
+        if not cached or cached["channel"] not in channels:
+            return False
+        if per_channel_model_enabled(config, self._configured_channels(config)):
+            config = {**config, **channel_model_profile(config, cached["channel"])}
+        if any(config.get(key) != value for key, value in cached["signature"].items()):
             return False
         from .model_wizard_compute import file_identity
 
@@ -4211,8 +4344,11 @@ class CellMatchrLauncher:
         for comparison in saved(config.get("project_output_folder")):
             if self._preview_matches(self._archived_preview_key(comparison), config, channels):
                 result = next(item for item in comparison["results"] if item["name"] == comparison["chosen"])
-                self._cache_selected_model_preview(comparison["models"][comparison["chosen"]],
-                                                   result, comparison["channel"], comparison["preview"])
+                settings = comparison["models"][comparison["chosen"]]
+                restored = self._build_model_preview_cache(
+                    {**config, **settings}, settings, result, comparison["channel"],
+                    comparison["preview"], comparison, capture_archive=False)
+                self._replace_model_preview_cache(restored)
                 return self._model_preview_cache
         return None
 
@@ -4232,8 +4368,8 @@ class CellMatchrLauncher:
             log(f"Model comparison saved to {path}")
 
     def _launch_parameter_wizard(self) -> None:
-        """Launch the Parameter Wizard: runs unfiltered segmentation on the
-        first sample only (parameter_wizard_compute.py, headless), then
+        """Launch the Parameter Wizard: runs unfiltered segmentation on an
+        expanded comparison patch or the first sample (headless), then
         opens a napari window per channel (parameter_wizard.py) so the user
         can pick example objects by eye instead of guessing filter numbers.
 
@@ -4268,14 +4404,15 @@ class CellMatchrLauncher:
         save_project_config(self.config)
         config = self.config.copy()
         cached = self._matching_model_preview(config, requested_channels)
+        expand_patch = bool(cached and cached.get("box"))
 
         out_dir = os.path.join(proj, "ParameterWizard_preview")
         manifest_path = os.path.join(out_dir, "parameter_wizard_manifest.json")
 
         self._wizard_btn.config(state="disabled", text="Running…")
         self._wizard_status.config(
-            text=(f"Reusing the model comparison patch for channel {cached['channel']}…"
-                  if cached else "Preparing unfiltered predictions…"), fg=ACCENT)
+            text=("Preparing a larger calibration area around the model comparison…"
+                  if expand_patch else "Preparing unfiltered predictions…"), fg=ACCENT)
         self._wizard_progress.start(12)
 
         def _log_line(line: str) -> None:
@@ -4298,16 +4435,15 @@ class CellMatchrLauncher:
             except tk.TclError:
                 pass
 
-        def _run_and_stream(cmd: list, environment: dict | None = None) -> int:
+        def _run_and_stream(cmd: list, environment: dict | None = None) -> tuple[int, str]:
             proc = subprocess.Popen(
-                cmd, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                cmd, env=dict(environment or os.environ, PYTHONUNBUFFERED="1"),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1,
             )
             self._track_proc(proc, "Parameter Wizard")
-            for line in proc.stdout:
-                self.root.after(0, _log_line, line.rstrip())
-            proc.wait()
-            return proc.returncode
+            return _stream_segmentation_output(
+                proc, lambda line: self.root.after(0, _log_line, line))
 
         def _thread():
             try:
@@ -4315,19 +4451,21 @@ class CellMatchrLauncher:
                 display_manifest = manifest_path
                 reuse_args = []
                 if cached:
-                    self.root.after(0, _log_line,
-                                    f"Using the model comparison patch for channel {cached['channel']}.")
+                    if expand_patch:
+                        self.root.after(0, _log_line, "Calibrating around the selected model comparison patch.")
                     reuse_args = ["--reuse-manifest", cached["manifest"]]
-                if cached and requested_channels == {cached["channel"]}:
+                if cached and not expand_patch and requested_channels == {cached["channel"]}:
                     display_manifest = cached["manifest"]
                 else:
                     self.root.after(0, _log_line, "▶  Parameter Wizard — unfiltered segmentation")
                     command, environment = segmentation_command(
                         self._script("parameter_wizard_compute.py"), CONFIG_PATH, config)
-                    rc = _run_and_stream(command + ["--out-dir", out_dir] + reuse_args, environment)
+                    rc, detail = _run_and_stream(
+                        command + ["--out-dir", out_dir] + reuse_args, environment)
                     if rc != 0:
                         self.root.after(0, _log_line, f"\n✗  Segmentation failed (exit {rc}).")
-                        self.root.after(0, _restore, f"✗  Segmentation failed (exit {rc}).", RED)
+                        reason = detail[:140] or f"Segmentation failed (exit {rc}). See the Run Segmentation log."
+                        self.root.after(0, _restore, f"✗  {reason}", RED)
                         return
 
                 self.root.after(0, _log_line, f"\n{'─'*60}")
@@ -4335,7 +4473,7 @@ class CellMatchrLauncher:
                 self.root.after(0, _log_line, f"{'─'*60}")
                 self.root.after(0, lambda: self._wizard_status.config(
                     text="Opening napari — pick your objects there…", fg=ACCENT))
-                rc = _run_and_stream([
+                rc, detail = _run_and_stream([
                     sys.executable, self._script("parameter_wizard.py"),
                     "--config", CONFIG_PATH, "--manifest", display_manifest,
                 ])
@@ -4358,8 +4496,9 @@ class CellMatchrLauncher:
                         _log_line("\n✔  Parameter Wizard finished — filter values updated.")
                         _restore("✔  Filter values updated below.", GREEN)
                     else:
-                        _restore(f"✗  Failed (exit {rc}).", RED)
                         _log_line(f"\n✗  Parameter Wizard failed (exit code {rc}).")
+                        reason = detail[:140] or f"Failed (exit {rc}). See the Run Segmentation log."
+                        _restore(f"✗  {reason}", RED)
                 self.root.after(0, _done)
             except Exception as exc:
                 self.root.after(0, _restore, f"✗  {exc}", RED)
@@ -5719,8 +5858,9 @@ class CellMatchrLauncher:
         backend_var.trace_add("write", refresh_default_model_name)
         channel_var.trace_add("write", refresh_default_model_name)
         epochs_var = tk.StringVar(value="20")
-        preprocess_var = tk.StringVar(value=self.config.get("seg_preprocess_mode")
-                                     or "local_bg_subtract")
+        training_preprocess = self.config.get("seg_preprocess_mode") or "local_bg_subtract"
+        preprocess_var = tk.StringVar(value="raw_percentile" if training_preprocess == "native"
+                                     else training_preprocess)
         base_var = tk.StringVar()
         use_var = tk.BooleanVar(value=False)
         grid = tk.Frame(card, bg=CARD)

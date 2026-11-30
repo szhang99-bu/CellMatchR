@@ -9,7 +9,7 @@ import re
 import sys
 import tempfile
 
-from .config import PROJECT_CONFIG_FILE
+from .config import PROJECT_CONFIG_FILE, channel_model_groups
 from .file_paths import filesystem_path
 from .legacy_cellpose import segmentation_command
 from .roi_mask_matching import roi_mask_files
@@ -98,15 +98,20 @@ def batch_settings_issue(config):
     except (KeyError, TypeError, ValueError, OverflowError):
         return 2, "Check the object filters, tile sizes, and QC downsampling in Segmentation."
 
-    backend = config.get("seg_backend")
     checkpoint_key = {"microsam": "seg_custom_model_path", "cellpose": "seg_cellpose_model_path",
                       "stardist": "seg_stardist_model_path", "microsam2": None}
-    if backend not in checkpoint_key:
+    try:
+        model_groups = channel_model_groups(config) or [(channels, config)]
+    except (TypeError, ValueError, KeyError):
         return 2, "Choose a segmentation backend and model."
-    key = checkpoint_key[backend]
-    checkpoint = str(config.get(key) or "").strip() if key else ""
-    if checkpoint and not Path(checkpoint).expanduser().exists():
-        return 2, "Locate the trained model or choose a built-in model."
+    for _, profile in model_groups:
+        backend = profile.get("seg_backend")
+        if backend not in checkpoint_key:
+            return 2, "Choose a segmentation backend and model."
+        key = checkpoint_key[backend]
+        checkpoint = str(profile.get(key) or "").strip() if key else ""
+        if checkpoint and not Path(checkpoint).expanduser().exists():
+            return 2, "Locate the trained model or choose a built-in model."
 
     try:
         primary = 0 if brightfield else int(config.get("ana_red_channel", ""))

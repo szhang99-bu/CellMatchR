@@ -6,9 +6,11 @@ import re
 import shutil
 import subprocess
 import sys
+from copy import copy
 from pathlib import Path
 from stat import S_ISREG
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 from zipfile import is_zipfile
 
 
@@ -20,8 +22,18 @@ MICROSAM_MODELS = (
     "vit_b_histopathology", "vit_l_histopathology", "vit_h_histopathology",
     "vit_b_medical_imaging", "vit_t_em_organelles", "vit_b_em_organelles", "vit_l_em_organelles",
 )
+VIT_B_LM_MIRROR = ("https://huggingface.co/amorsi/micro-sam-vit-b-lm/resolve/"
+                   "4ff9ec8a4dd368d858798f0ae6b7cecd3f067609")
 MICROSAM_MIRRORS = {
     "vit_t": "https://raw.githubusercontent.com/ChaoningZhang/MobileSAM/master/weights/mobile_sam.pt",
+    "vit_b_lm": f"{VIT_B_LM_MIRROR}/model.pt",
+    "vit_b_lm_decoder": f"{VIT_B_LM_MIRROR}/decoder.pt",
+}
+# The pinned mirror files match the upstream registry and the SHA-256 of the
+# original encoder and decoder. Check both before caching bytes from the mirror.
+MICROSAM_MIRROR_SHA256 = {
+    "vit_b_lm": "ffe862fa5b58d78375506041faf0eb3927ced5b5391e8be383e6d7ac07aed924",
+    "vit_b_lm_decoder": "3a1566aada52e24299286527ec60c966d213db86ee656c67439c71c1b4182c26",
 }
 MOBILE_SAM_REVISION = "f706ad9c4eb7f219c00d9050e46328518ffb65d2"
 
@@ -145,21 +157,38 @@ def microsam_weights(model):
 
 
 def fetch_microsam_weight(registry, name):
+    from pooch import HTTPDownloader
+    from pooch.hashes import hash_matches
     import requests
 
+    downloader = HTTPDownloader(progressbar=True, timeout=(8, 30))
     try:
-        return registry.fetch(name, progressbar=True)
+        return registry.fetch(name, downloader=downloader)
     except (requests.RequestException, ValueError) as exc:
+        host = urlsplit(registry.get_url(name)).netloc
         mirror = MICROSAM_MIRRORS.get(name)
         if not mirror:
-            host = registry.get_url(name).split("/")[2]
             raise RuntimeError(f"Could not download or verify {name} from {host}. "
-                               "Retry the download or install the verified checkpoint "
-                               "in the Micro-SAM model cache.") from exc
-        print(f"[MODEL] Downloading {name} from its official alternate source…", flush=True)
-        # Pooch verifies the same registered hash regardless of which URL served the data.
-        registry.urls[name] = mirror
-        return registry.fetch(name, progressbar=True)
+                               "Retry or use Import Micro-SAM weights in Step 3.") from exc
+
+    mirror_host = urlsplit(mirror).netloc
+    print(f"[MODEL] Downloading {name} from {mirror_host} after {host} failed…", flush=True)
+    alternate = copy(registry)
+    alternate.urls = {**registry.urls, name: mirror}
+    sha256 = MICROSAM_MIRROR_SHA256.get(name)
+
+    def download_checked(url, pending, manager):
+        downloader(url, pending, manager)
+        if sha256 and not hash_matches(pending, sha256):
+            raise ValueError(f"The alternate {name} file did not match its verified SHA-256.")
+
+    try:
+        # Pooch also validates the installed Micro-SAM registry hash before
+        # moving the verified file into the shared cache.
+        return alternate.fetch(name, downloader=download_checked)
+    except (requests.RequestException, ValueError) as exc:
+        raise RuntimeError(f"Could not download or verify {name} from {host} or {mirror_host}. "
+                           "Use Import Micro-SAM weights in Step 3 to load verified local files.") from exc
 
 
 def import_microsam_weights(model, files):

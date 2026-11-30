@@ -375,6 +375,51 @@ class ModelWizardTests(unittest.TestCase):
         manifest = json.loads((target / "parameter_wizard_manifest.json").read_text())
         self.assertEqual(manifest["channels"], [entry])
 
+    def test_calibration_loads_a_missing_channel_from_the_next_sample(self):
+        first_plane = self.pixels[0]
+        tifffile.imwrite(self.source, first_plane, photometric="minisblack")
+        second = self.source.with_name("zz_multichannel.tif")
+        tifffile.imwrite(second, self.pixels, photometric="minisblack", metadata={"axes": "CYX"})
+        config = self.root / "settings.json"
+        config.write_text(json.dumps(dict(self.cfg, seg_channels="0,1,5")))
+        target = self.root / "calibration"
+        with (patch.object(parameters, "_setup_backend", return_value=(None,) * 5),
+              patch.object(parameters.seg, "segment_by_tiling",
+                           side_effect=lambda _p, _s, pixels, *a, **kw: np.zeros_like(pixels)),
+              patch("sys.argv", ["wizard", "--config", str(config), "--out-dir", str(target)])):
+            parameters.main()
+        entries = json.loads((target / "parameter_wizard_manifest.json").read_text())["channels"]
+        self.assertEqual([entry["channel"] for entry in entries], [0, 1, 5])
+        np.testing.assert_array_equal(tifffile.imread(entries[0]["raw"]), first_plane)
+        np.testing.assert_array_equal(tifffile.imread(entries[1]["raw"]), self.pixels[1])
+        self.assertEqual(entries[1]["sample"], second.stem)
+        self.assertIsNone(entries[2]["raw"])
+
+    def test_fluorescence_slide_calibrates_each_selected_plane_in_order(self):
+        from cellmatchr.vsi_converter import write_multichannel_tiff
+
+        third_plane = self.pixels[0, ::-1] + 12000
+        pixels = np.concatenate((self.pixels, third_plane[None]))
+        write_multichannel_tiff(str(self.source), np.moveaxis(pixels, 0, -1), brightfield=False)
+        config = self.root / "settings.json"
+        config.write_text(json.dumps(dict(self.cfg, slide_signal_type="fluorescence", seg_channels="2,0")))
+        target = self.root / "calibration"
+        seg = parameters.seg
+        with (patch.object(parameters, "_setup_backend", return_value=(None,) * 5),
+              patch.object(seg, "_free_memory"),
+              patch.object(seg, "segment_by_tiling", return_value=np.zeros_like(third_plane)) as predict,
+              patch("sys.argv", ["wizard", "--config", str(config), "--out-dir", str(target)])):
+            parameters.main()
+
+        manifest = json.loads((target / "parameter_wizard_manifest.json").read_text())
+        self.assertEqual(manifest["slide_signal_type"], "fluorescence")
+        self.assertEqual([channel["channel"] for channel in manifest["channels"]], [2, 0])
+        self.assertEqual(predict.call_count, 2)
+        for call, entry in zip(predict.call_args_list, manifest["channels"]):
+            expected = pixels[entry["channel"]]
+            np.testing.assert_array_equal(call.args[2], expected)
+            np.testing.assert_array_equal(tifffile.imread(entry["raw"]), expected)
+
     def test_model_failure_preserves_success_and_cache_paths(self):
         wizard.prepare(self.cfg, self.crop)
         preview = json.loads((self.crop / "preview.json").read_text())

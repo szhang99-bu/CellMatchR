@@ -5830,7 +5830,7 @@ class CellMatchrLauncher:
         card = self._card(parent, "Training data and model")
         tk.Label(card, text=(
             "Use saved mask corrections or completed cell reviews from Step 4. "
-            "Complete individual cell review to train specific labels such as YES or NO."),
+            "Complete individual cell review to train specific labels such as YES, NO, or MAYBE."),
             bg=CARD, fg=MUTED, font=FONT, wraplength=720,
             justify="left").pack(anchor="w", pady=(0, 10))
         variants = self._find_variants(SUBFOLDER["seg"])
@@ -6037,7 +6037,7 @@ class CellMatchrLauncher:
                  bg=CARD, fg=MUTED, font=("Segoe UI", 8)).pack(anchor="w")
 
         def open_model_manager():
-            from .retraining import delete_managed_model, list_trained_models
+            from .retraining import delete_managed_model, export_trained_model, list_trained_models
             manager = tk.Toplevel(self.root)
             manager.title("CellMatchR Model Manager")
             manager.geometry("1020x480")
@@ -6078,6 +6078,7 @@ class CellMatchrLauncher:
             buttons.pack(fill="x", padx=18, pady=(8, 14))
             records = {}
             project = self.config.get("project_output_folder", "")
+            exporting = False
 
             def reload_models():
                 records.clear()
@@ -6103,14 +6104,49 @@ class CellMatchrLauncher:
 
             def show_selected(_event=None):
                 selected = table.selection()
-                if not selected:
+                record = records.get(selected[0]) if selected else None
+                export_button.configure(state="normal" if record and record["available"] and not exporting
+                                        else "disabled")
+                if record is None:
                     return
-                record = records[selected[0]]
                 origin = record.get("starting_model_name") or record.get("base_model") or "Unknown"
                 detail.config(text=(f"Folder: {record['record_dir']}\n"
                                     f"Starting model: {origin}"))
 
+            def export_selected():
+                nonlocal exporting
+                selected = table.selection()
+                record = records.get(selected[0]) if selected else None
+                if exporting or not record or not record["available"]:
+                    return
+                destination = filedialog.askdirectory(parent=manager, title="Choose a folder for the model copy",
+                                                        mustexist=True)
+                if not destination:
+                    return
+                exporting = True
+                manager_status.config(text=f"Copying {record['name']}…", fg=ACCENT)
+                export_button.configure(state="disabled")
+
+                def finish(message, color):
+                    nonlocal exporting
+                    exporting = False
+                    if manager.winfo_exists():
+                        manager_status.config(text=message, fg=color)
+                        show_selected()
+
+                def copy_model():
+                    try:
+                        folder = export_trained_model(record, destination)
+                    except (OSError, ValueError) as exc:
+                        self.root.after(0, finish, f"Could not export model: {exc}", RED)
+                    else:
+                        self.root.after(0, finish, f"Model copied to {folder}", GREEN)
+
+                threading.Thread(target=copy_model, daemon=True).start()
+
             def delete_selected():
+                if exporting:
+                    return
                 selected = table.selection()
                 if not selected:
                     manager_status.config(text="Select a model first.", fg=YELLOW)
@@ -6158,14 +6194,16 @@ class CellMatchrLauncher:
             table.bind("<<TreeviewSelect>>", show_selected)
             tk.Button(buttons, text="Refresh", command=reload_models,
                       bg=ACTIVE, fg=button_fg, font=FONT, relief="flat", padx=12).pack(side="left")
+            export_button = ttk.Button(buttons, text="Export Model…", command=export_selected, state="disabled")
+            export_button.pack(side="left", padx=8)
             tk.Button(buttons, text="Delete Selected Model…", command=delete_selected,
                       bg=RED, fg="#1e1e2e", font=FONT_BOLD,
                       relief="flat", padx=12).pack(side="right")
             reload_models()
 
-        tk.Button(advanced_card, text="Model Manager…", command=open_model_manager,
+        tk.Button(library_row, text="Model Manager…", command=open_model_manager,
                   bg=ACTIVE, fg=button_fg, font=FONT_BOLD, relief="flat",
-                  padx=10, pady=5).pack(anchor="w", pady=(10, 3))
+                  padx=10, pady=5).pack(side="right", padx=(0, 6))
 
         def manual_path_changed(*_):
             if updating_starting[0]:
@@ -6299,7 +6337,8 @@ class CellMatchrLauncher:
         imported_frame.pack(fill="x", pady=(6, 2))
         gallery_state = {"examples": [], "sources": "", "generation": 0,
                          "excluded": set(), "photos": [], "choosing": False,
-                         "unfinished": [], "unavailable": []}
+                         "unfinished": [], "unavailable": [], "holdout_markers": {},
+                         "loading": False}
         start_button_ref = [None]
 
         def source_specs():
@@ -6406,8 +6445,9 @@ class CellMatchrLauncher:
         tk.Label(labels_card, text=(
             "Leave every label unchecked (default) to train on all cells kept in a saved "
             "corrected mask; individual cell verification is not required. Erased predictions "
-            "and ARTIFACT labels are background. Select labels only after completing individual "
-            "cell review; other cell types become background in that specialized model."),
+            "and ARTIFACT labels are background. After individual cell review, select the labels "
+            "to train. For example, select YES and MAYBE to include both. Unselected cell labels "
+            "become background in that training run."),
             bg=CARD, fg=MUTED, font=FONT, wraplength=740,
             justify="left").pack(anchor="w", pady=(0, 5))
         label_choices_frame = tk.Frame(labels_card, bg=CARD)
@@ -6421,7 +6461,7 @@ class CellMatchrLauncher:
                                      "and any completed cell-label counts."),
                  bg=CARD, fg=MUTED, font=FONT, wraplength=740,
                  justify="left").pack(anchor="w", pady=(0, 4))
-        gallery_summary = tk.Label(gallery_card, text="Checking corrected and reviewed images…",
+        gallery_summary = tk.Label(gallery_card, text="",
                                    bg=CARD, fg=MUTED, font=FONT, anchor="w")
         gallery_summary.pack(anchor="w", pady=(0, 4))
         gallery_canvas = tk.Canvas(gallery_card, bg=CARD, height=390,
@@ -6608,6 +6648,10 @@ class CellMatchrLauncher:
             included = matching_examples()
             mode = validation_mode_var.get()
             key = validation_key_var.get()
+            reserved = key if mode == "whole_image" and len(included) >= 2 and any(
+                item["key"] == key for item in included) else None
+            for image_key, picture in gallery_state["holdout_markers"].items():
+                picture.itemconfigure("holdout_marker", state="normal" if image_key == reserved else "hidden")
             ready = bool(gallery_state["sources"] and included and mode)
             if mode == "whole_image":
                 ready = ready and len(included) >= 2 and any(
@@ -6686,6 +6730,7 @@ class CellMatchrLauncher:
             for child in gallery_grid.winfo_children():
                 child.destroy()
             gallery_state["photos"] = []
+            gallery_state["holdout_markers"].clear()
             items = sorted(gallery_state["examples"] + gallery_state["unavailable"],
                            key=lambda entry: (entry["project_name"], entry["seg_run"], entry["sample"]))
             if not items:
@@ -6705,13 +6750,24 @@ class CellMatchrLauncher:
                 if image is not None and _PIL:
                     photo = ImageTk.PhotoImage(image)
                     gallery_state["photos"].append(photo)
-                    picture = tk.Label(tile, image=photo, bg=ACTIVE,
-                                       cursor="hand2")
+                    width, height = photo.width(), photo.height()
                 else:
-                    picture = tk.Label(tile, text=item.get("preview_error", "Preview unavailable"), bg=BG,
-                                       fg=MUTED, width=45, height=10,
-                                       wraplength=320,
-                                       cursor="hand2")
+                    photo = None
+                    width, height = 300, 150
+                picture = tk.Canvas(tile, width=width, height=height, bg=BG,
+                                    highlightthickness=0, cursor="hand2")
+                if photo is not None:
+                    picture.create_image(0, 0, image=photo, anchor="nw")
+                else:
+                    picture.create_text(width // 2, height // 2, width=width - 24,
+                                        text=item.get("preview_error", "Preview unavailable"),
+                                        fill=MUTED, justify="center", font=FONT)
+                marker_x = width - 26
+                picture.create_oval(marker_x - 20, 6, marker_x + 20, 46,
+                                    fill=GREEN, outline=BG, width=2, tags="holdout_marker")
+                picture.create_text(marker_x, 26, text="✓", fill=BG,
+                                    font=("Segoe UI", 20, "bold"), tags="holdout_marker")
+                gallery_state["holdout_markers"][item["key"]] = picture
                 picture.pack(anchor="center")
                 def reserve(_event=None, selected=item):
                     if not any(entry["key"] == selected["key"]
@@ -6766,12 +6822,20 @@ class CellMatchrLauncher:
                      "match selected labels and are included")
             update_start_state()
 
+        def spin_gallery(generation, frame=0):
+            if (generation != gallery_state["generation"] or not gallery_state["loading"]
+                    or not gallery_summary.winfo_exists()):
+                return
+            gallery_summary.config(text=f"{_SPIN[frame]}  Loading image library…")
+            self.root.after(85, spin_gallery, generation, (frame + 1) % len(_SPIN))
+
         def refresh_gallery(*_):
             gallery_state["generation"] += 1
             generation = gallery_state["generation"]
             try:
                 specs = source_specs()
             except (ValueError, OSError, KeyError) as exc:
+                gallery_state["loading"] = False
                 gallery_state["sources"] = ""
                 gallery_state["examples"] = []
                 gallery_state["unfinished"] = []
@@ -6784,6 +6848,8 @@ class CellMatchrLauncher:
             update_start_state()
             check_btn.config(state="disabled")
             status.config(text="Checking corrected and reviewed masks…", fg=ACCENT)
+            gallery_state["loading"] = True
+            spin_gallery(generation)
             def worker():
                 try:
                     from .retraining import collect_source_examples
@@ -6814,6 +6880,7 @@ class CellMatchrLauncher:
                     def finished():
                         if generation != gallery_state["generation"]:
                             return
+                        gallery_state["loading"] = False
                         try:
                             check_btn.config(state="normal")
                             gallery_state["sources"] = json.dumps(specs, sort_keys=True)
@@ -6843,8 +6910,10 @@ class CellMatchrLauncher:
                     def failed():
                         if generation != gallery_state["generation"]:
                             return
+                        gallery_state["loading"] = False
                         try:
                             check_btn.config(state="normal")
+                            gallery_summary.config(text="Could not load the image library.")
                             status.config(text=error, fg=RED)
                         except tk.TclError:
                             pass

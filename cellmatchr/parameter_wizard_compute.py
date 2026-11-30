@@ -58,10 +58,8 @@ def _load_cfg(path: str) -> dict:
     return cfg
 
 
-def _find_first_sample(cfg: dict):
-    """Same discovery logic segmentation.py uses, so "first sample" means
-    exactly what it means during a real run (including confocal-only .lif
-    filtering)."""
+def _iter_samples(cfg: dict):
+    """Use the same file and confocal scene discovery as segmentation."""
     root = cfg.get("input_root_folder", "").strip()
     files = seg.find_input_files(root)
     for fp in files:
@@ -72,11 +70,35 @@ def _find_first_sample(cfg: dict):
             except Exception as exc:
                 print(f"[parameter_wizard_compute] Could not read '{fb}': {exc} -- trying next file.")
                 continue
-            if not scenes:
-                continue  # slide-scanner-only .lif -- skip, same as a real run
-            return fp, scenes[0][0], fb
-        return fp, None, fb
-    return None, None, None
+            for scene, _ in scenes:
+                yield fp, scene, fb
+        else:
+            yield fp, None, fb
+
+
+def _find_first_sample(cfg: dict):
+    return next(_iter_samples(cfg), (None, None, None))
+
+
+def _find_missing_channels(cfg, first_source, missing, out_dir, split_paths):
+    samples = {}
+    for index, (path, scene, name) in enumerate(_iter_samples(cfg), 1):
+        if (path, scene) == first_source:
+            continue
+        with TemporaryDirectory(prefix="cellmatchr-calibration-") as scratch:
+            try:
+                sources = prediction_sources(path, scene, Path(scratch), False)
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(f"[parameter_wizard_compute] Could not read '{name}': {exc}")
+                continue
+            for channel in sorted(missing.intersection(sources)):
+                pixels = source_pixels(sources[channel]).astype(np.uint16, copy=False)
+                seg._save_split_tiff(pixels, channel, out_dir, f"sample{index}_{name}", split_paths)
+                samples[channel] = f"{name} (scene {scene + 1})" if scene is not None else name
+        missing.difference_update(samples)
+        if not missing:
+            break
+    return samples
 
 
 def _setup_backend(cfg: dict, resources):
@@ -201,7 +223,8 @@ def _run(resources):
         _calibrate_channel_model_groups(args, cfg, groups)
         return
     seg.SKIP_SUBDIRS = bool(cfg.get("seg_skip_subdirs"))
-    channels = [int(x.strip()) for x in str(cfg.get("seg_channels", "")).split(",") if x.strip()]
+    channels = list(dict.fromkeys(
+        int(x) for x in str(cfg.get("seg_channels", "")).split(",") if x.strip()))
     if not channels:
         print("[ERROR] No channels configured. Set 'Channels to predict' in Step 3 first.")
         sys.exit(1)
@@ -245,6 +268,10 @@ def _run(resources):
             image_path, args.out_dir, base_name, lif_scene=lif_scene,
             brightfield=brightfield, native_color=native_color)
         source_rgb = image_path if brightfield else None
+    missing = set(channels) - split_paths.keys() - reused.keys()
+    channel_samples = _find_missing_channels(
+        cfg, (image_path, lif_scene), missing, args.out_dir, split_paths
+    ) if missing and not brightfield else {}
     if any(ch in split_paths and ch not in reused for ch in channels):
         predictor, segmenter, cellpose_model, stardist_model, microsam2_model = _setup_backend(
             cfg, resources)
@@ -288,7 +315,7 @@ def _run(resources):
             continue
         tiff_path = split_paths.get(ch)
         if tiff_path is None:
-            print(f"[parameter_wizard_compute] Channel {ch} not present in this file -- skipping.")
+            print(f"[parameter_wizard_compute] Channel {ch} was not found in any usable input sample.")
             manifest["channels"].append(
                 {"channel": ch, "raw": None, "labels": None, "n_objects": 0})
             continue
@@ -315,6 +342,7 @@ def _run(resources):
         manifest["channels"].append({
             "channel": ch, "raw": tiff_path, "labels": labels_path, "n_objects": n_objects,
             "source_rgb": source_rgb,
+            "sample": channel_samples.get(ch, base_name),
         })
         seg._free_memory()
 

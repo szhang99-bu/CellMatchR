@@ -55,6 +55,7 @@ run standalone once a manifest exists:
 """
 
 import argparse
+from html import escape
 import json
 import os
 import sys
@@ -229,18 +230,25 @@ class ParameterWizardApp:
 
     def run(self) -> None:
         import napari
+
+        unavailable = [entry["channel"] for entry in self.channel_entries
+                       if not entry.get("raw") or not entry.get("labels")]
+        self._unavailable_channels = ", ".join(map(str, unavailable))
+        self.channel_entries = [entry for entry in self.channel_entries
+                                if entry.get("raw") and entry.get("labels")]
+        self.channels = [entry["channel"] for entry in self.channel_entries]
+        if not self.channels:
+            raise ValueError(f"No calibration image was available for channels {self._unavailable_channels}. "
+                             "Check the input images and channel numbers in Step 3.")
+        if unavailable:
+            print(f"[parameter_wizard] No calibration images for channels {self._unavailable_channels}. "
+                  "Their existing filters will be kept.")
         self._process_channel(self._ch_idx)
         napari.run()
 
     def _process_channel(self, idx: int) -> None:
         entry = self.channel_entries[idx]
         ch = entry["channel"]
-        if not entry.get("raw") or not entry.get("labels"):
-            print(f"[parameter_wizard] Channel {ch}: not present in this file -- skipping.")
-            self.results[ch] = {k: None for k in self.pick_order}
-            self._advance()
-            return
-
         print(f"[parameter_wizard] Loading channel {ch} "
               f"({entry.get('n_objects', '?')} unfiltered objects)...")
         image = read_tiff(entry["raw"]).astype(np.uint16)
@@ -306,6 +314,8 @@ class ParameterWizardApp:
             self.viewer.window.add_dock_widget(
                 self._dock_widget, name="Parameter Wizard", area="right")
         self._populate_dock(ch)
+        if not first_time:
+            self.viewer.reset_view()
 
         self.viewer.status = ("Click a 'Pick ...' button below, then click the matching "
                                "object's outline in the image.")
@@ -426,13 +436,23 @@ class ParameterWizardApp:
         self._clear_dock_layout()
         layout = self._dock_layout
 
-        layout.addWidget(QLabel(
-            f"<b>Channel {ch}</b><br>"
+        sample = self.channel_entries[self._ch_idx].get("sample") or self.manifest.get("base_name", "")
+        sample_line = f"{escape(sample)}<br>" if sample else ""
+        instructions = QLabel(
+            f"<b>Channel {ch} · {self._ch_idx + 1} of {len(self.channels)}</b><br>"
+            f"{sample_line}"
             "Click a button, then click the matching object's outline in the "
             "image -- a colored box marks it there.<br>"
             "When you pick at least one cell, blank criteria are disabled. "
             "Leave every criterion blank to keep the existing settings."
-        ))
+        )
+        instructions.setWordWrap(True)
+        layout.addWidget(instructions)
+        if getattr(self, "_unavailable_channels", ""):
+            unavailable = QLabel(f"No calibration image for channels {self._unavailable_channels}. "
+                                 "Their existing filters will be kept.")
+            unavailable.setWordWrap(True)
+            layout.addWidget(unavailable)
 
         self._pick_btns = {}
         self._pick_value_lbls = {}

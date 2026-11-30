@@ -1,4 +1,5 @@
 import os
+from collections import deque
 import re
 import json
 from pathlib import Path
@@ -22,14 +23,16 @@ if __package__:
     from .file_paths import matching_paths, prediction_channel, read_tiff
     from .validation_state import (
         begin_review, finalize_if_ready, get_change_state,
-        get_review_decision, save_edited_mask, save_review_decision,
+        get_review_decision, revise_saved_decision, saved_maybe_rows,
+        save_edited_mask, save_review_decision,
     )
 else:
     from cell_mask_editor import merge_cell_crop
     from file_paths import matching_paths, prediction_channel, read_tiff
     from validation_state import (
         begin_review, finalize_if_ready, get_change_state,
-        get_review_decision, save_edited_mask, save_review_decision,
+        get_review_decision, revise_saved_decision, saved_maybe_rows,
+        save_edited_mask, save_review_decision,
     )
 
 # Set Matplotlib to use the TkAgg backend
@@ -365,7 +368,9 @@ def _build_review_axes(figure, channels):
 
 
 class RoiVerifierApp:
-    def __init__(self, root, project_path, filtered_mask_path, channel_file_paths, output_file_path, channel_configs=None, on_close_callback=None, val_channel=None):
+    def __init__(self, root, project_path, filtered_mask_path, channel_file_paths, output_file_path,
+                 channel_configs=None, on_close_callback=None, val_channel=None, *,
+                 on_maybe_finished=None):
         self.root = root
         ch_suffix = f" — Channel {val_channel}" if val_channel is not None else ""
         self.root.title(f"ROI Verifier - {os.path.basename(project_path)}{ch_suffix}")
@@ -383,6 +388,9 @@ class RoiVerifierApp:
         self.filtered_mask = None
         self.current_roi_index = 0
         self.focused_review = False
+        self.on_maybe_finished = on_maybe_finished
+        self._maybe_rows = {}
+        self._edited_maybe_ids = set()
         self._mask_editor = None
         
         # Paths
@@ -994,6 +1002,8 @@ class RoiVerifierApp:
         self.filtered_mask = new_mask
         self._mask_identity = self._prediction_identity()
         self.focused_review = state["status"] == "pending"
+        if self.on_maybe_finished:
+            self._edited_maybe_ids.add(roi_id)
         roi.update({"bbox-0": y + int(rows.min()), "bbox-1": x + int(cols.min()),
                     "bbox-2": y + int(rows.max()) + 1, "bbox-3": x + int(cols.max()) + 1})
         self.update_roi_display(recalc_roi=False)
@@ -1018,6 +1028,9 @@ class RoiVerifierApp:
 
     def finish_session(self):
         """Called when all ROIs are done."""
+        if self.on_maybe_finished:
+            self.on_maybe_finished()
+            return
         if self.focused_review:
             state = finalize_if_ready(
                 self.project_path, self.val_channel, self.filtered_mask_path
@@ -1061,33 +1074,40 @@ class RoiVerifierApp:
             print("Calculating ROI properties...")
             props_df = pd.DataFrame(regionprops_table(self.filtered_mask, properties=('label', 'bbox')))
             if props_df.empty: raise ValueError("No ROIs found.")
-            change_state = get_change_state(
-                self.project_path, self.val_channel, self.filtered_mask_path
-            )
-            if change_state["status"] == "unknown":
-                change_state = begin_review(
+            if self.on_maybe_finished:
+                self._maybe_rows = saved_maybe_rows(
                     self.project_path, self.val_channel, self.filtered_mask_path
                 )
-                # begin_review may replace the TIFF atomically to protect old
-                # readers, so use its current on-disk representation.
-                self.filtered_mask = self._read_prediction()
-                props_df = pd.DataFrame(regionprops_table(
-                    self.filtered_mask, properties=('label', 'bbox')))
-            if change_state["status"] == "pending" and not change_state["pending_ids"]:
-                change_state = finalize_if_ready(
+                props_df = props_df[props_df["label"].isin(self._maybe_rows)]
+            else:
+                change_state = get_change_state(
                     self.project_path, self.val_channel, self.filtered_mask_path
                 )
-            self.focused_review = change_state["status"] == "pending"
-            if self.focused_review:
-                pending = set(change_state["pending_ids"])
-                props_df = props_df[props_df["label"].isin(pending)]
-                if len(props_df) != len(pending):
-                    raise ValueError(
-                        "Changed cell IDs no longer match this mask. "
-                        "Reopen the validation window."
+                if change_state["status"] == "unknown":
+                    change_state = begin_review(
+                        self.project_path, self.val_channel, self.filtered_mask_path
                     )
+                    # begin_review may replace the TIFF atomically.
+                    self.filtered_mask = self._read_prediction()
+                    props_df = pd.DataFrame(regionprops_table(
+                        self.filtered_mask, properties=('label', 'bbox')))
+                if change_state["status"] == "pending" and not change_state["pending_ids"]:
+                    change_state = finalize_if_ready(
+                        self.project_path, self.val_channel, self.filtered_mask_path
+                    )
+                self.focused_review = change_state["status"] == "pending"
+                if self.focused_review:
+                    pending = set(change_state["pending_ids"])
+                    props_df = props_df[props_df["label"].isin(pending)]
+                    if len(props_df) != len(pending):
+                        raise ValueError(
+                            "Changed cell IDs no longer match this mask. Reopen the validation window."
+                        )
             self.props = props_df.to_dict('records')
             self.total_rois = len(self.props)
+            if self.on_maybe_finished and not self.total_rois:
+                self.finish_session()
+                return
             
             print("Loading channel images...")
             global_max = 0
@@ -1111,6 +1131,9 @@ class RoiVerifierApp:
             for s in self.slider_widgets:
                 s.config(from_=slider_max, to=0)
 
+            if self.on_maybe_finished:
+                self.update_roi_display(recalc_roi=True)
+                return
             if not os.path.exists(self.output_file_path):
                 with open(self.output_file_path, 'w') as f: f.write("ROI_ID\tDecision\tNote\n")
             elif not self.focused_review:
@@ -1135,7 +1158,8 @@ class RoiVerifierApp:
             return
         
         self.is_updating = True 
-        self.info_label.config(text=f"ROI {self.current_roi_index + 1} / {self.total_rois}")
+        kind = "MAYBE ROI" if self.on_maybe_finished else "ROI"
+        self.info_label.config(text=f"{kind} {self.current_roi_index + 1} / {self.total_rois}")
         
         roi = self.props[self.current_roi_index]
         roi_label = roi['label']
@@ -1256,6 +1280,10 @@ class RoiVerifierApp:
             self.decision_var.set("")
             self.decision_status_label.config(text="No decision made", foreground=FG_COLOR)
             self.notes_text.delete("1.0", tk.END)
+            if self.on_maybe_finished:
+                saved = self._maybe_rows[self.props[self.current_roi_index]["label"]]
+                self.make_decision(saved["Decision"].upper())
+                self.notes_text.insert("1.0", saved["Note"])
 
     def save_and_next(self, event=None):
         if self._mask_editor is not None:
@@ -1266,6 +1294,22 @@ class RoiVerifierApp:
             return
         roi_id = self.props[self.current_roi_index]['label']
         notes = self.notes_text.get("1.0", tk.END).strip().replace("\n", " ").replace("\t", " ")
+        if self.on_maybe_finished:
+            try:
+                if self._prediction_identity() != self._mask_identity:
+                    raise ValueError("The mask changed in another window. Reopen Review all MAYBE.")
+                self._maybe_rows[roi_id] = revise_saved_decision(
+                    self.project_path, self.val_channel, self.filtered_mask_path,
+                    self._maybe_rows[roi_id], decision, notes,
+                    mask_edited_here=roi_id in self._edited_maybe_ids,
+                )
+                self._edited_maybe_ids.discard(roi_id)
+            except (OSError, ValueError, RuntimeError) as exc:
+                messagebox.showerror("Could not save decision", str(exc), parent=self.root)
+                return
+            self.current_roi_index += 1
+            self.update_roi_display(recalc_roi=True)
+            return
         if self.focused_review:
             try:
                 save_review_decision(
@@ -1289,6 +1333,9 @@ class RoiVerifierApp:
             return
         if self.current_roi_index > 0:
             self.current_roi_index -= 1
+            if self.on_maybe_finished:
+                self.update_roi_display(recalc_roi=True)
+                return
             if self.focused_review:
                 target_label = self.props[self.current_roi_index]['label']
                 row = get_review_decision(
@@ -1330,6 +1377,7 @@ class ProjectChooser:
         setup_dark_theme(self.root)
         self.main_folder = ""
         self.projects = []
+        self.maybe_queue = deque()
         
         # --- BIND CLOSE EVENT TO CLEAN EXIT ---
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -1342,7 +1390,14 @@ class ProjectChooser:
         ttk.Button(f_frame, text="Browse", command=self.browse).pack(side=tk.LEFT)
         self.listbox = tk.Listbox(self.main_frame, height=15); self.listbox.pack(fill=tk.BOTH, expand=True, pady=5)
         self.listbox.bind('<Double-1>', self.launch)
-        self.btn = ttk.Button(self.main_frame, text="Launch", command=self.launch, state=tk.DISABLED); self.btn.pack(fill=tk.X)
+        actions = ttk.Frame(self.main_frame)
+        actions.pack(fill=tk.X)
+        self.btn = ttk.Button(actions, text="Launch selected sample",
+                              command=self.launch, state=tk.DISABLED)
+        self.btn.pack(side=tk.LEFT)
+        self.maybe_btn = ttk.Button(actions, text="Review all MAYBE",
+                                    command=self.review_all_maybe, state=tk.DISABLED)
+        self.maybe_btn.pack(side=tk.LEFT, padx=(8, 0))
         self.root.geometry("800x500"); self.load_last()
 
         # Pop in front of the CellMatchR launcher (which spawned this as a
@@ -1374,6 +1429,8 @@ class ProjectChooser:
     def find(self):
         self.listbox.delete(0, tk.END)
         self.projects = []
+        self.btn.config(state=tk.DISABLED)
+        self.maybe_btn.config(state=tk.DISABLED)
 
         if not os.path.isdir(self.main_folder):
             return
@@ -1440,8 +1497,7 @@ class ProjectChooser:
 
         if self.projects:
             self.btn.config(state=tk.NORMAL)
-        else:
-            self.btn.config(state=tk.DISABLED)
+            self.maybe_btn.config(state=tk.NORMAL)
 
     def _select_channel_dialog(self, project_path, channels):
         """Prompt user to pick which channel to validate. Returns channel number or None."""
@@ -1457,7 +1513,7 @@ class ProjectChooser:
         ttk.Label(dlg, text="Select a channel to validate:", font=("Arial", 12, "bold")).pack(padx=20, pady=(15, 8))
 
         for ch in channels:
-            status = get_channel_validation_status(project_path, ch)
+            status = get_channel_validation_status(project_path, ch) if project_path else None
             if status == "complete":
                 icon, fg = "✓  Complete", "green"
             elif status == "needs_review":
@@ -1470,6 +1526,8 @@ class ProjectChooser:
                 icon, fg = "Mask changed; review needed", "orange"
             elif status == "partial":
                 icon, fg = "⟳  In Progress", "orange"
+            elif status is None:
+                icon, fg = "", FG_COLOR
             else:
                 icon, fg = "✗  Not Started", FG_COLOR
 
@@ -1487,31 +1545,58 @@ class ProjectChooser:
         dlg.wait_window()
         return result[0]
 
+    def review_all_maybe(self):
+        channel = CONFIGURED_VAL_CHANNEL
+        channels = sorted({ch for project in self.projects for ch in project["channels"] or ()})
+        if channel is None and channels:
+            channel = channels[0] if len(channels) == 1 else self._select_channel_dialog(None, channels)
+            if channel is None:
+                return
+        self.maybe_queue = deque(
+            (project, channel) for project in self.projects
+            if (channel in (project["channels"] or [None]))
+            and saved_maybe_rows(project["path"], channel)
+        )
+        if not self.maybe_queue:
+            suffix = f" for Channel {channel}" if channel is not None else ""
+            messagebox.showinfo("Review all MAYBE", f"No saved MAYBE decisions found{suffix}.", parent=self.root)
+            return
+        self._open_next_maybe()
+
+    def _open_next_maybe(self):
+        if not self.maybe_queue:
+            self.root.deiconify()
+            self.find()
+            messagebox.showinfo("Review all MAYBE", "Review queue complete.", parent=self.root)
+            return
+        project, channel = self.maybe_queue.popleft()
+        self._open_project(project, channel, maybe_only=True)
+
     def launch(self, e=None):
         sel = self.listbox.curselection()
         if not sel:
             return
         proj = self.projects[sel[0]]
 
-        channel_configs = detect_channel_configs(proj["path"])
-
-        if proj.get("channels") is None:
-            # Legacy single-mask mode (from PREDICTED_MASK_GLOB_PATTERN fallback)
+        predicted_chs = proj["channels"]
+        if predicted_chs is None:
             val_channel = None
+        elif len(predicted_chs) == 1:
+            val_channel = predicted_chs[0]
+        elif CONFIGURED_VAL_CHANNEL in predicted_chs:
+            val_channel = CONFIGURED_VAL_CHANNEL
+        else:
+            val_channel = self._select_channel_dialog(proj["path"], predicted_chs)
+            if val_channel is None:
+                return
+        self._open_project(proj, val_channel)
+
+    def _open_project(self, proj, val_channel, *, maybe_only=False):
+        channel_configs = detect_channel_configs(proj["path"])
+        if proj["channels"] is None:
             mask_path = proj["mask"]
             out_path = proj["out"]
         else:
-            predicted_chs = proj["channels"]
-            if len(predicted_chs) == 1:
-                val_channel = predicted_chs[0]
-            elif CONFIGURED_VAL_CHANNEL is not None and CONFIGURED_VAL_CHANNEL in predicted_chs:
-                # Launcher already chose a channel — skip the redundant dialog
-                val_channel = CONFIGURED_VAL_CHANNEL
-            else:
-                val_channel = self._select_channel_dialog(proj["path"], predicted_chs)
-                if val_channel is None:
-                    return  # user cancelled
-
             # Find the correct mask for this channel
             mask_candidates = sorted(matching_paths(
                 proj["path"], f"*_predict_original_ch{val_channel}*.tif"))
@@ -1524,7 +1609,9 @@ class ProjectChooser:
                 and "unfiltered" not in os.path.basename(m).lower()
             ]
             if not mask_candidates:
-                messagebox.showerror("Error", f"No predicted mask found for channel {val_channel}.")
+                self.maybe_queue.clear()
+                self.root.deiconify()
+                messagebox.showerror("Error", f"No predicted mask found for channel {val_channel}.", parent=self.root)
                 return
             mask_path = mask_candidates[-1]
 
@@ -1550,9 +1637,14 @@ class ProjectChooser:
         top.after(600, lambda: top.attributes("-topmost", False))
 
         def on_app_close():
+            self.maybe_queue.clear()
             top.destroy()
             self.root.deiconify()
             self.find()
+
+        def on_maybe_finished():
+            top.after_idle(top.destroy)
+            self.root.after_idle(self._open_next_maybe)
 
         top.protocol("WM_DELETE_WINDOW", on_app_close)
 
@@ -1562,6 +1654,7 @@ class ProjectChooser:
                 channel_configs=channel_configs,
                 on_close_callback=on_app_close,
                 val_channel=val_channel,
+                on_maybe_finished=on_maybe_finished if maybe_only else None,
             )
         except Exception as exc:
             on_app_close()

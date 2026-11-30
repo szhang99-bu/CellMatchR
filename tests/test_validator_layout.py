@@ -41,6 +41,7 @@ class ValidatorLayoutTests(unittest.TestCase):
             decisions.write_text("ROI_ID\tDecision\tNote\n11\tYES\tprior decision\n")
 
             reviewer = RoiVerifierApp.__new__(RoiVerifierApp)
+            reviewer.on_maybe_finished = None
             reviewer.filtered_mask_path = str(mask_path)
             reviewer.filtered_mask = reviewer._read_prediction()
             reviewer.props = [{"label": 900}]

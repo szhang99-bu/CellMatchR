@@ -17,11 +17,12 @@ from cellmatchr.roi_editor import (RoiEditorApp, _merge_additions,
                                   _prediction_baseline_path,
                                   _remove_touched_objects)
 from cellmatchr.retraining import (available_channels, collect_examples,
-                                  delete_managed_model, list_trained_models,
-                                  train_model, validate_advanced,
+                                  delete_managed_model, export_trained_model, list_trained_models,
+                                  select_training_labels, train_model, validate_advanced,
                                   _focus_training_pairs, _prepare_pair,
                                   _train_stardist)
 from cellmatchr.validation_state import (finalize_if_ready, get_change_state,
+                                         revise_saved_decision, saved_maybe_rows,
                                          save_edited_mask, save_review_decision)
 
 
@@ -194,11 +195,78 @@ class ReviewedTrainingDataTests(unittest.TestCase):
         self.assertTrue(any("unfinished" in reason for reason in skipped))
         self.assertEqual(available_channels(str(self.run)), [1])
 
-    def test_uncertain_cells_are_not_trained_as_background(self):
-        self.sample("uncertain", decisions="1\tYES\n2\tMAYBE\n")
-        examples, skipped = collect_examples(str(self.run), 1)
-        self.assertEqual(examples, [])
-        self.assertTrue(any("resolve MAYBE" in reason for reason in skipped))
+    def test_maybe_is_a_saved_cell_label_and_can_be_selected_for_training(self):
+        self.sample("reviewed", decisions="1\tYES\n2\tMaybe\n")
+        self.sample("unlabeled", decisions="1\tYES\n")
+        examples, skipped, unfinished = collect_examples(str(self.run), 1, with_review_status=True)
+        example, = examples
+        self.assertEqual(example["sample"], "reviewed")
+        self.assertEqual(example["review_level"], "cell_labels")
+        self.assertEqual(example["label_ids"], {"MAYBE": [2], "YES": [1]})
+        self.assertEqual(example["accepted_ids"], [1, 2])
+        self.assertEqual(example["rejected_ids"], [])
+        self.assertEqual(skipped, ["unlabeled: some current cells have no saved label"])
+        self.assertEqual(unfinished, skipped)
+
+        for chosen, expected in ((["MAYBE"], [2]), (["YES"], [1]), (["YES", "MAYBE"], [1, 2])):
+            with self.subTest(chosen=chosen):
+                filtered, omitted = select_training_labels(examples, chosen)
+                self.assertEqual(omitted, [])
+                self.assertEqual(filtered[0]["accepted_ids"], expected)
+                with tempfile.TemporaryDirectory() as stage:
+                    _, label_path = _prepare_pair(filtered[0], Path(stage), 0, "raw_percentile")
+                    staged = tifffile.imread(label_path)
+                    self.assertEqual(bool(staged[1, 1]), 1 in expected)
+                    self.assertEqual(bool(staged[5, 5]), 2 in expected)
+
+    def test_revisiting_maybe_preserves_other_labels_after_later_mask_edit(self):
+        sample = self.sample("reviewed", decisions="1\tMAYBE\n2\tARTIFACT\n")
+        mask_path = sample / "reviewed_predict_original_ch1_method.tif"
+        first_mask = tifffile.imread(mask_path)
+        updated_mask = first_mask.copy()
+        updated_mask[1, 3] = 1
+        save_edited_mask(str(mask_path), 1, first_mask, updated_mask)
+        save_review_decision(str(sample), 1, str(mask_path), 1, "MAYBE", "original note")
+        saved = saved_maybe_rows(str(sample), 1, str(mask_path))
+        self.assertEqual(saved, {1: {"ROI_ID": 1, "Decision": "MAYBE", "Note": "original note"}})
+        revise_saved_decision(str(sample), 1, str(mask_path), saved[1], "YES", "rechecked")
+        self.assertEqual(get_change_state(str(sample), 1, str(mask_path))["status"], "current")
+        self.assertFalse(saved_maybe_rows(str(sample), 1, str(mask_path)))
+        edited = updated_mask.copy()
+        edited[5, 7] = 2
+        self.assertEqual(save_edited_mask(str(mask_path), 1, updated_mask, edited)["pending_ids"], [2])
+        save_review_decision(str(sample), 1, str(mask_path), 2, "ARTIFACT", "")
+        review = sample / "ROI Validation Results" / "roi_verification_results_ch1.tsv"
+        self.assertEqual(review.read_text(), "ROI_ID\tDecision\tNote\n1\tYES\trechecked\n2\tARTIFACT\t\n")
+
+    def test_exported_file_and_directory_checkpoints_are_portable(self):
+        library = Path(os.environ["CELLMATCHR_MODEL_LIBRARY"])
+        destination = self.project / "other-machine"
+        destination.mkdir()
+        for backend, name in (("microsam", "export.pt"), ("stardist", "checkpoint")):
+            with self.subTest(backend=backend):
+                folder = library / backend
+                folder.mkdir(parents=True)
+                path = folder / name
+                if backend == "stardist":
+                    path.mkdir()
+                    (path / "weights_best.h5").write_bytes(b"weights")
+                else:
+                    path.write_bytes(b"weights")
+                data = {"backend": backend, "name": backend, "channel": 1, "model_path": str(path),
+                        "model_relative_path": name, "report_path": "private/source-report"}
+                (folder / "model.json").write_text(json.dumps(data))
+                model, = list_trained_models("", backend)
+                exported = export_trained_model(model, str(destination))
+                with self.assertRaises(FileExistsError):
+                    export_trained_model(model, str(destination))
+                with patch.dict(os.environ, {"CELLMATCHR_MODEL_LIBRARY": str(destination)}):
+                    copied, = list_trained_models("", backend)
+                copy_path = Path(copied["model_path"])
+                self.assertEqual(copy_path.parent.resolve(), exported)
+                self.assertNotIn("report_path", copied)
+                weights = copy_path / "weights_best.h5" if backend == "stardist" else copy_path
+                self.assertEqual(weights.read_bytes(), b"weights")
 
     def test_rejected_cell_is_background_in_staged_pair_only(self):
         sample = self.sample("reviewed", decisions="1\tYES\n2\tARTIFACT\n")

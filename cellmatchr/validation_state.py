@@ -320,6 +320,47 @@ def get_validation_tsv_path(project_folder: str, channel: int | None) -> str | N
         return None
 
 
+def _maybe_review_tsv(project_folder: str, channel: int | None, state: dict) -> str | None:
+    if state["status"] == "unknown":
+        return None
+    path = get_validation_tsv_path(project_folder, channel)
+    if (path and os.path.basename(path) == "roi_verification_results.tsv"
+            and channel is not None and _multiple_predicted_channels(project_folder)):
+        return None
+    return path
+
+
+def saved_maybe_rows(project_folder: str, channel: int | None,
+                     mask_path: str | None = None) -> dict[int, dict]:
+    state = get_change_state(project_folder, channel, mask_path,
+                             verify_hash=mask_path is not None)
+    path = _maybe_review_tsv(project_folder, channel, state)
+    return {roi_id: row for roi_id, row in _read_rows(path).items()
+            if row["Decision"].upper() == "MAYBE"}
+
+
+def revise_saved_decision(project_folder: str, channel: int | None, mask_path: str,
+                          expected: dict, decision: str, note: str,
+                          *, mask_edited_here: bool = False) -> dict:
+    """Update a single reviewed cell while retaining every other decision."""
+    state = get_change_state(project_folder, channel, mask_path, verify_hash=False)
+    roi_id = expected["ROI_ID"]
+    updated = {"ROI_ID": roi_id, "Decision": decision, "Note": note}
+    path = _maybe_review_tsv(project_folder, channel, state)
+    rows = _read_external_rows_strict(path) if path else {}
+    edited = mask_edited_here and roi_id in state["pending_ids"]
+    if not edited and rows.get(roi_id) != expected:
+        raise ValueError("This cell's saved review has changed. Reopen Review all MAYBE.")
+    if not edited and updated == expected:
+        return updated
+    if state["status"] == "pending":
+        save_review_decision(project_folder, channel, mask_path, roi_id, decision, note)
+    else:
+        rows[roi_id] = updated
+        _write_rows(path, rows)
+    return updated
+
+
 def _effective_rows(record: dict, val_dir: str,
                     present: set[int]) -> dict[int, dict]:
     base_name = record.get("base_tsv_name")
@@ -387,7 +428,9 @@ def save_edited_mask(mask_path: str, channel: int | None,
                 effective_name = previous.get("effective_tsv_name", effective_name)
                 base_name = previous.get("base_tsv_name", base_name)
             base_path = os.path.join(stage, base_name)
-            if not os.path.isfile(base_path):
+            if old_state["status"] == "current" and source_tsv:
+                shutil.copyfile(source_tsv, base_path)
+            elif not os.path.isfile(base_path):
                 # Keep the baseline inside the project so pending reviews
                 # remain valid after copying the project to another machine.
                 source = (previous or {}).get("base_tsv") or source_tsv
@@ -403,7 +446,7 @@ def save_edited_mask(mask_path: str, channel: int | None,
                 touched |= _label_ids(old_mask[changed])
                 touched |= _label_ids(new_mask[changed])
             interim_path = os.path.join(stage, interim_name)
-            interim = _read_rows(interim_path)
+            interim = {} if old_state["status"] == "current" else _read_rows(interim_path)
             for roi_id in touched:
                 interim.pop(roi_id, None)
             _write_rows(interim_path, interim)

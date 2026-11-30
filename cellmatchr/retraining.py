@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import tifffile
 
-from .file_paths import filesystem_path, read_tiff
+from .file_paths import filesystem_path, read_tiff, write_json_atomically
 from .roi_editor import _find_mask, _find_raw, _prediction_baseline_path
 from .validation_state import get_change_state, get_validation_tsv_path
 
@@ -107,8 +107,10 @@ def list_trained_models(project: str, backend: str | None = None,
                 data = json.loads(record.read_text())
                 kind = data["backend"]
                 model_path = Path(data["model_path"])
-                if not model_path.exists() and data.get("model_relative_path"):
-                    model_path = record.parent / data["model_relative_path"]
+                if data.get("model_relative_path"):
+                    local_path = record.parent / data["model_relative_path"]
+                    if local_path.exists() or not model_path.is_absolute():
+                        model_path = local_path
                 if not model_path.exists() and record.parent.name in model_path.parts:
                     parts = model_path.parts
                     index = len(parts) - 1 - parts[::-1].index(record.parent.name)
@@ -126,6 +128,38 @@ def list_trained_models(project: str, backend: str | None = None,
             except (OSError, ValueError, KeyError, TypeError):
                 continue
     return found
+
+
+def export_trained_model(record: dict, destination: str) -> Path:
+    """Copy the trained checkpoint and portable inference metadata."""
+    source = Path(record["model_path"])
+    if not source.is_file() and not source.is_dir():
+        raise FileNotFoundError("The selected checkpoint is missing.")
+    parent = Path(destination).resolve(strict=True)
+    if not parent.is_dir() or (source.is_dir() and parent.is_relative_to(source.resolve())):
+        raise ValueError("Choose an existing export folder outside the checkpoint.")
+    target = parent / Path(record["record_dir"]).name
+    target.mkdir()
+    # Reserve the folder before copying. Publish model.json last so the
+    # library never lists a checkpoint that is still being copied.
+    try:
+        checkpoint = target / ("trained_model" if source.is_dir() else f"trained_model{source.suffix}")
+        if source.is_dir():
+            shutil.copytree(source, checkpoint)
+        else:
+            shutil.copy2(source, checkpoint)
+        portable_fields = ("name", "backend", "channel", "preprocess", "microsam_architecture",
+                           "suggested_inference", "completed_at", "epochs", "training_rounds",
+                           "recorded_epochs", "history_complete", "selected_cell_labels")
+        manifest = {key: record[key] for key in portable_fields if key in record}
+        if manifest["backend"] == "microsam" and not manifest.get("microsam_architecture"):
+            manifest["microsam_architecture"] = microsam_architecture(str(source))
+        manifest.update(model_path=checkpoint.name, model_relative_path=checkpoint.name)
+        write_json_atomically(target / "model.json", manifest)
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
+    return target
 
 
 def registered_microsam_foreground_threshold(model_path: str,
@@ -367,12 +401,7 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
         decisions = _decisions(review) if review else {}
         if verified and (present - decisions.keys() or
                          any(not decisions[v] for v in present)):
-            reason = f"{sample.name}: some current cells have no resolved decision"
-            skipped.append(reason)
-            unfinished.append(reason)
-            continue
-        if any(decisions.get(v) == "MAYBE" for v in present):
-            reason = f"{sample.name}: resolve MAYBE cells before training"
+            reason = f"{sample.name}: some current cells have no saved label"
             skipped.append(reason)
             unfinished.append(reason)
             continue
@@ -416,8 +445,8 @@ def select_training_labels(examples: list[dict], labels: list[str] | None
                            ) -> tuple[list[dict], list[str]]:
     """Choose cell targets without changing source masks or artifact decisions."""
     chosen = {str(word).strip().upper() for word in (labels or [])}
-    if "" in chosen or chosen & {"ARTIFACT", "MAYBE"}:
-        raise ValueError("Choose cell labels other than ARTIFACT or MAYBE")
+    if "" in chosen or "ARTIFACT" in chosen:
+        raise ValueError("Choose non-empty cell labels other than ARTIFACT")
     if not chosen:
         return examples, []
     filtered, skipped = [], []

@@ -475,6 +475,10 @@ not appear for later validation or analysis.
 
 The **Parameter Wizard** segments the calibration area without object filters,
 then lets you pick example cells to derive size, shape, and signal thresholds.
+For multi-channel fluorescence, click **Save & Next Channel** to calibrate
+each selected channel. If the first image lacks a selected channel, the
+wizard looks for it in later images and names the sample it uses. It lists
+channels it could not find and keeps their existing thresholds.
 For brightfield it shows the original stain brightness. You can leave a bound
 unset to keep that filter off when you make a selection. Closing the wizard
 without picking an object keeps your existing filters. Use a representative
@@ -570,12 +574,16 @@ an existing decision used Z, you can click the decision button or assign a new
 shortcut. Use notes and **Go Back** if you need to revise an earlier object.
 Decisions save as TSV files alongside the prediction files.
 
-For training, **YES** and **NO** are both cell labels and are targets by
-default. **ARTIFACT** alone marks an incorrect prediction; **MAYBE** must be
-resolved. You can choose one or several cell labels in Step 6 for a specialized
-model. If the goal is high recall, add genuinely
-missed cells in the mask editor rather than trying to label them in a list of
-existing predictions: a missing prediction has no object to validate.
+To revisit uncertain cells, open **Review Individual Objects** and click
+**Review all MAYBE** in the sample chooser. It goes through previously saved
+MAYBE decisions across the selected segmentation run and channel. Use
+**Save & Next** to keep or change each label. The other decisions stay saved.
+
+For training, **YES**, **NO**, and **MAYBE** are cell labels and are targets by
+default. **ARTIFACT** marks an incorrect prediction. You can choose one or
+several cell labels in Step 6 for a specialized model. If the goal is high
+recall, add genuinely missed cells in the mask editor. A missing prediction
+has no object to validate in the existing list.
 For an older project where **NO** was used to mean an incorrect prediction,
 review those decisions before retraining. Mark incorrect objects ARTIFACT, or
 select only the cell labels you want as training targets. Existing analysis
@@ -645,11 +653,10 @@ to train, a starting model, and a **new model name**. If you leave cell labels
 unselected, all cells left in a saved corrected mask become training targets;
 erased predictions and cells explicitly marked ARTIFACT become background.
 You do not need to verify every cell individually for this default mode. To
-train only YES, NO, or other selected labels, complete individual cell
-verification first. Resolve any explicitly marked MAYBE objects before training.
-The masks can
-have been created with **any** model family. For example, reviewed Micro-SAM
-masks can teach a Cellpose model.
+train selected labels, complete individual cell verification first. For
+example, check **YES** and **MAYBE** to train on both, or check **YES** alone
+to use only cells labeled YES. Masks from **any** model family are eligible.
+For example, reviewed Micro-SAM masks can teach a Cellpose model.
 
 **Initialize weights from** selects the starting model *within* the model
 family being trained. It is not a save location and does not determine which
@@ -671,7 +678,7 @@ also makes it the current choice after training.
 |---|---|
 | **Masks to train from** | Select the current project's segmentation run whose masks you corrected in Step 4 or verified cell by cell. This supplies training targets; it does not choose the model whose weights will be changed. |
 | **Channel to train** | Choose one channel found in that run. Step 6 trains one channel at a time; train channels 0, 1, and 2 separately if you need all three. The menu updates when the reviewed run changes. |
-| **Cell labels to train** | Leave every box unchecked (the default) to use **all cells kept in a saved corrected mask**; individual cell verification is optional. Check one or more labels after completing cell-by-cell review to make only those cells training targets. Other valid cell types become background in this specialized model, so it may stop detecting them. Erased predictions and ARTIFACT remain background and cannot be selected as cell labels. |
+| **Cell labels to train** | Leave every box unchecked (the default) to use all cells in a saved corrected or fully verified mask. After completing individual review, check any saved label, including **MAYBE**, to train on those cells. Other cell labels become background in that training run. Erased predictions and ARTIFACT remain background. |
 | **Model family to train** | Pick **Micro-SAM**, **Cellpose**, or **StarDist**. This controls the training software, compatible starting weights, and later Step 3 model choice. Reviewed masks can come from a different family. |
 | **Initialize weights from** | Choose a built-in model or a previously saved fine-tuned model **of the selected family**. Continuing a fine-tuned model creates a *new* model; the prior checkpoint stays available. Use **Other starting model** under advanced settings only for a compatible checkpoint that is not listed. |
 | **Save new model as** | Give the result a recognizable name. The suggested name includes family, channel, and date; you can replace it. The field accepts 1–60 characters without slashes, backslashes, tabs, or line breaks. Each run creates a separate folder, even if you reuse a display name. |
@@ -697,13 +704,14 @@ when available. Each image card says **Verified** or **Not verified** for
 its selected channel. A corrected mask can still train in the default mode
 before individual cell review. Available training images list approximate
 original proposals, ARTIFACT/erased predictions, and training target cells.
-Completed cell-label counts (for example, YES and NO) show all confirmed
-cell types, even when you select only some as training targets.
+Completed cell-label counts (for example, YES, NO, and MAYBE) show all saved
+cell labels, even when you select only some as training targets.
 The listed counts help spot an unusual sample before starting; inspect the
 mask in Step 4 when a count is surprising.
 
 **Refresh image library** after changing the selected run or channel, adding
-a project, or saving mask corrections or cell decisions. Samples waiting for
+a project, or saving mask corrections or cell decisions. A spinner appears
+while the image library loads. Samples waiting for
 review stay visible in the gallery. Uncorrected masks without completed cell
 review are excluded from training, and the log lists why images were skipped.
 With selected cell labels, corrected masks
@@ -733,7 +741,7 @@ You must choose one of these before **Start Retraining** becomes available:
 
 | Choice | What stays out of training | When to use it |
 |---|---|---|
-| **Reserve one whole image** (recommended) | Click **Choose held-out image from library**, then click that image's preview. | At least two distinct corrected or fully verified image fields are available. This gives an independent before/after check. |
+| **Reserve one whole image** (recommended) | Click **Choose held-out image from library**, then click that image's preview. A green check on the preview confirms the selection. | At least two distinct corrected or fully verified image fields are available. This gives an independent before/after check. |
 | **Reserve a small patch** | A randomly chosen patch around an ARTIFACT or erased prediction; its pixels and overlapping cell labels are excluded from training. | Only a small dataset is available, but it has a known incorrect prediction. Erased predictions can anchor the patch when the original prediction mask was saved by the editor. The default target is 8 incorrect predictions; the report records the random seed, exact patch location, and actual count. |
 | **Use all images for training** | Nothing. The report evaluates an image used for training and clearly marks the result **in-sample**. | Very small datasets where an independent holdout would leave too little training data. Do not interpret this score as performance on new images. |
 
@@ -880,10 +888,16 @@ default Cellpose/Micro-SAM runtime. For StarDist CLI commands, set
 
 ### Manage saved models
 
-Click **Open Model Library** to see the files. Under **Show advanced
-settings → Model Manager**, inspect each model's name, backend, channel,
-creation date, training rounds, and recorded epochs. Older model records may
-show incomplete history. Deletion requires two confirmations: answer the
+Click **Open Model Library** to see the files. In **Model Manager**, inspect
+each model's name, backend, channel, creation date, training rounds, and
+recorded epochs. Older model records may show incomplete history. To share
+a trained model, select it and click **Export Model…**. Choose a destination,
+or choose the receiving computer's `CellMatchR/Models` library directly if it
+is accessible. The export contains the checkpoint and the metadata needed
+to list and reuse it. To use the export elsewhere, copy the whole exported
+folder into that computer's model library and select it in Step 3.
+
+Deletion requires two confirmations: answer the
 warning and then type the exact model name. Deleting a model does not remove
 models trained from it, but projects that use the deleted checkpoint will
 need another model selected.
@@ -1043,7 +1057,7 @@ validation filter or to create reviewed training targets. Check the Step 5
 status panel if review is partial.
 
 **Does marking a prediction NO remove it from analysis or training?** No.
-YES and NO are both cell labels and are training targets by default. The
+YES, NO, and MAYBE are cell labels and are training targets by default. The
 analysis validation filter removes ARTIFACT objects. To remove a false
 prediction from the masks used in later analysis, use **REMOVE PREDICTED OBJECTS**
 in the Step 4 editor and save the mask. To train a model for only one type of
@@ -1078,10 +1092,10 @@ its run and channel. The image library shows which project each sample came
 from. Uncheck any sample that should not enter this training run.
 
 **Why is an image absent from the training library?** Save a mask correction
-with the Step 4 editor, or complete individual cell review. Resolve any
-explicit MAYBE decisions, check that the raw channel and mask exist in the
-selected run, then click **Refresh image library**. Read the skipped-sample
-reasons in the log.
+with the Step 4 editor, or complete individual cell review. Check that each
+reviewed object has a saved label and that the raw channel and mask exist in
+the selected run. Then click **Refresh image library** and check the log for
+skipped samples.
 
 **Can I train while some images are still awaiting review?** Yes. When you
 train without selecting cell labels, a saved corrected mask is ready even if
@@ -1273,10 +1287,9 @@ python -m cellmatchr.retraining \
 
 With **no `--cell-label` option**, every remaining cell in a saved corrected
 mask or fully verified mask is a target. Erased predictions and ARTIFACT are
-background; resolve explicitly marked MAYBE objects first. For a specialized
-model, complete individual cell review, then add `--cell-label YES` or repeat
-the option, for example
-`--cell-label YES --cell-label NO`. Only the named labels are targets; other
+background. For a specialized model, complete individual cell review, then
+add `--cell-label YES` or repeat the option, for example
+`--cell-label YES --cell-label MAYBE`. Only the named labels are targets; other
 valid cell types become background in the temporary training masks. Images
 with no selected target label are skipped. The source masks and review files
 are not changed. The training report records the selected labels.

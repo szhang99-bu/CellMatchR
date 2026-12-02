@@ -248,6 +248,7 @@ try {
     if (Test-Path -LiteralPath (Join-Path $prefix 'conda-meta\history')) {
         $operation = 'install'
     }
+    $freshInstall = $operation -eq 'create' -and !(Test-Path -LiteralPath (Join-Path $prefix 'python.exe'))
     $arguments = @('--no-rc', $operation, '--yes', '--prefix', $prefix,
         '--file', (Join-Path $repo 'environment-windows.yml'))
     if ($Device -eq 'CPU') {
@@ -260,6 +261,24 @@ try {
     Invoke-Checked $mamba @('--no-rc', 'run', '--prefix', $prefix, 'python', '-m', 'pip', 'check')
     Invoke-Checked $mamba @('--no-rc', 'run', '--prefix', $prefix, 'python', '-c',
         "import cv2, micro_sam.automatic_segmentation, tkinter, torch, zarr; from cellpose import models; from qtpy import QtWidgets; print(torch.cuda.get_device_name() if torch.cuda.is_available() else 'CPU')")
+    if ($freshInstall) {
+        # Use the same caches as run-windows.cmd so setup and the wizard share weights.
+        if (!$env:MICROSAM_CACHEDIR) {
+            $env:MICROSAM_CACHEDIR = Join-Path $runtime 'model-cache\micro-sam'
+        }
+        if (!$env:CELLPOSE_LOCAL_MODELS_PATH) {
+            $env:CELLPOSE_LOCAL_MODELS_PATH = Join-Path $runtime 'model-cache\cellpose'
+        }
+        if ($env:CELLMATCHR_WINDOWS_STARDIST) {
+            $env:PYTHONPATH = "$repo;$env:CELLMATCHR_WINDOWS_STARDIST"
+        }
+        try {
+            Invoke-Checked $mamba @('--no-rc', 'run', '--prefix', $prefix, 'python', '-u',
+                (Join-Path $PSScriptRoot 'prepare_default_models.py'))
+        } catch {
+            Write-Warning "Model setup could not finish. You can retry missing models from Step 3 in CellMatchR. $($_.Exception.Message)"
+        }
+    }
     try {
         New-LauncherShortcut
     } catch {

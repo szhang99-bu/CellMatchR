@@ -12,6 +12,13 @@ instructions, every workflow step, and answers to common questions.
 
 Already installed CellMatchR? Go to [Upgrade CellMatchR](#upgrade-cellmatchr).
 
+Fresh setup prepares the default Model Selection Wizard models. Leave the
+terminal open during **Preparing the four default Model Selection Wizard
+models**. micro-SAM2 sets up a separate Python environment and can take
+10 minutes or longer. The terminal shows the current model and elapsed
+time. If a model download fails, setup tries the remaining models and
+finishes the app install.
+
 First, open a command window: **Terminal** on macOS (press **⌘ Space**, type
 `Terminal`, press Return), **PowerShell** on Windows (search for it in Start),
 or your Linux **Terminal** app. Type the commands below in that window, one
@@ -72,10 +79,10 @@ Python environment, so you can start with just Git.
    choose shell initialization during setup, then close and reopen Terminal.
    Run `conda --version` again.
 2. Make sure Terminal is in the **CellMatchR-app folder**: `ls environment.yml`
-   should print `environment.yml`. Then create the environment:
+   should print `environment.yml`. Then run setup:
 
    ```bash
-   conda env create -f environment.yml
+   bash scripts/setup_unix.sh
    ```
 
    If the file is not found, type `cd ` (with a space), drag the app
@@ -91,12 +98,10 @@ Python environment, so you can start with just Git.
    [Miniforge](https://github.com/conda-forge/miniforge#unix-like-platforms-macos-linux--wsl),
    choose shell initialization, reopen Terminal, and check again.
 2. In Bash, from the app folder (`ls environment.yml` should find the file),
-   create the environment and add CellMatchR to your app menu:
+   run setup to create the environment and add CellMatchR to your app menu:
 
    ```bash
-   PIP_CONSTRAINT="$PWD/scripts/linux-pip-constraints.txt" \
-     conda env create --prefix "$PWD/../CellMatchR-linux-env" --file environment.yml &&
-     bash scripts/install_linux_launcher.sh
+   bash scripts/setup_unix.sh
    ```
 
 3. Open **CellMatchR (Linux)** from your app menu. For a terminal launch, run
@@ -168,8 +173,8 @@ available across upgrades. [Troubleshooting](docs/usage.md#troubleshooting-by-sy
    to draw and name regions in a VSI, Leica slide-scanner LIF, TIFF, or BigTIFF.
 3. **Segment** the channels you want to measure. Choose **micro-SAM2** to try
    the newer models. For Nissl, use **Brightfield stain** and start with
-   `hvit_b_cells`. The first run downloads the selected model and sets up
-   its separate environment. On an Intel Mac, choose Micro-SAM or Cellpose-SAM.
+   `hvit_b_cells`. Fresh setup prepares this default model, and the first run
+   fetches any missing weights. On an Intel Mac, choose Micro-SAM or Cellpose-SAM.
    [Model guide](docs/usage.md#step-3-segment-cells)
 4. In **Review Segmentation**, use **Bulk Review** to correct whole images,
    then **Individual Object Review** for per-cell decisions. Press **H** in

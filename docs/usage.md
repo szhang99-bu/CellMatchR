@@ -155,15 +155,14 @@ CPU-only mode, repeat `.\setup-windows.cmd -Device CPU` on upgrades.
    shell initialization. Close Terminal, open it again, and check
    `conda --version` once more. Continue only when it prints a version.
 3. Enter the app folder if needed, then type `ls environment.yml` to
-   confirm you are beside the file. Create the app environment:
+   confirm you are beside the file. Run setup:
 
    ```bash
-   conda env create -f environment.yml
+   bash scripts/setup_unix.sh
    ```
 
-   This creates an environment named `cellmatchr`. If you have already set it
-   up, `conda env list` shows it; you can skip creating it again. To update an
-   existing environment after a code update, use the command below under
+   This creates an environment named `cellmatchr`. To refresh an existing
+   environment after a code update, use the command under
    [Update an existing Git installation](#update-an-existing-git-installation).
 4. Open `CellMatchR-app` on your Desktop (or at the location you chose) in
    Finder. Use `CellMatchR (macOS 27+).app` on macOS 27 and later, or
@@ -183,17 +182,30 @@ published for Apple Silicon. [PyTorch release files](https://pypi.org/project/to
    choose shell initialization, reopen Terminal, then check
    `conda --version` again.
 2. In Bash, enter the app folder and confirm `ls environment.yml` finds the
-   file. Run both commands below. The environment is created alongside the
+   file. Run setup. By default, it creates the environment alongside the
    app folder.
 
    ```bash
-   PIP_CONSTRAINT="$PWD/scripts/linux-pip-constraints.txt" \
-     conda env create --prefix "$PWD/../CellMatchR-linux-env" --file environment.yml &&
-     bash scripts/install_linux_launcher.sh
+   bash scripts/setup_unix.sh
    ```
 
 3. Open **CellMatchR (Linux)** from the applications menu, or run
    `bash run-linux.sh` from the app folder to see a terminal log.
+
+### First-install model setup
+
+Fresh setup attempts the four defaults used by the Model Selection Wizard.
+These are Micro-SAM `vit_b_lm`, micro-SAM2 `hvit_b_cells`, Cellpose-SAM
+`cpsam`, and StarDist `2D_versatile_fluo`. The micro-SAM2 step also builds
+its separate Python environment and can take 10 minutes or longer. Leave
+the terminal open until **Setup complete**. The current model and elapsed
+time appear next to the spinner. Captured terminal output shows periodic
+progress lines.
+
+Setup keeps going if any model fails and prints its log path. Use
+**Step 3 → Additional Pretrained Model Downloads** to retry. On an Intel
+Mac, setup skips micro-SAM2 because its runtime requires Apple Silicon.
+Upgrades skip model setup and keep using the existing caches.
 
 ### Update an existing Git installation
 
@@ -441,9 +453,9 @@ original intensity values. The **Preprocessing mode** box shows the input
 used by micro-SAM2. The **Parameter Wizard** uses the same model input and
 measures brightness in the saved channel.
 
-Starting the first run or opening the Parameter Wizard prepares a separate
-Python environment and downloads the chosen weights. Allow that step to
-finish with an internet connection. The runtime and built-in model cache live
+Fresh setup prepares the separate Python environment and the default
+`hvit_b_cells` weights. Segmentation and the wizards fetch any missing
+weights and prepare the runtime if needed. The runtime and built-in model cache live
 in `~/CellMatchR/MicroSAM2` and are reused across projects. Saved fine-tuned
 Micro-SAM models are still selected under **Micro-SAM**. Corrected micro-SAM2
 masks can be used in Step 6 to train the existing model families.

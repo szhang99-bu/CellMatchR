@@ -49,8 +49,8 @@ if [ -z "$PYTHON_BIN" ]; then
     echo ""
     echo "ERROR: Could not find the 'cellmatchr' conda environment."
     echo ""
-    echo "Create it with:"
-    echo "    conda env create -f \"$ROOT_DIR/environment.yml\""
+    echo "Run first-time setup with:"
+    echo "    bash \"$SCRIPT_DIR/setup_unix.sh\""
     echo ""
     read -p "Press Enter to close..."
     exit 1

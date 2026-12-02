@@ -31,7 +31,7 @@ from .microsam2 import (
 )
 from .file_paths import filesystem_path, matching_paths, prediction_channel
 from .model_wizard_archive import FOLDER as MODEL_PREVIEW_FOLDER
-from .model_download import DOWNLOADS_TITLE, MICROSAM_MODELS
+from .model_download import DEFAULT_WIZARD_MODELS, DOWNLOADS_TITLE, MICROSAM_MODELS
 from .roi_mask_matching import roi_choice_context, roi_mask_files, roi_match_candidates
 from .slide_signal import is_brightfield, run_is_brightfield
 
@@ -168,10 +168,8 @@ def _model_wizard_options(config):
         models[unique] = settings
 
     sam1 = DEFAULT_CONFIG["seg_model_type"]
-    add(f"Micro-SAM · {sam1}", "microsam", sam1)
-    add(f"{MICROSAM2_DISPLAY} · {MICROSAM2_DEFAULT_MODEL}", "microsam2", MICROSAM2_DEFAULT_MODEL)
-    add("Cellpose-SAM", "cellpose", "cpsam")
-    add("StarDist · 2D versatile fluorescence", "stardist")
+    for label, backend, model in DEFAULT_WIZARD_MODELS:
+        add(label, backend, model)
     defaults = tuple(models)
     for model in MICROSAM_MODELS:
         if model != sam1:

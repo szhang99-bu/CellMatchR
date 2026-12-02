@@ -13,8 +13,23 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from zipfile import is_zipfile
 
+if __package__:
+    from .config import DEFAULT_CONFIG
+    from .microsam2 import DEFAULT_MODEL as MICROSAM2_MODEL, DISPLAY_NAME as MICROSAM2_NAME
+    from .stardist_runtime import BUILTIN_MODEL as STARDIST_MODEL
+else:
+    from config import DEFAULT_CONFIG
+    from microsam2 import DEFAULT_MODEL as MICROSAM2_MODEL, DISPLAY_NAME as MICROSAM2_NAME
+    from stardist_runtime import BUILTIN_MODEL as STARDIST_MODEL
+
 
 DOWNLOADS_TITLE = "Additional Pretrained Model Downloads"
+DEFAULT_WIZARD_MODELS = (
+    (f"Micro-SAM · {DEFAULT_CONFIG['seg_model_type']}", "microsam", DEFAULT_CONFIG["seg_model_type"]),
+    (f"{MICROSAM2_NAME} · {MICROSAM2_MODEL}", "microsam2", MICROSAM2_MODEL),
+    ("Cellpose-SAM", "cellpose", DEFAULT_CONFIG["seg_cellpose_variant"]),
+    ("StarDist · 2D versatile fluorescence", "stardist", STARDIST_MODEL),
+)
 MICROSAM_BASE_MODELS = ("vit_t", "vit_b", "vit_l", "vit_h")
 MICROSAM_MODELS = (
     "vit_t_lm", "vit_b_lm", "vit_l_lm",

@@ -12,12 +12,22 @@ instructions, every workflow step, and answers to common questions.
 
 Already installed CellMatchR? Go to [Upgrade CellMatchR](#upgrade-cellmatchr).
 
-Fresh setup prepares the default Model Selection Wizard models. Leave the
-terminal open during **Preparing the four default Model Selection Wizard
-models**. micro-SAM2 sets up a separate Python environment and can take
-10 minutes or longer. The terminal shows the current model and elapsed
-time. If a model download fails, setup tries the remaining models and
-finishes the app install.
+Allow **around 20 minutes for first-time setup**. A slower connection or
+computer can take longer. Fresh setup prepares the four default Model
+Selection Wizard models. micro-SAM2 sets up a separate Python environment and
+can take 10 minutes or longer on its own.
+
+Leave the terminal open. Setup shows the current stage, elapsed time, and
+download progress and speed when available. On Windows, the detected GPU
+name is part of the core check. Optional model preparation follows it.
+During model preparation,
+press **Ctrl+K** to skip the current optional model and continue. **Ctrl+C**
+stops setup. You can retry skipped or unavailable models from Step 3 under
+**Additional Pretrained Model Downloads**.
+
+At the end of setup, Explorer hides the macOS app bundles. Finder and
+Linux file managers that support `.hidden` hide the other platforms’
+launchers. The files stay in place for Git updates.
 
 First, open a command window: **Terminal** on macOS (press **⌘ Space**, type
 `Terminal`, press Return), **PowerShell** on Windows (search for it in Start),
@@ -150,17 +160,14 @@ git pull --ff-only
 - **Windows:** Double-click `setup-windows.cmd` in the updated app folder and
   wait for **Setup complete**. If you set up a custom runtime or chose CPU-only
   setup, [repeat those settings](docs/usage.md#windows-setup).
-- **macOS:** In Terminal, still in the app folder, run
-  `conda env update --name cellmatchr --file environment.yml --prune`.
-- **Linux:** In Bash, still in the app folder, run:
+- **macOS or Linux:** In Terminal, still in the app folder, run:
 
   ```bash
-  PIP_CONSTRAINT="$PWD/scripts/linux-pip-constraints.txt" \
-    conda env update --prefix "${CELLMATCHR_LINUX_ENV:-$PWD/../CellMatchR-linux-env}" --file environment.yml --prune
+  bash scripts/setup_unix.sh --update
   ```
 
-  If your launcher uses a custom environment path, set `CELLMATCHR_LINUX_ENV`
-  to that path before running the update.
+  The update uses the saved environment path. For a custom path from an older
+  installation, set `CELLMATCHR_MACOS_ENV` or `CELLMATCHR_LINUX_ENV` first.
 
 Wait for the environment update to finish, then reopen CellMatchR. Keep
 project outputs and shared trained models outside the app folder so they stay

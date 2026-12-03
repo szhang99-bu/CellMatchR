@@ -25,8 +25,18 @@ fi
 # in non-interactive shells.  Search common conda/anaconda layouts and, when
 # available, the actual base reported by conda itself.
 PYTHON_BIN=""
+if [ -n "$CELLMATCHR_MACOS_ENV" ]; then
+    if [ -x "$CELLMATCHR_MACOS_ENV/bin/python" ]; then
+        PYTHON_BIN="$CELLMATCHR_MACOS_ENV/bin/python"
+    fi
+elif [ -s "$ROOT_DIR/.cellmatchr-runtime-macos" ]; then
+    IFS= read -r saved_runtime < "$ROOT_DIR/.cellmatchr-runtime-macos" || true
+    if [ -x "$saved_runtime/bin/python" ]; then
+        PYTHON_BIN="$saved_runtime/bin/python"
+    fi
+fi
 CONDA_BASES=()
-if command -v conda >/dev/null 2>&1; then
+if [ -z "$PYTHON_BIN" ] && command -v conda >/dev/null 2>&1; then
     _b="$(conda info --base 2>/dev/null)"
     [ -n "$_b" ] && CONDA_BASES+=("$_b")
 fi
@@ -39,11 +49,16 @@ CONDA_BASES+=(
     "/opt/conda" "/anaconda3" "/miniconda3" "/usr/local/anaconda3"
 )
 for CONDA_BASE in "${CONDA_BASES[@]}"; do
+    [ -n "$PYTHON_BIN" ] && break
     if [ -n "$CONDA_BASE" ] && [ -x "$CONDA_BASE/envs/cellmatchr/bin/python" ]; then
         PYTHON_BIN="$CONDA_BASE/envs/cellmatchr/bin/python"
         break
     fi
 done
+if [ -z "$PYTHON_BIN" ] && command -v conda >/dev/null 2>&1; then
+    _python="$(conda run --name cellmatchr python -c 'import sys; print(sys.executable)' 2>/dev/null)"
+    [ -x "$_python" ] && PYTHON_BIN="$_python"
+fi
 
 if [ -z "$PYTHON_BIN" ]; then
     echo ""
@@ -57,6 +72,7 @@ if [ -z "$PYTHON_BIN" ]; then
 fi
 
 echo "Starting CellMatchr..."
+export CELLMATCHR_MANAGED_RUNTIME=1
 "$PYTHON_BIN" "$SCRIPT_DIR/run_cellmatchr.py"
 EXIT_CODE=$?
 if [ $EXIT_CODE -ne 0 ]; then

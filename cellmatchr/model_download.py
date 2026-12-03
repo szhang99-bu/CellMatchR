@@ -4,6 +4,7 @@ import importlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from copy import copy
@@ -37,6 +38,12 @@ MICROSAM_MODELS = (
     "vit_b_histopathology", "vit_l_histopathology", "vit_h_histopathology",
     "vit_b_medical_imaging", "vit_t_em_organelles", "vit_b_em_organelles", "vit_l_em_organelles",
 )
+# Official SAM1 replacement for the retired EBI URLs. BioImage.IO verified
+# these v2 files against the pinned Micro-SAM checksums (micro-sam PR 1448).
+MICROSAM_HYPHA_ARTIFACTS = frozenset({
+    "faithful-chicken", "diplomatic-bug", "idealistic-rat",
+    "greedy-whale", "noisy-ox", "humorous-crab",
+})
 VIT_B_LM_MIRROR = ("https://huggingface.co/amorsi/micro-sam-vit-b-lm/resolve/"
                    "4ff9ec8a4dd368d858798f0ae6b7cecd3f067609")
 MICROSAM_MIRRORS = {
@@ -81,6 +88,10 @@ def model_choice_label(name, settings):
     return f"{name}  (≈{amount})"
 
 
+def cellpose_cache_dir():
+    return Path(os.environ.get("CELLPOSE_LOCAL_MODELS_PATH") or Path.home() / ".cellpose" / "models")
+
+
 def model_is_downloaded(settings):
     """Check local weight files without loading the model or starting a runtime."""
     model = built_in_model_id(settings)
@@ -101,8 +112,7 @@ def model_is_downloaded(settings):
             if model not in BASE_MODELS:
                 files.append(cache / f"{model}_decoder")
         elif backend == "cellpose" and model == "cpsam":
-            cache = Path(os.environ.get("CELLPOSE_LOCAL_MODELS_PATH") or Path.home() / ".cellpose" / "models")
-            files = [cache / model]
+            files = [cellpose_cache_dir() / model]
         elif backend == "cellpose":
             from .legacy_cellpose import MODEL_FILES, runtime_home
 
@@ -175,6 +185,17 @@ def fetch_microsam_weight(registry, name):
     from pooch import HTTPDownloader
     from pooch.hashes import hash_matches
     import requests
+
+    original = urlsplit(registry.get_url(name))
+    if original.hostname == "uk1s3.embassy.ebi.ac.uk":
+        legacy = re.fullmatch(
+            r"/public-datasets/bioimage\.io/([a-z-]+)/1\.[12]/files/(vit_[btl](?:_decoder)?\.pt)",
+            original.path,
+        )
+        if legacy and legacy[1] in MICROSAM_HYPHA_ARTIFACTS:
+            registry = copy(registry)
+            registry.urls = {**registry.urls, name:
+                             f"https://hypha.aicell.io/bioimage-io/artifacts/{legacy[1]}/files/{legacy[2]}?version=v2"}
 
     downloader = HTTPDownloader(progressbar=True, timeout=(8, 30))
     try:
@@ -295,6 +316,8 @@ def download(backend, model):
 
 
 if __name__ == "__main__":
+    if os.name == "nt" and os.environ.get("CELLMATCHR_SETUP_MODEL") == "1":
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
     if sys.argv[1] == "--import-microsam":
         import_microsam_weights(sys.argv[2], sys.argv[3:])
     else:

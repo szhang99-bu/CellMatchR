@@ -2,15 +2,16 @@
 
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import traceback
 
 if __package__:
-    from .microsam2 import _environment, _receive, _runtime_python, _send
+    from .microsam2 import _environment, _receive, _runtime_python, _send, _set_installer_pip_progress
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from microsam2 import _environment, _receive, _runtime_python, _send
+    from microsam2 import _environment, _receive, _runtime_python, _send, _set_installer_pip_progress
 
 
 BUILTIN_MODEL = "2D_versatile_fluo"
@@ -36,6 +37,7 @@ def _runtime():
             subprocess.run(
                 [sys.executable, "-I", "-m", "venv", str(runtime)],
                 env=env, check=True, timeout=300)
+            _set_installer_pip_progress(python, env)
             subprocess.run(
                 [str(python), "-I", "-m", "pip", "install", "--no-input",
                  "--no-cache-dir", "--disable-pip-version-check", "numpy==1.26.4",
@@ -55,7 +57,22 @@ def _load_stardist(StarDist2D, checkpoint):
         return StarDist2D(None, name=path.name, basedir=str(path.parent))
     print(f"[MODEL] Preparing StarDist weights ({BUILTIN_MODEL}). "
           "The first run downloads them.", flush=True)
-    return StarDist2D.from_pretrained(BUILTIN_MODEL)
+    if os.name != "nt":
+        return StarDist2D.from_pretrained(BUILTIN_MODEL)
+
+    # Recent CSBDeep versions create a symlink to Keras's extracted folder.
+    # Standard Windows users may lack that privilege. Load the same verified
+    # model from the actual extracted location.
+    from csbdeep.models.pretrained import get_file, get_model_details
+
+    key, _, registered = get_model_details(StarDist2D, BUILTIN_MODEL, verbose=True)
+    cache = Path("models") / StarDist2D.__name__ / key
+    downloaded = Path(get_file(fname=f"{key}.zip", origin=registered["url"],
+                               file_hash=registered["hash"], cache_subdir=str(cache), extract=True))
+    path = downloaded if downloaded.is_dir() else downloaded.parent
+    model = StarDist2D(None, name=path.name, basedir=path.parent)
+    model.basedir = None
+    return model
 
 
 class StarDistRuntime:
@@ -133,4 +150,6 @@ def _worker(checkpoint):
 
 
 if __name__ == "__main__":
+    if os.name == "nt" and os.environ.get("CELLMATCHR_SETUP_MODEL") == "1":
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
     _worker(sys.argv[1])

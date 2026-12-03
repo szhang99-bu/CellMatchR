@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 
-function New-LauncherShortcut {
+function New-LauncherShortcut([string]$Runtime) {
     $launcher = Join-Path $repo 'run-windows.cmd'
     $icon = Join-Path $PSScriptRoot 'CellMatchR.ico'
     if (!(Test-Path -LiteralPath $launcher -PathType Leaf) -or
@@ -19,6 +19,11 @@ function New-LauncherShortcut {
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut($path)
     $shortcut.TargetPath = $launcher
+    if ($Runtime -and $Runtime -ne (Join-Path "$env:SystemDrive\" 'CellMatchR')) {
+        $shortcut.Arguments = '--cellmatchr-runtime "' + $Runtime + '"'
+    } else {
+        $shortcut.Arguments = ''
+    }
     $shortcut.WorkingDirectory = $repo
     $shortcut.IconLocation = "$icon,0"
     $shortcut.Description = 'Open CellMatchR on Windows'
@@ -164,7 +169,9 @@ function Get-PackageCachePath {
 }
 
 if ($ShortcutOnly) {
-    New-LauncherShortcut
+    $shortcutRuntime = $env:CELLMATCHR_WINDOWS_RUNTIME
+    if ($shortcutRuntime) { $shortcutRuntime = [IO.Path]::GetFullPath($shortcutRuntime) }
+    New-LauncherShortcut $shortcutRuntime
     return
 }
 
@@ -191,8 +198,13 @@ try {
     }
     $mamba = Join-Path $runtime 'Library\bin\micromamba.exe'
     $prefix = Join-Path $runtime 'CellMatchR-win-env'
+    $installing = "$prefix.cellmatchr-installing"
+    $complete = "$prefix.cellmatchr-installed.json"
     $env:MAMBA_ROOT_PREFIX = $runtime
-    $env:PIP_CONSTRAINT = Join-Path $repo 'scripts\linux-pip-constraints.txt'
+    # pip treats PIP_CONSTRAINT as a whitespace-separated list. A file URI
+    # keeps a checkout path containing spaces together as a single entry.
+    $constraintFile = Join-Path $repo 'scripts\linux-pip-constraints.txt'
+    $env:PIP_CONSTRAINT = ([System.Uri]::new($constraintFile)).AbsoluteUri
     $env:QT_API = 'pyqt5'
     $env:PYTHONUTF8 = '1'
     $env:PYTHONNOUSERSITE = '1'
@@ -203,6 +215,12 @@ try {
         New-PrivateDirectory -Path $runtime -OwnerSid $ownerSid
     }
     Confirm-WritableDirectory $runtime
+    $freshInstall = !(Test-Path -LiteralPath (Join-Path $prefix 'conda-meta\history')) -and
+                    !(Test-Path -LiteralPath (Join-Path $prefix 'python.exe'))
+    $prepareModels = $freshInstall -or (Test-Path -LiteralPath $installing)
+    if ($prepareModels) {
+        New-Item -ItemType File -Path $installing -Force | Out-Null
+    }
 
     $stage = 'Preparing the micromamba package cache'
     $env:CONDA_PKGS_DIRS = Get-PackageCachePath -Runtime $runtime -OwnerSid $ownerSid
@@ -243,12 +261,12 @@ try {
     Invoke-Checked $mamba @('--version')
 
     $stage = 'Resolving, downloading, and extracting the Python environment'
-    Write-Host "$stage. The first setup can take several minutes."
+    Write-Host 'Core Python environment. Resolving packages, then downloading and extracting them.'
+    Write-Host 'Package progress appears during transfers. Resolving packages can take several minutes before a bar is available.'
     $operation = 'create'
     if (Test-Path -LiteralPath (Join-Path $prefix 'conda-meta\history')) {
         $operation = 'install'
     }
-    $freshInstall = $operation -eq 'create' -and !(Test-Path -LiteralPath (Join-Path $prefix 'python.exe'))
     $arguments = @('--no-rc', $operation, '--yes', '--prefix', $prefix,
         '--file', (Join-Path $repo 'environment-windows.yml'))
     if ($Device -eq 'CPU') {
@@ -256,12 +274,16 @@ try {
     }
 
     Invoke-Checked $mamba $arguments
-    $stage = 'Checking the installed Python environment'
+    $stage = 'Checking Python packages and detecting available GPU hardware'
     Write-Host $stage
     Invoke-Checked $mamba @('--no-rc', 'run', '--prefix', $prefix, 'python', '-m', 'pip', 'check')
     Invoke-Checked $mamba @('--no-rc', 'run', '--prefix', $prefix, 'python', '-c',
-        "import cv2, micro_sam.automatic_segmentation, tkinter, torch, zarr; from cellpose import models; from qtpy import QtWidgets; print(torch.cuda.get_device_name() if torch.cuda.is_available() else 'CPU')")
-    if ($freshInstall) {
+        "import cv2, micro_sam.automatic_segmentation, tkinter, torch, zarr; from cellpose import models; from qtpy import QtWidgets; print('Compute device detected: ' + (torch.cuda.get_device_name() if torch.cuda.is_available() else 'CPU'))")
+    if ($prepareModels) {
+        $stage = 'Preparing the optional microscopy models'
+        Write-Host ''
+        Write-Host 'Core setup is ready. Preparing the four optional Model Selection Wizard models.'
+        Write-Host 'The status distinguishes Python package downloads from model weight downloads.'
         # Use the same caches as run-windows.cmd so setup and the wizard share weights.
         if (!$env:MICROSAM_CACHEDIR) {
             $env:MICROSAM_CACHEDIR = Join-Path $runtime 'model-cache\micro-sam'
@@ -272,18 +294,33 @@ try {
         if ($env:CELLMATCHR_WINDOWS_STARDIST) {
             $env:PYTHONPATH = "$repo;$env:CELLMATCHR_WINDOWS_STARDIST"
         }
-        try {
-            Invoke-Checked $mamba @('--no-rc', 'run', '--prefix', $prefix, 'python', '-u',
-                (Join-Path $PSScriptRoot 'prepare_default_models.py'))
-        } catch {
-            Write-Warning "Model setup could not finish. You can retry missing models from Step 3 in CellMatchR. $($_.Exception.Message)"
+        # Default streams remain visible. Repeated --attach flags hid the output.
+        & $mamba --no-rc run --prefix $prefix python -u `
+            (Join-Path $PSScriptRoot 'prepare_default_models.py')
+        $modelExit = $LASTEXITCODE
+        if ($modelExit -in @(130, -1073741510)) {
+            exit 130
         }
+        if ($modelExit -ne 0) {
+            Write-Warning "Model setup exited with code $modelExit. You can retry missing models from Step 3 in CellMatchR."
+        }
+    } else {
+        Write-Host 'Core checks passed. Keeping the models from the existing installation.'
     }
     try {
-        New-LauncherShortcut
+        Write-Host 'Creating the CellMatchR launcher shortcut.'
+        New-LauncherShortcut $runtime
     } catch {
         Write-Warning "Could not create the Windows shortcut. $($_.Exception.Message)"
     }
+    if ($prepareModels -or !(Test-Path -LiteralPath $complete)) {
+        $stage = 'Recording the completed installation'
+        Invoke-Checked $mamba @('--no-rc', 'run', '--prefix', $prefix, 'python',
+            (Join-Path $PSScriptRoot 'check_installation.py'), '--mark')
+    }
+    $stage = 'Tidying the platform launchers'
+    Invoke-Checked $mamba @('--no-rc', 'run', '--prefix', $prefix, 'python',
+        (Join-Path $PSScriptRoot 'check_installation.py'), '--tidy-launchers')
     Write-Host 'Setup complete. Open the Launch CellMatchR (Windows) shortcut or run-windows.cmd.'
 } catch {
     Write-Host "Setup failed while $($stage.ToLowerInvariant()): $($_.Exception.Message)" -ForegroundColor Red

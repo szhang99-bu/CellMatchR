@@ -13,10 +13,33 @@ import tifffile
 
 from cellmatchr import segmentation as seg
 from cellmatchr.launcher import CellMatchrLauncher
-from cellmatchr.microsam2 import _download_weight_ranges, _prepare_model_weights
+from cellmatchr.microsam2 import _download_weight_ranges, _install_runtime, _prepare_model_weights
 
 
 class MicroSam2Tests(unittest.TestCase):
+    def test_fresh_runtime_setup_passes_pip_options_with_spaces_in_the_path(self):
+        # Exercise the Windows/Linux pinned Torch path and the Apple Silicon path.
+        for channel, pip_calls in (("cu128", 4), ("", 1)):
+            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as directory:
+                runtime = Path(directory) / "Runtime with spaces"
+                runtime.mkdir()  # the mocked venv command cannot create it
+
+                def set_progress(python, env):
+                    self.assertEqual(python.parent.parent, runtime)
+                    env["PIP_PROGRESS_BAR"] = "raw"
+
+                with patch("cellmatchr.microsam2.subprocess.run") as run, patch(
+                    "cellmatchr.microsam2._set_installer_pip_progress", side_effect=set_progress,
+                ):
+                    _install_runtime(runtime, channel)
+                self.assertTrue((runtime / ".setup_complete").is_file())
+                self.assertEqual(run.call_args_list[0].args[0][-1], str(runtime))
+                self.assertEqual(len(run.call_args_list[1:]), pip_calls)
+                for call in run.call_args_list[1:]:
+                    self.assertEqual(Path(call.args[0][0]).parent.parent, runtime)
+                    self.assertEqual(call.kwargs["env"]["PIP_PROGRESS_BAR"], "raw")
+                    self.assertEqual(call.kwargs["env"]["SAM2_BUILD_CUDA"], "0")
+
     def test_cached_encoder_is_reused_and_only_missing_decoder_is_fetched(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

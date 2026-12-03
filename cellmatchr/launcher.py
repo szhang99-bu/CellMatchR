@@ -7538,7 +7538,51 @@ class CellMatchrLauncher:
 def main() -> None:
     root = tk.Tk()
     CellMatchrLauncher(root)
+    _adopt_legacy_installation(root)
     root.mainloop()
+
+
+def _adopt_legacy_installation(root):
+    """Mark a healthy older managed environment without delaying startup."""
+    from concurrent.futures import Future
+    from .install_state import core_health_error, installation_markers, mark_installed
+
+    # Source, pip, and developer launches can use a shared unmanaged Python.
+    # Only the environments created by the platform installers are adopted.
+    prefix = Path(sys.prefix)
+    if not (prefix / "conda-meta").is_dir():
+        return
+    if not (prefix.name.casefold() in {"cellmatchr", "cellmatchr-linux-env", "cellmatchr-win-env"}
+            or os.environ.get("CELLMATCHR_MANAGED_RUNTIME") == "1"):
+        return
+    installing, complete = installation_markers()
+    if complete.is_file() or installing.is_file():
+        return
+
+    result = Future()
+
+    def check():
+        error = core_health_error()
+        if not error and not installing.is_file():
+            try:
+                mark_installed()
+            except OSError as exc:
+                # A read-only install remains useful even where its marker cannot be saved.
+                print(f"Could not record CellMatchR installation check: {exc}", file=sys.stderr)
+        result.set_result(error)
+
+    def show_result():
+        if not result.done():
+            root.after(200, show_result)
+        elif result.result():
+            messagebox.showwarning(
+                "CellMatchR setup",
+                result.result() + "\n\nRerun setup from the CellMatchR folder to repair the environment.",
+                parent=root,
+            )
+
+    threading.Thread(target=check, daemon=True).start()
+    root.after(200, show_result)
 
 
 if __name__ == "__main__":

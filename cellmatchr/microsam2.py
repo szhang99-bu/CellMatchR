@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import traceback
@@ -72,6 +73,28 @@ def _runtime_python(runtime):
     return runtime / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
+def _set_installer_pip_progress(python, env):
+    if env.get("CELLMATCHR_SETUP_MODEL") != "1" or "PIP_PROGRESS_BAR" in env:
+        return
+    # The pip bundled by older venvs accepts only "on" and "off".
+    try:
+        help_text = subprocess.check_output(
+            [str(python), "-I", "-m", "pip", "install", "--help"],
+            env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            text=True, errors="replace", timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return
+    if ", raw]" in help_text:
+        env["PIP_PROGRESS_BAR"] = "raw"
+    else:
+        # Older pip uses Rich. Keep its progress updates enabled even though
+        # the installer reads them from a redirected worker log.
+        env["PIP_PROGRESS_BAR"] = "on"
+        env.setdefault("FORCE_COLOR", "1")
+        if env.get("TERM") in (None, "", "dumb", "unknown"):
+            env["TERM"] = "xterm"
+
+
 def _install_runtime(runtime, channel):
     from filelock import FileLock
 
@@ -88,19 +111,21 @@ def _install_runtime(runtime, channel):
         pip = [str(python), "-I", "-m", "pip", "install", "--no-input",
                "--disable-pip-version-check", "--no-cache-dir"]
         torch_packages = ["torch==2.10.0", "torchvision==0.25.0"]
+        env = _environment()
         subprocess.run([sys.executable, "-I", "-m", "venv", str(runtime)],
-                       check=True, timeout=300)
+                       env=env, check=True, timeout=300)
+        _set_installer_pip_progress(python, env)
         if channel:
             subprocess.run(pip + torch_packages + [
                 "--index-url", f"https://download.pytorch.org/whl/{channel}"],
-                check=True, timeout=1800)
+                env=env, check=True, timeout=1800)
             # SAM2 lists Torch as a build dependency. Build with the Torch
             # wheel already selected for this machine.
-            subprocess.run(pip + ["setuptools>=61", "wheel"], check=True, timeout=300)
+            subprocess.run(pip + ["setuptools>=61", "wheel"], env=env, check=True, timeout=300)
             subprocess.run(pip + ["--no-build-isolation", "--no-deps", "sam2==1.1.0"],
-                           check=True, timeout=300)
+                           env=env, check=True, timeout=300)
         subprocess.run(pip + [f"micro-sam=={VERSION}"] + torch_packages,
-                       check=True, timeout=1800)
+                       env=env, check=True, timeout=1800)
         ready.touch()
 
 
@@ -201,7 +226,8 @@ def _download_weight_ranges(url, output_file, description):
                         speed = (received - phase_bytes) / max(elapsed, 0.01) / 1_000_000
                         if now - last_update >= 1 or received == size:
                             print(f"[MODEL] Downloading {description} — {100 * received // size}% "
-                                  f"({speed:.2f} MB/s)", flush=True)
+                                  f"({received / 1_000_000:.1f}/{size / 1_000_000:.1f} MB, "
+                                  f"{speed:.2f} MB/s)", flush=True)
                             last_update = now
                         if check_speed and elapsed >= 6 and speed < 0.75 and received < size:
                             return False
@@ -372,6 +398,8 @@ def _worker(model, device):
 
 
 if __name__ == "__main__":
+    if os.name == "nt" and os.environ.get("CELLMATCHR_SETUP_MODEL") == "1":
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
     if sys.argv[1] == "--install":
         _install_runtime(*sys.argv[2:])
     elif sys.argv[1] == "--download":

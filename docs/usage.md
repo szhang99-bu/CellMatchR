@@ -131,8 +131,9 @@ decline the prompt or a managed PC blocks the change, setup continues with
 the short package cache. If a path-length error persists after enabling
 long paths, restart Windows and rerun setup.
 
-If you chose a custom runtime, set the same absolute folder path in PowerShell
-before running `.\setup-windows.cmd` or `.\run-windows.cmd`:
+For a custom runtime, set the absolute folder path in PowerShell before
+running `.\setup-windows.cmd`. The shortcut created by setup saves that path.
+Set the variable again if you launch directly with `.\run-windows.cmd` or rerun setup:
 
 ```powershell
 $env:CELLMATCHR_WINDOWS_RUNTIME = 'D:\CellMatchR-runtime'
@@ -192,20 +193,44 @@ published for Apple Silicon. [PyTorch release files](https://pypi.org/project/to
 3. Open **CellMatchR (Linux)** from the applications menu, or run
    `bash run-linux.sh` from the app folder to see a terminal log.
 
+To use a custom Conda prefix, set `CELLMATCHR_LINUX_ENV` on Linux or
+`CELLMATCHR_MACOS_ENV` on macOS before running setup. Setup saves the selected
+prefix for the desktop launcher. You can keep the app folder wherever you prefer.
+
 ### First-install model setup
 
-Fresh setup attempts the four defaults used by the Model Selection Wizard.
+Allow **around 20 minutes for first-time setup**. The time depends on your
+connection and computer. Setup attempts the four defaults used by the Model Selection Wizard.
 These are Micro-SAM `vit_b_lm`, micro-SAM2 `hvit_b_cells`, Cellpose-SAM
 `cpsam`, and StarDist `2D_versatile_fluo`. The micro-SAM2 step also builds
 its separate Python environment and can take 10 minutes or longer. Leave
 the terminal open until **Setup complete**. The current model and elapsed
-time appear next to the spinner. Captured terminal output shows periodic
-progress lines.
+time appear next to download progress and speed when available. Captured
+terminal output shows periodic progress lines.
 
-Setup keeps going if any model fails and prints its log path. Use
+The `2/4 micro-SAM2` status gives a roughly 10-minute estimate for preparing
+its first-time Python environment. **Package download** shows progress for
+dependencies such as PyTorch. The model’s encoder and decoder download
+after that. Package resolution and extraction show activity and elapsed
+time when the package manager has no download total.
+
+On Windows, **Compute device detected** completes the GPU check. The next
+message identifies the optional model stage. On macOS and Linux, the core
+package check is followed by the model and runtime preparation status.
+
+During the optional model stage, press **Ctrl+K** to skip the current
+model or **Ctrl+C** to stop setup. Setup keeps going if a model fails and
+prints its log path. Use
 **Step 3 → Additional Pretrained Model Downloads** to retry. On an Intel
 Mac, setup skips micro-SAM2 because its runtime requires Apple Silicon.
-Upgrades skip model setup and keep using the existing caches.
+Upgrades of completed installs keep using the existing caches. On the first
+launch of an older install without a completion marker, CellMatchR checks
+basic dependencies in the background. Later launches use the saved marker.
+
+As setup finishes, it hides the macOS app bundles in Windows Explorer.
+Finder and Linux file managers that support `.hidden` hide the stock
+launchers for other platforms. The files stay in place, so `git pull` can
+still update them.
 
 ### Update an existing Git installation
 
@@ -218,18 +243,17 @@ work is saved. Then run `git pull --ff-only`.
 
 After pulling, refresh the app environment to install the required Python
 packages. Rerun `setup-windows.cmd` on Windows with your
-[original runtime settings](#windows-setup). On macOS, run
-`conda env update --name cellmatchr --file environment.yml --prune`.
-On Linux, run the following in Bash.
+[original runtime settings](#windows-setup). On macOS and Linux, run the
+following from the app folder.
 
 ```bash
-PIP_CONSTRAINT="$PWD/scripts/linux-pip-constraints.txt" \
-  conda env update --prefix "${CELLMATCHR_LINUX_ENV:-$PWD/../CellMatchR-linux-env}" --file environment.yml --prune
+bash scripts/setup_unix.sh --update
 ```
 
-If you installed the Linux environment in a custom location, set
-`CELLMATCHR_LINUX_ENV` to the same path your launcher uses before updating.
-To check the dependencies in that environment, run:
+The updater uses the saved environment path and accepts spaces in the app
+folder. For an older custom install without a saved path, set
+`CELLMATCHR_MACOS_ENV` or `CELLMATCHR_LINUX_ENV` first. To check dependencies
+in a Linux environment, run:
 
 ```bash
 linux_env="${CELLMATCHR_LINUX_ENV:-$PWD/../CellMatchR-linux-env}"
@@ -1164,10 +1188,10 @@ chmod +x 'CellMatchR (macOS 26 and earlier).app/Contents/MacOS/CellMatchR' \
   'CellMatchR (macOS 27+).app/Contents/MacOS/applet' scripts/launch_cellmatchr.command
 ```
 
-If a Windows runtime needs a different short path, set
-`CELLMATCHR_WINDOWS_RUNTIME` in both the setup and launch sessions. On Linux,
-set `CELLMATCHR_LINUX_ENV` in the desktop or terminal environment to use a
-custom environment prefix.
+For a custom Windows runtime, use the shortcut generated after setting
+`CELLMATCHR_WINDOWS_RUNTIME` during setup. For a custom Linux or macOS prefix,
+set the corresponding environment variable and rerun setup to refresh the
+path used by the desktop launcher.
 
 When reporting a reproducible issue, include your platform, file format,
 chosen backend/model, the relevant step's log, and a small example image if

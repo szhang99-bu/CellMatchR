@@ -251,7 +251,7 @@ class ParameterWizardApp:
         ch = entry["channel"]
         print(f"[parameter_wizard] Loading channel {ch} "
               f"({entry.get('n_objects', '?')} unfiltered objects)...")
-        image = read_tiff(entry["raw"]).astype(np.uint16)
+        image = read_tiff(entry["raw"])
         labels = read_tiff(entry["labels"]).astype(np.int32)
 
         self._raw_image = image

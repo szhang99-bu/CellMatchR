@@ -325,11 +325,35 @@ class ModelWizardTests(unittest.TestCase):
         source = data["channels"]["1"]
         box = wizard.crop_box(59, 2, 32, source["width"], source["height"])
         self.assertEqual(box, (28, 0, 60, 32))
-        np.testing.assert_array_equal(wizard.patch_pixels(source, box, False),
+        np.testing.assert_array_equal(wizard.patch_pixels(source, box),
                                       self.pixels[1, :32, 28:60])
         self.assertFalse(list(self.crop.glob("*.tif")))
         self.assertEqual(wizard.calibration_box(box, 60, 51), (0, 0, 60, 51))
         self.assertEqual(wizard.calibration_box((42, 0, 60, 16), 60, 51), (24, 0, 60, 32))
+
+    def test_float_comparison_and_calibration_do_not_reuse_truncated_pixels(self):
+        pixels = self.pixels.astype(np.float32) / 16 - 300
+        tifffile.imwrite(self.source, pixels, photometric="minisblack", metadata={"axes": "CYX"})
+        wizard.prepare(self.cfg, self.crop)
+        preview = json.loads((self.crop / "preview.json").read_text())
+        box = (0, 0, 60, 51)
+        patch = wizard.patch_pixels(preview["channels"]["1"], box)
+        np.testing.assert_array_equal(patch, pixels[1])
+        self.assertEqual(patch.dtype, np.float32)
+
+        calibration = self.root / "calibration"
+        calibration.mkdir()
+        old = self.crop / "old_raw.tif"
+        tifffile.imwrite(old, np.zeros(patch.shape, np.uint16))
+        reused = {1: {"raw": str(old)}}
+        channels, _, _ = parameters._prepare_calibration_patch(
+            str(self.source), None, "slide", str(calibration), [1],
+            {"channel": 1, "box": box}, reused, brightfield=False, native_color=False,
+        )
+        self.assertFalse(reused)
+        saved = tifffile.imread(channels[1])
+        self.assertEqual(saved.dtype, np.float32)
+        np.testing.assert_array_equal(saved, pixels[1])
 
     def test_brightfield_crop_keeps_original_planar_rgb(self):
         self.cfg["slide_signal_type"] = "brightfield"
@@ -338,7 +362,7 @@ class ModelWizardTests(unittest.TestCase):
                          metadata={"axes": "CYX"}, compression="zlib")
         wizard.prepare(self.cfg, self.crop)
         data = json.loads((self.crop / "preview.json").read_text())
-        preview = wizard.patch_pixels(data["channels"]["0"], (12, 11, 38, 37), True)
+        preview = wizard.patch_pixels(data["channels"]["0"], (12, 11, 38, 37))
         np.testing.assert_array_equal(preview, np.moveaxis(stained[:, 11:37, 12:38], 0, -1))
         calibration = self.root / "calibration"
         calibration.mkdir()

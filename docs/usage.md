@@ -390,6 +390,22 @@ runtime, which is prepared on first use. Rat Nissl v2 came from juvenile rat
 cresyl-violet images; test it on your own tissue before relying on it.
 Changing backend or model does not delete other segmentation runs.
 
+Before loading a model, Step 3 checks the channel metadata of each image or
+Leica scene. It uses your project’s saved channel layout when available.
+Otherwise it uses the most common layout and asks you to choose if there
+is a tie. An image missing any requested prediction channel is skipped
+and counted separately from completed images. If metadata identifies a
+different channel order or stain, confirm the displayed channel mapping
+before the image is segmented.
+
+Images with a different total channel count can still be segmented when
+all requested channels are present. The yellow warning and segmentation
+log list the channel differences, skipped images, and images awaiting a
+decision. Select which of those completed images to include before using
+Review or Analysis. Excluding an image keeps its masks on disk. Use
+separate projects for images acquired with different settings. Analyze
+each project separately and combine the exported summaries if appropriate.
+
 ### Compare models on a patch
 
 Open **Model Selection Wizard** in Step 3. Choose the channel you plan to
@@ -529,11 +545,33 @@ an image before a large run.
 ### Run and compare
 
 Click **Run Segmentation**. **Test run** processes only the first file and
-saves per-tile debug PNGs. If an interrupted run is detected, **Continue a
-previous run** appears and skips completed files. New runs can be kept in
-separate, named or numbered segmentation folders. In Steps 4 and 5, select
-the exact run you want to review or analyze, especially when comparing
-models. Each run's settings are shown beside its selector.
+saves per-tile debug PNGs. After an interruption, select the run at the top
+of Step 3 and click **Continue this run**. CellMatchR records each image channel after its prediction
+and enabled quality-control exports are saved. Each model pass records its
+own progress. Resume checks completed predictions and reruns the unfinished
+channels. For older runs it verifies saved TIFFs against their split-image
+dimensions before reusing them. If a reviewed TIFF cannot be verified,
+restore a valid copy or start a new segmentation run to preserve the review.
+
+New Micro-SAM 1 runs use each channel's minimum object size both when
+generating and filtering masks. Resuming a run started before this change
+keeps its original generation threshold so all masks in the run use the same
+method. Start a new run to apply the corrected threshold to all images.
+
+Step 3 locks the selected run's backend, model or checkpoint, preprocessing,
+per-channel model assignments, filters, and tile geometry. Click
+**Settings locked** to start the next numbered run and optionally add a name.
+Keep the previous run if you may want to resume, review, or analyze it.
+You can remove an unfinished run from the picker after confirming twice.
+It moves to the system Trash or to **Archived Segmentation Runs** inside the
+project. Separate Analysis folders stay in place. To restore an archived run,
+move its folder back to the project root and reopen Step 3.
+
+Older runs may have saved their models and channels without recording
+filtering or tiling. CellMatchR locks the model settings it can verify and asks
+you to confirm the missing settings before resuming. Direct CLI users can
+confirm with `--confirm-legacy-settings`. In Steps 4 and 5, select the run
+you want to review or analyze.
 
 ## Step 4: Correct and validate predictions
 
@@ -638,10 +676,22 @@ run that produced the crops by default.
 
 Open **ROI options** to set the **Cell inclusion rule**. `centroid` counts a
 cell whose center is inside the ROI. `any_pixel` counts a cell that touches
-the ROI. Select **Review ROI mask matches** to check or revisit the matches.
-If an older mask name needs confirmation, use **Choose an ROI mask**.
-**Whole image only** and missing masks leave the ROI columns blank and keep
-the whole-image measurements.
+the ROI. A TIFF with a matching name and pixel dimensions is used
+automatically. When dimensions differ or the filename match is ambiguous,
+CellMatchR shows the ROI over the image and explains the proposed alignment.
+Choose **Use this alignment**, **Use whole image**, or **Import another
+mask…**. **Review ROI mask alignment** lets you revisit a decision. Whole-image
+analysis leaves the ROI columns blank and keeps the whole-image measurements.
+An evaluated ROI records zero cells if none are present and zero matches if
+none meet the threshold in that region.
+Mean area and intensity are blank when there are no cells. With cells in the
+ROI and zero matches, colocalization is 0%. With no cells in the ROI, the
+percentage is blank.
+
+A manual TIFF preview scales its entire canvas, including the background.
+A converter overview preview maps the ROI bounds onto its exported crop.
+Command-line analysis uses the whole image when a mismatched mask has no
+saved approval.
 
 ### Measurements
 
@@ -650,6 +700,10 @@ another channel (colocalization)**, choose a **Protein marker channel**, and
 set **Minimum overlap (IoU)** from `0` to `1`. The comparison uses two distinct
 segmented channels. Brightfield uses **Channel 0** and automatically runs as
 single-channel analysis.
+
+When a comparison finds no pairs at the selected threshold, Analysis shows
+**No IoU found** in the report and the Excel IoU result column. Match counts
+remain numeric, and the match CSV contains column headers with zero rows.
 
 Open **Review status** to check progress for the channels you selected.
 Analysis reads the masks with any saved Bulk Review edits. It applies saved
@@ -673,6 +727,13 @@ missing channel. The completion line reports how many images were analyzed,
 skipped for missing channels, and failed. The **Analysis log** stays visible
 below the run controls and shows progress and messages.
 `analysis_errors.log` in the analysis output folder has file-specific details.
+
+Analysis measures the saved split channel TIFFs. New splits retain the source
+dtype and pixel values after any Z projection. Model and display adjustments
+leave the measurement pixels in their original units. RGB brightfield
+continues to use its derived grayscale brightness channel. If an older split
+lost negative, fractional, or high-range values, start a new segmentation run
+from the original TIFF and analyze that run.
 
 If results already exist for that run, CellMatchR asks **Replace analysis
 results?**. **No** cancels and preserves them. **Yes** backs up that run's
@@ -1174,7 +1235,7 @@ examples alone cannot establish generalization.
 | Channel preview is empty | Confirm the Step 2 input folder, inspect the file list, and check whether a LIF belongs to the other mode. |
 | A converted slide run is not the one being segmented | In Step 3 expand **Use a different converted output** and select the intended folder. |
 | Masks look sparse or contain many false detections | Test a representative image. Adjust model/Cellpose sensitivity, then inspect object filtering and preprocessing. Compare against human annotations. |
-| Segmentation stopped partway through an image folder | Reopen Step 3 and use **Continue a previous run** if shown. Inspect the run log for the sample that stopped it. |
+| Segmentation stopped partway through an image folder | In Step 3, select the unfinished run and click **Continue this run**. Inspect the run log for the sample that stopped it. |
 | **Run Batch** is disabled | Complete the setup step shown under **Settings from this project** and add at least one image folder. For slide scans, choose the converter's TIFF exports. |
 | A folder failed during Large Batch Processing | Open `batch_report.json` to find the folder and check `batch.log` for the error. After correcting it, queue the affected folder for another batch. |
 | Analysis has blank or missing-channel rows | Verify both selected channels exist for each sample; see `analysis_errors.log`. |

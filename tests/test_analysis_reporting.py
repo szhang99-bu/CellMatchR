@@ -96,6 +96,88 @@ class AnalysisReportingTests(unittest.TestCase):
         self.assertTrue((good / "analysis_results" / "good_summary.csv").is_file())
         self.assertFalse((missing / "analysis_results" / "missing_ch3_summary.csv").exists())
 
+    def test_zero_iou_reports_and_match_csvs_remain_readable(self):
+        weak = self.make_sample("below_threshold")
+        disjoint = self.make_sample("no_overlap")
+        self.make_sample("accepted")
+        self.make_sample("skipped", missing={(3, "mask")})
+        for sample, offset in ((weak, 4), (disjoint, 5)):
+            labels = np.zeros((8, 8), dtype=np.uint16)
+            labels[offset:offset + 3, offset:offset + 3] = 1
+            tifffile.imwrite(next(sample.glob("*_predict_original_ch3*.tif")), labels)
+
+        with patch.object(analysis, "IOU_THRESHOLD", 0.35):
+            table, report, output = self.run_analysis()
+        rows = table.set_index("project_name")
+        self.assertEqual(rows["iou_result"].to_dict(), {
+            "accepted": "Matches found", "below_threshold": "No IoU found",
+            "no_overlap": "No IoU found", "skipped": "Not evaluated",
+        })
+        self.assertEqual(rows.loc["accepted", "channel_1_colocalized_whole_image"], 1)
+        self.assertTrue(pd.isna(rows.loc["skipped", "channel_1_colocalized_whole_image"]))
+        for sample in (weak, disjoint):
+            exports = sample / "analysis_results"
+            self.assertEqual(rows.loc[sample.name, "channel_1_colocalized_whole_image"], 0)
+            summary = pd.read_csv(exports / f"{sample.name}_summary.csv")
+            self.assertEqual(summary.loc[0, "iou_result"], "No IoU found")
+            for source, target in ((1, 3), (3, 1)):
+                matches = pd.read_csv(exports / f"{sample.name}_channel_{source}_to_channel_{target}_matches.csv")
+                self.assertTrue(matches.empty)
+                self.assertEqual(list(matches.columns), [
+                    f"channel_{source}_label", f"channel_{target}_label", "intersection",
+                    f"channel_{source}_area", f"channel_{target}_area", "union", "iou",
+                    "match_rank", "channel_1_inside_roi", "channel_3_inside_roi",
+                ])
+        candidates = pd.read_csv(weak / "analysis_results" /
+                                 "below_threshold_channel_1_to_channel_3_iou_candidates.csv")
+        self.assertEqual(len(candidates), 1)
+        self.assertLess(candidates["iou"].iloc[0], 0.35)
+        self.assertEqual(report["iou_no_match_samples"], ["below_threshold", "no_overlap"])
+        self.assertIn("No IoU found", output)
+        self.assertIn("No IoU found", Path(report["report_path"]).read_text())
+
+    def test_roi_export_distinguishes_zero_counts_and_undefined_statistics(self):
+        no_objects = self.make_sample("no_objects")
+        no_matches = self.make_sample("no_matches")
+        self.make_sample("outside_roi")
+        self.make_sample("matched")
+        self.make_sample("missing_roi")
+        self.make_sample("missing_channel", missing={(3, "mask")})
+        blank = np.zeros((8, 8), np.uint16)
+        tifffile.imwrite(next(no_objects.glob("*_predict_original_ch1*.tif")), blank)
+        separate = blank.copy()
+        separate[5:8, 5:8] = 1
+        tifffile.imwrite(next(no_matches.glob("*_predict_original_ch3*.tif")), separate)
+        masks = self.root / "masks"
+        masks.mkdir()
+        for sample in ("no_objects", "no_matches", "matched", "missing_channel"):
+            tifffile.imwrite(masks / f"{sample}.tif", np.ones((8, 8), np.uint8))
+        corner = np.zeros((8, 8), np.uint8)
+        corner[0, 0] = 1
+        tifffile.imwrite(masks / "outside_roi.tif", corner)
+        analysis.ROI_MASK_FOLDER = str(masks)
+
+        table, report, _ = self.run_analysis()
+        rows = table.set_index("project_name")
+        columns = [
+            "channel_1_roi_count", "channel_3_roi_count",
+            "channel_1_colocalized_in_roi", "channel_3_colocalized_in_roi",
+            "channel_1_percent_colocalized_in_roi", "channel_3_percent_colocalized_in_roi",
+            "channel_1_roi_average_intensity", "channel_3_roi_average_intensity",
+        ]
+        for sample, expected in (
+            ("no_objects", [0, 1, 0, 0, np.nan, 0, np.nan, 103]),
+            ("no_matches", [1, 1, 0, 0, 0, 0, 101, 103]),
+            ("outside_roi", [0, 0, 0, 0, np.nan, np.nan, np.nan, np.nan]),
+            ("matched", [1, 1, 1, 1, 1, 1, 101, 103]),
+            ("missing_roi", [np.nan] * 8),
+            ("missing_channel", [np.nan] * 8),
+        ):
+            with self.subTest(sample=sample):
+                np.testing.assert_allclose(rows.loc[sample, columns].to_numpy(dtype=float), expected)
+        self.assertEqual(rows.loc["outside_roi", "channel_1_colocalized_whole_image"], 1)
+        self.assertIn("percentages require a nonzero denominator", Path(report["report_path"]).read_text())
+
     def test_distinct_names_and_ambiguous_legacy_masks_do_not_take_first_match(self):
         self.make_sample("Mouse1")
         self.make_sample("Animal2")
@@ -126,6 +208,113 @@ class AnalysisReportingTests(unittest.TestCase):
         self.assertEqual(analysis.find_roi_mask_for_project("Animal2", str(masks)),
                          str(masks / "Animal2.tif"))
         self.assertIsNone(analysis.find_roi_mask_for_project("Mouse1", str(masks)))
+
+    def test_mismatched_tiff_requires_alignment_and_never_stretches_automatically(self):
+        self.make_sample("sample")
+        masks = self.root / "masks"
+        masks.mkdir()
+        mask = np.zeros((4, 4), np.uint8)
+        mask[1, 1] = 255
+        tifffile.imwrite(masks / "sample.tif", mask)
+        analysis.ROI_MASK_FOLDER = str(masks)
+        table, _, log = self.run_analysis()
+        self.assertTrue(table["roi_area_pixels"].isna().all())
+        self.assertEqual(table["channel_1_total_count"].iloc[0], 1)
+        self.assertIn("ROI mask dimensions (4, 4) differ from image (8, 8)", log)
+
+    def test_roi_preflight_accepts_matching_grid_and_requires_decision_for_mismatch(self):
+        from cellmatchr.roi_mask_matching import roi_choice_record
+
+        self.make_sample("same")
+        different = self.make_sample("different")
+        masks = self.root / "masks"
+        masks.mkdir()
+        tifffile.imwrite(masks / "same.tif", np.eye(8, dtype=np.uint8))
+        mask_path = masks / "different.tif"
+        small = np.zeros((4, 4), np.uint8)
+        small[1, 1] = 255
+        tifffile.imwrite(mask_path, small)
+        selected = roi_choice_record(mask_path, different / "different_split_ch1.tif",
+                                     (8, 8), "fit_image")
+        launcher = CellMatchrLauncher.__new__(CellMatchrLauncher)
+        launcher.root = None
+        launcher.config = {"ana_roi_mask_folder": str(masks)}
+        with patch("cellmatchr.launcher._ROIMaskChoiceDialog",
+                   return_value=SimpleNamespace(result=selected)) as chooser:
+            self.assertTrue(launcher._confirm_legacy_roi_matches(str(self.seg_root)))
+            self.assertTrue(launcher._confirm_legacy_roi_matches(str(self.seg_root)))
+        chooser.assert_called_once()
+        self.assertEqual(chooser.call_args.args[1], "different")
+        self.assertEqual(chooser.call_args.kwargs["target_shape"], (8, 8))
+        settings = self.root / "config.json"
+        settings.write_text(json.dumps({
+            **launcher.config, "ana_microsam_output_root": str(self.seg_root)}))
+        analysis._apply_config(str(settings))
+        table, _, log = self.run_analysis()
+        self.assertEqual(table.set_index("project_name")["roi_area_pixels"].to_dict(),
+                         {"different": 4, "same": 8})
+        self.assertIn("pixel dimensions match", log)
+
+        # Even a replacement with the correct dimensions needs a fresh decision
+        # if this sample previously had a reviewed transform.
+        tifffile.imwrite(mask_path, np.ones((8, 8), np.uint8))
+        table, _, log = self.run_analysis()
+        self.assertTrue(pd.isna(table.set_index("project_name").at["different", "roi_area_pixels"]))
+        self.assertIn("has changed since alignment review", log)
+
+    def test_roi_preflight_can_use_whole_image_or_import_another_mask(self):
+        from cellmatchr.roi_mask_matching import roi_choice_record
+
+        sample = self.make_sample("sample")
+        masks = self.root / "masks"
+        masks.mkdir()
+        tifffile.imwrite(masks / "sample.tif", np.ones((4, 4), np.uint8))
+        replacement = self.root / "replacement.tiff"
+        tifffile.imwrite(replacement, np.eye(8, dtype=np.uint8))
+        launcher = CellMatchrLauncher.__new__(CellMatchrLauncher)
+        launcher.root = None
+        launcher.config = {"ana_roi_mask_folder": str(masks)}
+        config_file = self.root / "config.json"
+
+        for choice, expected in (("", None), (roi_choice_record(
+            replacement, sample / "sample_split_ch1.tif", (8, 8), "pixel"), 8)):
+            with self.subTest(choice=choice), patch("cellmatchr.launcher._ROIMaskChoiceDialog",
+                                                   return_value=SimpleNamespace(result=choice)):
+                self.assertTrue(launcher._confirm_legacy_roi_matches(str(self.seg_root), review=True))
+                config_file.write_text(json.dumps({
+                    **launcher.config, "ana_microsam_output_root": str(self.seg_root)}))
+                analysis._apply_config(str(config_file))
+                table, _, _ = self.run_analysis()
+                area = table["roi_area_pixels"].iloc[0]
+                if expected is None:
+                    self.assertTrue(pd.isna(area))
+                    self.assertEqual(table["channel_1_total_count"].iloc[0], 1)
+                else:
+                    self.assertEqual(area, expected)
+                    self.assertEqual(table["roi_mask_file"].iloc[0], replacement.name)
+
+    def test_measurements_use_preserved_split_pixels(self):
+        from cellmatchr.segmentation import save_raw_split_tiffs
+
+        analysis.COLOCALIZE = False
+        for name, values in (
+            ("signed", np.array([-200, -100, -30], dtype=np.int16)),
+            ("fractional", np.array([-1.25, 0.875, 65536.25], dtype=np.float32)),
+            ("high_range", np.array([65536, 120000, 800000], dtype=np.uint32)),
+        ):
+            sample = self.make_sample(name)
+            raw = np.zeros((2, 8, 8), dtype=values.dtype)
+            raw[1, 2:5, 2:5] = values
+            source = self.root / f"{name}.tif"
+            tifffile.imwrite(source, raw, photometric="minisblack", metadata={"axes": "CYX"})
+            save_raw_split_tiffs(str(source), str(sample), name)
+
+        table, _, _ = self.run_analysis()
+        self.assertEqual(table.set_index("project_name")["channel_1_average_intensity"].to_dict(),
+                         {"signed": -110.0, "fractional": 21845.29, "high_range": 328512.0})
+        objects = pd.read_csv(self.seg_root / "fractional" / "analysis_results"
+                              / "fractional_channel_1_object_table.csv")
+        self.assertAlmostEqual(objects.loc[0, "mean_intensity"], 65535.875 / 3, places=2)
 
     def test_all_missing_channels_preserves_summary_schema(self):
         self.make_sample("missing_mask", missing={(3, "mask")})

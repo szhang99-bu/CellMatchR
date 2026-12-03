@@ -42,7 +42,7 @@ import tifffile
 
 from cellmatchr import segmentation as seg
 from cellmatchr.config import DEFAULT_CONFIG, channel_model_groups
-from cellmatchr.file_paths import read_tiff, write_json_atomically
+from cellmatchr.file_paths import filesystem_path, read_tiff, write_json_atomically
 from cellmatchr.microsam2 import DEFAULT_MODEL as MICROSAM2_DEFAULT_MODEL, MicroSam2
 from cellmatchr.model_wizard_compute import calibration_box, file_identity, patch_pixels, prediction_sources, source_pixels
 
@@ -92,7 +92,7 @@ def _find_missing_channels(cfg, first_source, missing, out_dir, split_paths):
                 print(f"[parameter_wizard_compute] Could not read '{name}': {exc}")
                 continue
             for channel in sorted(missing.intersection(sources)):
-                pixels = source_pixels(sources[channel]).astype(np.uint16, copy=False)
+                pixels = source_pixels(sources[channel])
                 seg._save_split_tiff(pixels, channel, out_dir, f"sample{index}_{name}", split_paths)
                 samples[channel] = f"{name} (scene {scene + 1})" if scene is not None else name
         missing.difference_update(samples)
@@ -152,25 +152,36 @@ def _prepare_calibration_patch(image_path, scene, base_name, out_dir, channels, 
     source_rgb = native_brightfield = None
     with TemporaryDirectory(prefix="cellmatchr-calibration-") as scratch:
         sources = prediction_sources(image_path, scene, Path(scratch), brightfield)
-        height, width = source_pixels(sources[selected]).shape[:2]
+        selected_pixels = source_pixels(sources[selected])
+        height, width = selected_pixels.shape[:2]
+        source_dtype = selected_pixels.dtype
         box = calibration_box(original, width, height)
         if box != original:
             reused.clear()
+        elif selected in reused and (source_dtype.kind != "u" or source_dtype.itemsize > 2):
+            try:
+                with tifffile.TiffFile(filesystem_path(reused[selected]["raw"])) as cached:
+                    if cached.series[0].dtype == np.uint16:
+                        reused.clear()
+            except (OSError, ValueError, KeyError, IndexError):
+                reused.clear()
         left, top, right, bottom = box
         print(f"[parameter_wizard_compute] Calibration area: {right - left} × {bottom - top} pixels "
               f"around the model comparison, at ({left}, {top}).")
         for channel in channels:
             if channel in reused or channel not in sources:
                 continue
-            pixels = patch_pixels(sources[channel], box, brightfield)
+            pixels = patch_pixels(sources[channel], box)
+            source_dtype = pixels.dtype
             if brightfield:
                 if pixels.ndim == 3:
                     source_rgb = str(Path(out_dir) / f"{base_name}_calibration_rgb.tif")
                     tifffile.imwrite(source_rgb, pixels, photometric="rgb")
                 if native_color:
                     native_brightfield = pixels
-                pixels = seg._brightfield_gray(pixels, "YXS").astype(np.uint16)
-            seg._save_split_tiff(pixels, channel, out_dir, base_name, split_paths)
+                pixels = seg._brightfield_gray(pixels, "YXS")
+            seg._save_split_tiff(pixels, channel, out_dir, base_name, split_paths,
+                                 source_dtype=source_dtype)
     return split_paths, source_rgb, native_brightfield
 
 
@@ -322,7 +333,7 @@ def _run(resources):
 
         print(f"[parameter_wizard_compute] Channel {ch}: running unfiltered segmentation "
               "(this can take a while)...")
-        image = read_tiff(tiff_path).astype(np.uint16)
+        image = read_tiff(tiff_path)
         labels = seg.segment_by_tiling(
             predictor, segmenter, image,
             seg.TILE_SHAPE_2D, seg.HALO_2D, seg.NDIM,

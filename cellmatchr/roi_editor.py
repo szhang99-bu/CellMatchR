@@ -29,7 +29,6 @@ Can also be run standalone:
 
 import argparse
 import csv
-import hashlib
 import os
 import shutil
 import stat
@@ -42,18 +41,22 @@ import tifffile
 from skimage.measure import label as connected_components
 
 if __package__:
+    from .channel_checks import blocked_samples
     from .config import load_project_config
     from .file_paths import filesystem_path, matching_paths, prediction_channel, read_tiff
     from .slide_signal import read_run_progress, run_is_brightfield
     from .slide_tiff import TiffSlide
-    from .validation_state import finalize_if_ready, save_edited_mask
+    from .validation_state import (finalize_if_ready, save_edited_mask,
+                                   prediction_baseline_path as _prediction_baseline_path)
     from .sidecar_input import install_sidecar_controls
 else:
+    from channel_checks import blocked_samples
     from config import load_project_config
     from file_paths import filesystem_path, matching_paths, prediction_channel, read_tiff
     from slide_signal import read_run_progress, run_is_brightfield
     from slide_tiff import TiffSlide
-    from validation_state import finalize_if_ready, save_edited_mask
+    from validation_state import (finalize_if_ready, save_edited_mask,
+                                  prediction_baseline_path as _prediction_baseline_path)
     from sidecar_input import install_sidecar_controls
 
 # ── Display resolution cap ───────────────────────────────────────────────────
@@ -124,11 +127,12 @@ def _find_mask(sample_dir: str, channel: int) -> str | None:
 
 
 def _find_samples(seg_folder: str, channel: int) -> list[dict]:
+    blocked = blocked_samples(seg_folder)
     dirs = sorted([
         os.path.join(seg_folder, d)
         for d in os.listdir(seg_folder)
         if os.path.isdir(os.path.join(seg_folder, d))
-        and not d.startswith((".", "DEBUG"))
+        and d not in blocked and not d.startswith((".", "DEBUG"))
     ])
     out = []
     for d in dirs:
@@ -269,13 +273,6 @@ def _remove_touched_objects(mask: np.ndarray, predicted: np.ndarray,
     result = mask.copy()
     result[np.isin(result, list(touched))] = 0
     return result, touched
-
-
-def _prediction_baseline_path(mask_path: str, channel: int) -> str:
-    """Keep the first pre-edit prediction outside active mask search patterns."""
-    identity = hashlib.sha256(os.path.basename(mask_path).encode("utf-8")).hexdigest()[:12]
-    return os.path.join(os.path.dirname(mask_path),
-                        f"_prediction_baseline_ch{channel}_{identity}.tif")
 
 
 def _preserve_prediction_baseline(mask_path: str, channel: int) -> str:

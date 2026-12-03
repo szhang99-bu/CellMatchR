@@ -37,6 +37,13 @@ def sidecar_path(project_folder: str, channel: int | None) -> str:
                         f"validation_changes_{suffix}.json")
 
 
+def prediction_baseline_path(mask_path: str, channel: int) -> str:
+    """Locate the first prediction preserved by an editor."""
+    identity = hashlib.sha256(os.path.basename(mask_path).encode("utf-8")).hexdigest()[:12]
+    return os.path.join(os.path.dirname(mask_path),
+                        f"_prediction_baseline_ch{channel}_{identity}.tif")
+
+
 def _suffix(channel: int | None) -> str:
     return f"ch{channel}" if channel is not None else "legacy"
 
@@ -240,6 +247,20 @@ def _has_validation(project_folder: str, channel: int | None) -> bool:
     if channel is not None:
         markers.append(f"_validation_complete_ch{channel}")
     return any(os.path.exists(os.path.join(val_dir, name)) for name in markers)
+
+
+def has_mask_review_work(mask_path: str, channel: int) -> bool:
+    """Protect edits, current review work, and older review files."""
+    folder = filesystem_path(os.path.dirname(mask_path))
+    review_dir = os.path.join(folder, VALIDATION_FOLDER)
+    review_files = (sidecar_path(folder, channel),
+                    prediction_baseline_path(mask_path, channel),
+                    os.path.join(review_dir, f"_validation_complete_ch{channel}"),
+                    os.path.join(review_dir, "_validation_complete"))
+    if any(os.path.isfile(filesystem_path(path)) for path in review_files):
+        return True
+    review = _standard_tsv(folder, channel)
+    return bool(review and _tsv_has_body(filesystem_path(review)))
 
 
 def _read_record(project_folder: str, channel: int | None) -> dict:

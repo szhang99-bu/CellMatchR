@@ -169,7 +169,8 @@ def _analysis_outcome(folder):
     return ("warnings" if report.get("status") == "complete_with_warnings" else "complete", message)
 
 
-def run_batch(config, targets, folder, *, run_stage, stopped, on_update, log):
+def run_batch(config, targets, folder, *, run_stage, stopped, on_update, log,
+              approve_channels=None, approve_roi_masks=None):
     """Process one folder at a time and retain errors and partial results."""
     report_path = folder / "batch_report.json"
     rows = [{"input": str(image_root), "roi_masks": str(masks or ""), "status": "queued"}
@@ -203,6 +204,8 @@ def run_batch(config, targets, folder, *, run_stage, stopped, on_update, log):
                        seg_skip_subdirs=_direct_only(image_root, config), val_main_folder="",
                        ana_enabled=True, ana_roi_mask_folder=str(masks or ""), ana_roi_mask_choices={},
                        ana_microsam_output_root=str(seg), output_root_folder=str(ana))
+            for key in ("seg_step_run", "seg_new_run_name", "seg_draft_settings"):
+                job.pop(key, None)
             if is_brightfield(job):
                 job.update(ana_red_channel="0", ana_coloc_enabled=False)
             elif len({int(x.strip()) for x in job["seg_channels"].split(",") if x.strip()}) == 1:
@@ -226,6 +229,14 @@ def run_batch(config, targets, folder, *, run_stage, stopped, on_update, log):
                 break
             if result:
                 raise RuntimeError(f"Segmentation exited with code {result}.")
+            if approve_channels and not approve_channels(seg):
+                status(index, "cancelled", "Channel decisions were cancelled.")
+                continue
+            if approve_roi_masks and job["ana_roi_mask_folder"]:
+                if not approve_roi_masks(seg, job):
+                    status(index, "cancelled", "ROI alignment review was cancelled.")
+                    continue
+                _write_json(output / PROJECT_CONFIG_FILE, job)
 
             status(index, "analyzing")
             result = run_stage([sys.executable, str(scripts / "analysis.py"), "--config",

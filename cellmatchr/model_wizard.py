@@ -520,7 +520,7 @@ class ModelWizard:
                                            outline="#ffd15c", width=2)
         patch_key = (overview_path, self.box)
         if patch_key != self._patch_preview[0]:
-            patch = patch_pixels(source, self.box, self.preview["brightfield"])
+            patch = patch_pixels(source, self.box)
             self._patch_preview = (patch_key, display_image(patch))
         self.detail_rect = self._draw_image(self.detail, self._patch_preview[1])
         self._update_compare_button()

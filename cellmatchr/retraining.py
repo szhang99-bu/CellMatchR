@@ -356,12 +356,15 @@ def collect_source_examples(sources: list[dict], *, with_review_status: bool = F
 
 def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool = False):
     """Find verified masks or masks saved after correction in the editor."""
+    from .channel_checks import blocked_samples
+
     root = Path(seg_folder)
     if not root.is_dir():
         raise FileNotFoundError(f"Segmentation run not found: {root}")
     examples, skipped, unfinished = [], [], []
+    blocked = blocked_samples(root)
     for sample in sorted(root.iterdir()):
-        if not sample.is_dir() or sample.name.startswith((".", "DEBUG")):
+        if sample.name in blocked or not sample.is_dir() or sample.name.startswith((".", "DEBUG")):
             continue
         raw, mask = _find_raw(str(sample), channel), _find_mask(str(sample), channel)
         if not raw or not mask:

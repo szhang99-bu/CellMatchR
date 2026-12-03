@@ -11,15 +11,19 @@ from skimage.segmentation import find_boundaries
 from skimage.draw import polygon as sk_polygon
 
 if __package__:
+    from .channel_checks import blocked_samples
     from .slide_signal import read_run_progress, run_is_brightfield
-    from .roi_mask_matching import (normalize_name_for_matching, roi_choice_context,
-                                    roi_mask_files, roi_match_candidates)
+    from .roi_mask_matching import (chosen_roi_path, normalize_name_for_matching, roi_choice_context,
+                                    roi_mask_files, roi_mask_plane, roi_match_candidates,
+                                    saved_roi_alignment)
     from .file_paths import filesystem_path, matching_paths, prediction_channel, read_tiff
     from .validation_state import get_change_state, get_validation_tsv_path
 else:
+    from channel_checks import blocked_samples
     from slide_signal import read_run_progress, run_is_brightfield
-    from roi_mask_matching import (normalize_name_for_matching, roi_choice_context,
-                                   roi_mask_files, roi_match_candidates)
+    from roi_mask_matching import (chosen_roi_path, normalize_name_for_matching, roi_choice_context,
+                                   roi_mask_files, roi_mask_plane, roi_match_candidates,
+                                   saved_roi_alignment)
     from file_paths import filesystem_path, matching_paths, prediction_channel, read_tiff
     from validation_state import get_change_state, get_validation_tsv_path
 
@@ -31,7 +35,7 @@ else:
 MICROSAM_OUTPUT_ROOT = ""   # input: segmentation folder containing project sub-dirs
 ANALYSIS_OUTPUT_ROOT  = ""   # output: where combined CSV/Excel are written
 
-# ROI mask folder — only used for the VSI pipeline.
+# Optional ROI masks from the scanner converter or imported files.
 # Leave empty ("") to skip ROI analysis entirely.
 ROI_MASK_FOLDER = ""
 ROI_MASK_CHOICES = {}
@@ -42,6 +46,7 @@ COLOCALIZE = True
 PM_CHANNEL  = 3   # Protein Marker channel
 
 IOU_THRESHOLD = 0.35
+NO_IOU_FOUND = "No IoU found"
 
 # "centroid" = object inside ROI if centroid is inside
 # "any_pixel" = object inside ROI if any pixel touches ROI
@@ -88,7 +93,7 @@ def safe_percent(numerator, denominator):
     Stored as a real fraction so Excel can display it with a percent number
     format (shows 32.21%, copies as 0.3221) and the CSV holds the raw 0.3221.
     """
-    if denominator == 0:
+    if numerator is None or denominator is None or denominator == 0:
         return np.nan
     return numerator / denominator
 
@@ -158,7 +163,8 @@ def _incomplete_summary_row(project_name, status, missing_channels="", error="")
     metrics = ["total_count", "average_area_pixels", "average_intensity",
                "roi_count", "roi_average_area_pixels", "roi_average_intensity"]
     if len(channels) == 2:
-        row.update(protein_marker_channel=PM_CHANNEL, iou_threshold=IOU_THRESHOLD)
+        row.update(protein_marker_channel=PM_CHANNEL, iou_threshold=IOU_THRESHOLD,
+                   iou_result="Not evaluated")
         metrics.extend(("colocalized_whole_image", "colocalized_in_roi",
                         "percent_colocalized_whole_image", "percent_colocalized_in_roi"))
     for channel in channels:
@@ -177,12 +183,13 @@ def _incomplete_summary_row(project_name, status, missing_channels="", error="")
 
 
 def get_project_folders(root):
+    blocked = blocked_samples(root)
     folders = []
     for name in sorted(os.listdir(filesystem_path(root))):
         path = os.path.join(root, name)
         if not os.path.isdir(filesystem_path(path)):
             continue
-        if name.startswith("DEBUG") or name.startswith("."):
+        if name in blocked or name.startswith(("DEBUG", ".")):
             continue
         folders.append(path)
     return folders
@@ -195,10 +202,15 @@ def get_project_folders(root):
 def find_roi_mask_for_project(project_name, roi_mask_folder):
     if not roi_mask_folder:
         return None
+    choice = ROI_MASK_CHOICES.get(project_name)
+    if choice == "":
+        return None
+    selected = chosen_roi_path(choice)
+    if selected:
+        return selected
     match, candidates = roi_match_candidates(project_name, roi_mask_files(roi_mask_folder))
     if match:
         return match
-    choice = ROI_MASK_CHOICES.get(project_name)
     for candidate in candidates:
         if os.path.basename(candidate) == choice:
             return candidate
@@ -246,16 +258,15 @@ def crop_and_resize_overview_roi_mask_to_image(overview_mask, target_shape):
     }
 
 
-def load_roi_mask_from_file(path, target_shape):
+def load_roi_mask_from_file(path, target_shape, *, alignment=None):
     """
     Load a binary ROI mask from a .tif or .roi (Fiji/ImageJ) file.
 
     Both formats are expected to be in full-image pixel coordinates
     (same dimensions as the segmentation output).
 
-    - .tif : loaded directly; if shape matches target, used as-is.
-             If shape differs (e.g. VSI overview mask), falls back to
-             crop_and_resize_overview_roi_mask_to_image.
+    - .tif : used directly when pixel dimensions match. A different size
+             requires an explicit alignment from the preview.
     - .roi : Fiji/ImageJ binary ROI — polygon rasterized to target_shape.
              Requires the `roifile` package (pip install roifile).
 
@@ -264,18 +275,24 @@ def load_roi_mask_from_file(path, target_shape):
     ext = os.path.splitext(path)[1].lower()
 
     if ext in (".tif", ".tiff"):
-        raw = read_tiff(path)
-        # Flatten to 2D (take first channel/slice if multi-dim)
-        if raw.ndim > 2:
-            raw = raw[0] if raw.shape[0] <= raw.shape[-1] else raw[..., 0]
+        with tifffile.TiffFile(filesystem_path(path)) as source:
+            series = source.series[0]
+            raw = series.asarray()[roi_mask_plane(series.shape, series.axes)]
+        roi_info = {
+            "target_image_height_pixels": int(target_shape[0]),
+            "target_image_width_pixels": int(target_shape[1]),
+        }
         if raw.shape == tuple(target_shape):
-            roi_info = {
-                "target_image_height_pixels": int(target_shape[0]),
-                "target_image_width_pixels":  int(target_shape[1]),
-            }
             return raw > 0, roi_info
-        # Shape mismatch — assume overview-space VSI mask, crop+resize
-        return crop_and_resize_overview_roi_mask_to_image(raw, target_shape)
+        if alignment == "overview":
+            return crop_and_resize_overview_roi_mask_to_image(raw, target_shape)
+        if alignment == "fit_image":
+            target_h, target_w = target_shape
+            resized = cv2.resize((raw > 0).astype(np.uint8), (target_w, target_h),
+                                 interpolation=cv2.INTER_NEAREST)
+            return resized > 0, roi_info
+        raise ValueError(f"ROI mask dimensions {raw.shape} differ from image {tuple(target_shape)}. "
+                         "Review the alignment in Step 5.")
 
     if ext == ".roi":
         try:
@@ -465,8 +482,9 @@ def greedy_one_to_one_iou_matching(iou_df, source_col, target_col, iou_threshold
     Greedy one-to-one matching sorted by IoU descending.
     Each source and target label can be matched at most once.
     """
+    columns = [*iou_df.columns, "match_rank"]
     if iou_df.empty:
-        return pd.DataFrame(columns=list(iou_df.columns) + ["match_rank"])
+        return pd.DataFrame(columns=columns)
 
     candidates = iou_df[iou_df["iou"] >= iou_threshold].copy()
     candidates = candidates.sort_values("iou", ascending=False)
@@ -487,7 +505,7 @@ def greedy_one_to_one_iou_matching(iou_df, source_col, target_col, iou_threshold
         rows.append(out)
         rank += 1
 
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=columns)
 
 
 def run_directional_matching(coi_labels, pm_labels, coi_name="coi", pm_name="pm"):
@@ -635,6 +653,33 @@ def make_roi_mask_preview(raw_img, roi_mask, output_path):
     tifffile.imwrite(output_path, rgb)
 
 
+def roi_overlay_preview(image_path, shape, mask=None, *, reference=None):
+    """Draw the proposed ROI on a display-sized image."""
+    from PIL import Image
+
+    if reference is None:
+        try:
+            raw = tifffile.memmap(filesystem_path(image_path), mode="r")
+        except ValueError:
+            raw = read_tiff(image_path)
+        if raw.shape != tuple(shape):
+            raise ValueError("The reference image and segmentation have different pixel dimensions.")
+        height, width = shape
+        factor = min(720 / width, 430 / height)
+        step = max(1, int(1 / factor))
+        size = (max(1, round(width * factor)), max(1, round(height * factor)))
+        return Image.fromarray(robust_uint8(raw[::step, ::step])).resize(size).convert("RGB")
+
+    region = cv2.resize(mask.astype(np.uint8) * 255, reference.size,
+                        interpolation=cv2.INTER_AREA) > 0
+    outline = find_boundaries(region, mode="inner")
+    rgb = np.array(reference)
+    color = np.array((55, 230, 205))
+    rgb[region] = rgb[region] * 0.75 + color * 0.25
+    rgb[outline] = color
+    return Image.fromarray(rgb)
+
+
 # =============================================================================
 # PROJECT ANALYSIS
 # =============================================================================
@@ -662,10 +707,22 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
     roi_info = {}
     roi_mask_path = find_roi_mask_for_project(project_name, ROI_MASK_FOLDER)
     if roi_mask_path is not None:
-        print(f"  ROI mask:   {os.path.basename(roi_mask_path)}")
-        roi_mask, roi_info = load_roi_mask_from_file(roi_mask_path, coi_labels.shape)
+        choice = ROI_MASK_CHOICES.get(project_name)
+        alignment = saved_roi_alignment(choice, roi_mask_path, coi_raw_path, coi_labels.shape)
+        try:
+            if isinstance(choice, dict) and alignment is None:
+                raise ValueError("The mask or image has changed since alignment review. Review it in Step 5.")
+            roi_mask, roi_info = load_roi_mask_from_file(
+                roi_mask_path, coi_labels.shape, alignment=alignment)
+            grid = ("reviewed alignment" if alignment in ("fit_image", "overview") else
+                    "image pixel coordinates" if roi_mask_path.lower().endswith(".roi") else
+                    "pixel dimensions match")
+            print(f"  ROI mask:   {os.path.basename(roi_mask_path)} ({grid})")
+        except (OSError, ValueError, ImportError, IndexError) as error:
+            print(f"  [WARNING] ROI mask for {project_name}: {error} Analyzing the whole image.")
+            roi_mask_path = None
     else:
-        print("  ROI mask:   (none — ROI counts will be empty)")
+        print("  ROI mask:   whole image only (ROI counts will be empty)")
 
     # ── Channel name tokens (used throughout) ────────────────────────────────
     coi_ch = f"channel_{COI_CHANNEL}"
@@ -852,9 +909,6 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
     total_coi = int(len(coi_props))
     total_pm  = int(len(pm_props))
 
-    roi_coi = int(coi_props["inside_roi"].sum()) if (roi_mask is not None and len(coi_props)) else None
-    roi_pm  = int(pm_props["inside_roi"].sum())  if (roi_mask is not None and len(pm_props))  else None
-
     # Average stats (all objects)
     coi_avg_area  = float(coi_props["area"].mean())            if total_coi else np.nan
     pm_avg_area   = float(pm_props["area"].mean())             if total_pm  else np.nan
@@ -862,8 +916,10 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
     pm_avg_inten  = float(pm_props["mean_intensity"].mean())   if total_pm  else np.nan
 
     # Average stats (inside ROI only)
-    coi_in_roi_df = coi_props[coi_props["inside_roi"]] if roi_mask is not None else pd.DataFrame()
-    pm_in_roi_df  = pm_props[pm_props["inside_roi"]]   if roi_mask is not None else pd.DataFrame()
+    coi_in_roi_df = coi_props.loc[coi_props["inside_roi"].astype(bool)] if have_roi else coi_props.iloc[:0]
+    pm_in_roi_df = pm_props.loc[pm_props["inside_roi"].astype(bool)] if have_roi else pm_props.iloc[:0]
+    roi_coi = len(coi_in_roi_df) if have_roi else None
+    roi_pm = len(pm_in_roi_df) if have_roi else None
     coi_roi_avg_area  = float(coi_in_roi_df["area"].mean())           if len(coi_in_roi_df) else np.nan
     pm_roi_avg_area   = float(pm_in_roi_df["area"].mean())            if len(pm_in_roi_df)  else np.nan
     coi_roi_avg_inten = float(coi_in_roi_df["mean_intensity"].mean()) if len(coi_in_roi_df) else np.nan
@@ -872,13 +928,14 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
     # Colocalization counts
     coi_pm_coloc_all = int(len(coi_to_pm_matches))
     pm_coi_coloc_all = int(len(pm_to_coi_matches))
+    iou_result = "Matches found" if coi_pm_coloc_all or pm_coi_coloc_all else NO_IOU_FOUND
     coi_pm_coloc_roi = (
         int(coi_to_pm_matches[f"{coi_ch}_inside_roi"].sum())
-        if (roi_mask is not None and not coi_to_pm_matches.empty) else None
+        if have_roi else None
     )
     pm_coi_coloc_roi = (
         int(pm_to_coi_matches[f"{pm_ch}_inside_roi"].sum())
-        if (roi_mask is not None and not pm_to_coi_matches.empty) else None
+        if have_roi else None
     )
 
     # ── Summary row ─────────────────────────────────────────────────────────
@@ -891,6 +948,7 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
         "cell_of_interest_channel":                     COI_CHANNEL,
         "protein_marker_channel":                       PM_CHANNEL,
         "iou_threshold":                                IOU_THRESHOLD,
+        "iou_result":                                   iou_result,
         "roi_cell_counting_rule":                       ROI_CELL_RULE,
         "roi_area_pixels":                              roi_area_px,
         # All-image counts
@@ -914,8 +972,8 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
         f"{pm_ch}_colocalized_in_roi":                  pm_coi_coloc_roi,
         f"{coi_ch}_percent_colocalized_whole_image":    round(safe_percent(coi_pm_coloc_all, total_coi), 4),
         f"{pm_ch}_percent_colocalized_whole_image":     round(safe_percent(pm_coi_coloc_all, total_pm), 4),
-        f"{coi_ch}_percent_colocalized_in_roi":         round(safe_percent(coi_pm_coloc_roi or 0, roi_coi or 0), 4),
-        f"{pm_ch}_percent_colocalized_in_roi":          round(safe_percent(pm_coi_coloc_roi or 0, roi_pm or 0), 4),
+        f"{coi_ch}_percent_colocalized_in_roi":         round(safe_percent(coi_pm_coloc_roi, roi_coi), 4),
+        f"{pm_ch}_percent_colocalized_in_roi":          round(safe_percent(pm_coi_coloc_roi, roi_pm), 4),
         # File references
         f"{coi_ch}_label_file":                         os.path.basename(coi_label_path),
         f"{pm_ch}_label_file":                          os.path.basename(pm_label_path),
@@ -977,6 +1035,8 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
 
     print(f"  COI total: {total_coi}  |  PM total: {total_pm}")
     print(f"  COI↔PM coloc all: {coi_pm_coloc_all}/{total_coi}  |  PM↔COI: {pm_coi_coloc_all}/{total_pm}")
+    if iou_result == NO_IOU_FOUND:
+        print(f"  {NO_IOU_FOUND} at the selected threshold ({IOU_THRESHOLD:g}).")
     if roi_mask is not None:
         print(f"  COI in ROI: {roi_coi}  |  PM in ROI: {roi_pm}")
         print(f"  COI↔PM coloc ROI: {coi_pm_coloc_roi}/{roi_coi}  |  PM↔COI ROI: {pm_coi_coloc_roi}/{roi_pm}")
@@ -989,7 +1049,8 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
 # =============================================================================
 
 def _write_run_report(out_dir, total, analyzed, skipped, failures,
-                      workbook_written, output_error, output_error_traceback):
+                      workbook_written, output_error, output_error_traceback,
+                      *, no_iou_samples=()):
     """Write a readable log and a small status file for the launcher."""
     report_path = os.path.abspath(os.path.join(out_dir, "analysis_errors.log"))
     summary_path = os.path.join(out_dir, "analysis_run_summary.json")
@@ -1003,6 +1064,14 @@ def _write_run_report(out_dir, total, analyzed, skipped, failures,
         )
         if not skipped and not failures and not output_error:
             report.write("No skipped samples or errors.\n")
+        if ROI_MASK_FOLDER:
+            report.write("\nA zero ROI count means the region was evaluated and no cells or matches were found. "
+                         "Unavailable ROI measurements are blank. "
+                         "Mean cell area and intensity require cells, and percentages require a nonzero denominator.\n")
+        if no_iou_samples:
+            report.write(f"\n{NO_IOU_FOUND} at the selected threshold ({IOU_THRESHOLD:g}) for:\n")
+            report.writelines(f"  {sample}\n" for sample in no_iou_samples)
+            report.write("\n")
         for item in skipped:
             report.write(
                 f"[SKIPPED_MISSING_CHANNEL] {item['sample']}\n"
@@ -1035,6 +1104,7 @@ def _write_run_report(out_dir, total, analyzed, skipped, failures,
              "type": item["type"], "message": item["message"]}
             for item in failures
         ],
+        "iou_no_match_samples": list(no_iou_samples),
         "workbook_written": workbook_written,
         "output_error": output_error,
         "report_path": report_path,
@@ -1129,6 +1199,10 @@ def main(*, use_saved_reviews=False):
             )]))
 
     combined = pd.concat(all_summaries, ignore_index=True)
+    no_iou_samples = (
+        combined.loc[combined["iou_result"] == NO_IOU_FOUND, "project_name"].tolist()
+        if "iou_result" in combined else []
+    )
 
     # Combined outputs go to ANALYSIS_OUTPUT_ROOT (the Analysis folder),
     # not MICROSAM_OUTPUT_ROOT (the Segmentation folder).
@@ -1147,6 +1221,9 @@ def main(*, use_saved_reviews=False):
             # percentages: stored as fractions (0.3221) so they show as 32.21%
             # and copy/paste as 0.3221 rather than a bare 32.21 integer.
             ws = writer.sheets["Summary"]
+            if "iou_result" in combined:
+                result_column = ws.cell(row=1, column=combined.columns.get_loc("iou_result") + 1)
+                ws.column_dimensions[result_column.column_letter].width = 20
             pct_cols = [
                 i + 1
                 for i, col in enumerate(combined.columns)
@@ -1170,6 +1247,7 @@ def main(*, use_saved_reviews=False):
     report_path = _write_run_report(
         out_dir, len(project_folders), analyzed, skipped, failures,
         workbook_written, output_error, output_error_traceback,
+        no_iou_samples=no_iou_samples,
     )
     print(
         f"\nComplete — {analyzed} analyzed, "

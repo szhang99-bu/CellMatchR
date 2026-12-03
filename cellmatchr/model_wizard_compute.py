@@ -77,7 +77,9 @@ def display_image(pixels):
         return Image.fromarray(pixels)
     stride = max(1, max(pixels.shape[:2]) // 600)
     low, high = np.percentile(pixels[::stride, ::stride], (0.5, 99.8))
-    scaled = (pixels.astype(np.float32) - low) * (255 / max(high - low, 1))
+    if high <= low:
+        return Image.fromarray(np.zeros(pixels.shape[:2], np.uint8)).convert("RGB")
+    scaled = (pixels.astype(np.float64) - low) * (255 / (high - low))
     return Image.fromarray(np.clip(scaled, 0, 255).astype(np.uint8)).convert("RGB")
 
 
@@ -152,10 +154,9 @@ def prepare(config, scratch):
     })
 
 
-def patch_pixels(source, box, brightfield):
+def patch_pixels(source, box):
     left, top, right, bottom = box
-    pixels = source_pixels(source)[top:bottom, left:right]
-    return np.array(pixels) if brightfield else pixels.astype(np.uint16)
+    return np.array(source_pixels(source)[top:bottom, left:right])
 
 
 def _overlay(raw, prediction, destination):
@@ -280,7 +281,7 @@ def _compare_preprocessing(request, scratch, patch_path):
 
 
 def compare(request, scratch):
-    raw = patch_pixels(request["source"], request["box"], request["brightfield"])
+    raw = patch_pixels(request["source"], request["box"])
     inputs = scratch / "input"
     inputs.mkdir()
     patch_path = inputs / "patch.tif"

@@ -19,6 +19,7 @@ from matplotlib.gridspec import GridSpec
 from matplotlib.colors import LinearSegmentedColormap
 
 if __package__:
+    from .channel_checks import blocked_samples
     from .cell_mask_editor import merge_cell_crop
     from .file_paths import matching_paths, prediction_channel, read_tiff
     from .validation_state import (
@@ -27,6 +28,7 @@ if __package__:
         save_edited_mask, save_review_decision,
     )
 else:
+    from channel_checks import blocked_samples
     from cell_mask_editor import merge_cell_crop
     from file_paths import matching_paths, prediction_channel, read_tiff
     from validation_state import (
@@ -1435,13 +1437,14 @@ class ProjectChooser:
         if not os.path.isdir(self.main_folder):
             return
 
+        blocked = blocked_samples(self.main_folder)
         for d in sorted(os.listdir(self.main_folder)):
             p = os.path.join(self.main_folder, d)
 
             if not os.path.isdir(p):
                 continue
 
-            if d.startswith("DEBUG") or d.startswith("."):
+            if d in blocked or d.startswith(("DEBUG", ".")):
                 continue
 
             # Try multi-channel discovery first

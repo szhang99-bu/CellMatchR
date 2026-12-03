@@ -66,6 +66,35 @@ class SegmentationScriptLaunchTests(unittest.TestCase):
                         self.assertEqual(Path(result[index]).name, f"{axes}_split_ch{index}.tif")
                         np.testing.assert_array_equal(tifffile.imread(result[index]), channel)
 
+    def test_tiff_splits_preserve_pixel_dtype_and_provenance(self):
+        from cellmatchr.segmentation import save_raw_split_tiffs
+
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            folder = Path(directory)
+            for name, values in (
+                ("uint8", [0, 127, 255]),
+                ("uint16", [0, 4096, 65535]),
+                ("int16", [-32768, -1, 32767]),
+                ("int32", [-70000, -1, 70000]),
+                ("uint32", [0, 65536, 1000001]),
+                ("float32", [-1.25, 0.875, 65536.25]),
+                ("float64", [-1.25, 2**-40, 65536 + 2**-30]),
+            ):
+                with self.subTest(dtype=name):
+                    pixels = np.array([values, values[::-1]], dtype=name)
+                    source = folder / f"{name}.tif"
+                    stack = np.stack([pixels, pixels[:, ::-1]])
+                    tifffile.imwrite(source, stack, photometric="minisblack", metadata={"axes": "CYX"})
+                    paths = save_raw_split_tiffs(str(source), directory, name)
+                    for channel, expected in enumerate(stack):
+                        with tifffile.TiffFile(paths[channel]) as split:
+                            raw = split.asarray()
+                            metadata = (split.imagej_metadata if split.is_imagej else
+                                        json.loads(split.pages[0].description))
+                            self.assertEqual(metadata["source_dtype"], name)
+                            self.assertEqual(raw.dtype, expected.dtype)
+                            np.testing.assert_array_equal(raw, expected)
+
     def test_tile_stitch_keeps_cell_ids_across_anchored_seams(self):
         from cellmatchr import segmentation
 
@@ -131,6 +160,7 @@ namespace = runpy.run_path(str(script), run_name='segmentation')
 state = namespace['main'].__globals__
 state.update(ROOT_INPUT_FOLDER=str(inputs), MAIN_OUTPUT_FOLDER=str(root / 'output'),
              PROJECT_OUTPUT_FOLDER=str(root), INPUT_TYPE='tif', SEG_BACKEND='microsam',
+             CHANNELS_TO_PREDICT=[0],
              CUSTOM_MODEL_PATH='', _restore_cached_microsam_decoder=lambda model: None)
 
 class ReachedModelLoad(Exception):

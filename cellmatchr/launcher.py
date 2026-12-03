@@ -19,6 +19,8 @@ from tkinter import ttk, filedialog, scrolledtext, messagebox, simpledialog
 from .batch_processing import (BATCH_FOLDER, automatic_batch_masks, batch_input_folder,
                                batch_settings_issue, batch_target_problem, create_batch_folder,
                                run_batch)
+from .channel_checks import (ACQUISITION_NOTE, PROMPT_PREFIX, blocked_samples, channel_summary,
+                             read_channel_report, sample_label, write_channel_report)
 from .config import (load_config, save_config, save_project_config,
                      load_project_config, CONFIG_PATH, DEFAULT_CONFIG, PROJECT_CONFIG_FILE,
                      PREPROCESS_LABELS, channel_model_groups, channel_model_profile,
@@ -32,7 +34,14 @@ from .microsam2 import (
 from .file_paths import filesystem_path, matching_paths, prediction_channel
 from .model_wizard_archive import FOLDER as MODEL_PREVIEW_FOLDER
 from .model_download import DEFAULT_WIZARD_MODELS, DOWNLOADS_TITLE, MICROSAM_MODELS
-from .roi_mask_matching import roi_choice_context, roi_mask_files, roi_match_candidates
+from .roi_mask_matching import (
+    chosen_roi_path, roi_choice_context, roi_choice_record, roi_mask_files, roi_mask_shape,
+    roi_match_candidates, roi_preview_alignment, saved_roi_alignment,
+)
+from .segmentation_runs import (
+    SETTINGS_KEYS, archive_unfinished_run, legacy_model_settings, next_run_number,
+    numbered_run_name, run_display_name, run_progress, saved_run_settings,
+)
 from .slide_signal import is_brightfield, run_is_brightfield
 
 # Optional PIL for logo
@@ -231,11 +240,17 @@ def _first_confocal_preview_input(folder: str, extensions: tuple[str, ...],
     return None
 
 
-def _stream_segmentation_output(process, write_line):
+def _stream_segmentation_output(process, write_line, channel_prompt=None):
     """Keep the actionable failure visible while streaming the full log."""
     error = last_line = ""
     for output in process.stdout:
         line = output.rstrip()
+        if channel_prompt and line.startswith(PROMPT_PREFIX):
+            answer = channel_prompt(json.loads(line[len(PROMPT_PREFIX):]))
+            if process.poll() is None:
+                process.stdin.write(json.dumps(answer) + "\n")
+                process.stdin.flush()
+            continue
         write_line(line)
         if line:
             last_line = line.lstrip()
@@ -392,6 +407,48 @@ class _ConflictDialog(tk.Toplevel):
         self.geometry(f"+{px + pw//2 - w//2}+{py + ph//2 - h//2}")
 
 
+class _NewSegmentationRunDialog(tk.Toplevel):
+    def __init__(self, parent, project, number):
+        super().__init__(parent)
+        self.result = None
+        self.title("New segmentation run")
+        self.transient(parent)
+        self.configure(bg=BG, padx=22, pady=18)
+        self.resizable(False, False)
+        tk.Label(self, text="Save changed settings in a new run.",
+                 bg=BG, fg=FG, font=FONT_BOLD).pack(anchor="w")
+        row = tk.Frame(self, bg=BG)
+        row.pack(fill="x", pady=(12, 4))
+        tk.Label(row, text=f"Segmentation #{number}", bg=BG, fg=FG,
+                 font=FONT_BOLD).pack(side="left", padx=(0, 8))
+        suffix = tk.Entry(row, width=26)
+        suffix.pack(side="left")
+        helper = tk.Label(self, text="Optional name after the number", bg=BG, fg=MUTED,
+                          wraplength=360, justify="left")
+        helper.pack(anchor="w")
+
+        def accept(_event=None):
+            try:
+                name = numbered_run_name(number, suffix.get())
+                if os.path.lexists(filesystem_path(os.path.join(project, name))):
+                    raise ValueError("That run already exists. Close this dialog and try again.")
+            except ValueError as error:
+                helper.configure(text=str(error), fg=RED)
+                return
+            self.result = name
+            self.destroy()
+
+        buttons = tk.Frame(self, bg=BG)
+        buttons.pack(fill="x", pady=(12, 0))
+        ttk.Button(buttons, text="Create new run", command=accept).pack(side="right")
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right", padx=8)
+        self.bind("<Return>", accept)
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.grab_set()
+        suffix.focus_set()
+        self.wait_window(self)
+
+
 class _SegmentationRunDialog(tk.Toplevel):
     """Let the user choose the precise run before analysis starts."""
 
@@ -503,32 +560,105 @@ class _ExistingSegmentationChoiceDialog(tk.Toplevel):
 
 
 class _ROIMaskChoiceDialog(tk.Toplevel):
-    def __init__(self, parent, sample, filenames, previous=None):
+    def __init__(self, parent, sample, candidates, *, image_path, target_shape, previous=None):
         super().__init__(parent)
         self.result = None
-        self.title("Choose an ROI mask")
+        self.title("Review ROI mask alignment")
         self.transient(parent)
-        self.configure(bg=BG)
+        self.configure(bg=BG, padx=20, pady=16)
         self.resizable(False, False)
-        tk.Label(self, text=f"Image: {sample}", wraplength=570, justify="left",
-                 bg=BG, fg=FG, font=FONT_BOLD).pack(anchor="w", padx=20, pady=(18, 6))
-        tk.Label(self, text="Confirm the matching mask, or leave ROI counts blank.",
-                 bg=BG, fg=FG, font=FONT).pack(anchor="w", padx=20)
-        whole_image = "Whole image only"
-        selection = ttk.Combobox(self, values=(whole_image, *filenames),
-                                 width=75, state="readonly")
-        selection.current(filenames.index(previous) + 1 if previous in filenames else 0)
-        selection.pack(padx=20, pady=12)
+        from .analysis import load_roi_mask_from_file, roi_overlay_preview
 
-        def accept():
-            self.result = "" if selection.current() == 0 else selection.get()
+        tk.Label(self, text=sample, wraplength=720, justify="left", bg=BG, fg=FG,
+                 font=FONT_BOLD).pack(anchor="w", pady=(0, 6))
+        paths = {os.path.basename(path): path for path in candidates}
+        selection = ttk.Combobox(self, values=list(paths), width=72, state="readonly")
+        selection.pack(fill="x")
+        if paths:
+            selection.set(previous if previous in paths else next(iter(paths)))
+        detail = tk.Label(self, bg=BG, fg=FG, font=FONT, wraplength=720, justify="left", anchor="w")
+        detail.pack(fill="x", pady=6)
+        preview = tk.Label(self, bg=BG, fg=MUTED)
+        preview.pack(pady=(0, 8))
+
+        overlay_visible = tk.BooleanVar(value=True)
+        reference = marked = reference_stamp = None
+        accepted_choice = None
+
+        def show_preview():
+            img = marked if overlay_visible.get() and marked is not None else reference
+            if img is not None:
+                preview.image = ImageTk.PhotoImage(img, master=self)
+                preview.configure(image=preview.image, text="")
+            else:
+                preview.configure(image="", text="Image preview unavailable")
+
+        def load_candidate(_event=None):
+            nonlocal marked, reference, reference_stamp, accepted_choice
+            accepted_choice = marked = None
+            path = paths.get(selection.get())
+            try:
+                image_stat = os.stat(filesystem_path(image_path))
+                current_stamp = [image_stat.st_size, image_stat.st_mtime_ns]
+                if reference is None or current_stamp != reference_stamp:
+                    if not _PIL:
+                        raise ValueError("Pillow is required for the alignment preview.")
+                    reference = roi_overlay_preview(image_path, target_shape)
+                    reference_stamp = current_stamp
+                if not path:
+                    detail.configure(text="No matching mask was found. Import a mask or use the whole image.",
+                                     fg=YELLOW)
+                else:
+                    mask_shape = roi_mask_shape(path)
+                    mode = roi_preview_alignment(path, mask_shape, target_shape)
+                    snapshot = roi_choice_record(path, image_path, target_shape, mode)
+                    mask, _ = load_roi_mask_from_file(path, target_shape, alignment=mode)
+                    if (snapshot["image_stamp"] != reference_stamp
+                            or snapshot != roi_choice_record(path, image_path, target_shape, mode)):
+                        raise ValueError("The mask or image changed while loading. Select it again.")
+                    marked = roi_overlay_preview(image_path, target_shape, mask, reference=reference)
+                    accepted_choice = snapshot
+                    height, width = target_shape
+                    description = "The mask uses image pixel coordinates."
+                    if mode != "pixel":
+                        transform = ("The preview maps its ROI bounds onto the exported crop."
+                                     if mode == "overview" else
+                                     "The preview scales the entire mask to the image.")
+                        description = f"Mask {mask_shape[1]:,} × {mask_shape[0]:,} px. {transform}"
+                    detail.configure(text=f"Image {width:,} × {height:,} px. {description}",
+                                     fg=YELLOW if mode != "pixel" else FG)
+            except (OSError, ValueError, ImportError, IndexError) as error:
+                detail.configure(text=str(error), fg=YELLOW)
+            show_preview()
+            approve.configure(state="normal" if accepted_choice else "disabled")
+
+        def import_mask():
+            chosen = filedialog.askopenfilename(parent=self, title="Import an ROI mask",
+                                                filetypes=[("ROI masks", "*.tif *.tiff *.roi")])
+            if chosen:
+                name = os.path.basename(chosen)
+                paths[name] = chosen
+                selection.configure(values=list(paths))
+                selection.set(name)
+                load_candidate()
+
+        def finish(choice):
+            self.result = choice
             self.destroy()
 
         buttons = tk.Frame(self, bg=BG)
-        buttons.pack(padx=20, pady=(0, 16))
-        ttk.Button(buttons, text="Use selection", command=accept).pack(side="left", padx=4)
-        ttk.Button(buttons, text="Cancel analysis", command=self.destroy).pack(side="left", padx=4)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="Import another mask…", command=import_mask).pack(side="left")
+        ttk.Checkbutton(buttons, text="Show overlay", variable=overlay_visible,
+                        command=show_preview).pack(side="left", padx=8)
+        approve = ttk.Button(buttons, text="Use this alignment",
+                             command=lambda: finish(accepted_choice))
+        approve.pack(side="right")
+        ttk.Button(buttons, text="Use whole image", command=lambda: finish("")).pack(side="right", padx=6)
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
+        selection.bind("<<ComboboxSelected>>", load_candidate)
         self.bind("<Escape>", lambda _event: self.destroy())
+        load_candidate()
         self.grab_set()
         selection.focus_set()
         self.wait_window(self)
@@ -1073,6 +1203,11 @@ class CellMatchrLauncher:
         # Guard against navigating away while a run/window is in progress.
         if idx != self.current_step and not self._confirm_leave_running():
             return
+        if idx in (3, 4) and self.current_step == 2:
+            project = self.config.get("project_output_folder")
+            run = self.config.get("seg_step_run", self.config.get("seg_input_subfolder"))
+            if project and run and not self._resolve_channel_inclusions(os.path.join(project, run)):
+                return
         self._sync_vars_to_config()
         save_config(self.config)
         save_project_config(self.config)
@@ -1532,8 +1667,11 @@ class CellMatchrLauncher:
         if "ana_roi_mask_folder" in self._vars:
             self._vars["ana_roi_mask_folder"].set(folder)
 
-    def _confirm_legacy_roi_matches(self, run_folder: str, *, review=False) -> bool:
-        folder = str(self.config.get("ana_roi_mask_folder") or "").strip()
+    def _confirm_legacy_roi_matches(self, run_folder: str, *, review=False, config=None) -> bool:
+        from .analysis import PRED_TIFF_PATTERN, SPLIT_TIFF_PATTERN, find_one_file, get_project_folders
+
+        config = self.config if config is None else config
+        folder = str(config.get("ana_roi_mask_folder") or "").strip()
         if not folder:
             if review:
                 messagebox.showinfo("ROI mask folder", "Choose an ROI mask folder first.",
@@ -1541,41 +1679,66 @@ class CellMatchrLauncher:
             return True
         try:
             masks = roi_mask_files(folder)
-            if not masks:
-                if review:
-                    messagebox.showinfo("ROI mask folder", "No TIFF or Fiji ROI masks were found.",
-                                        parent=self.root)
-                return True
-            with os.scandir(filesystem_path(run_folder)) as entries:
-                samples = sorted(entry.name for entry in entries if entry.is_dir()
-                                 and not entry.name.startswith((".", "DEBUG")))
-        except OSError as exc:
+            samples = get_project_folders(run_folder)
+            channel = int(config.get("ana_red_channel", DEFAULT_CONFIG["ana_red_channel"]))
+        except (OSError, ValueError, TypeError) as exc:
             messagebox.showerror("Could not check ROI masks", str(exc), parent=self.root)
             return False
         context = roi_choice_context(run_folder, folder)
-        saved = self.config.get("ana_roi_mask_choices")
+        saved = config.get("ana_roi_mask_choices")
         previous = (saved.get("samples", {}) if isinstance(saved, dict)
                     and saved.get("context") == context else {})
         if not isinstance(previous, dict):
             previous = {}
         choices = {}
-        for sample in samples:
-            _, candidates = roi_match_candidates(sample, masks)
-            if not candidates:
-                continue
-            names = [os.path.basename(path) for path in candidates]
+        opened = False
+        for sample_folder in samples:
+            sample = os.path.basename(sample_folder)
             saved_choice = previous.get(sample)
-            if not review and (saved_choice == "" or saved_choice in names):
+            if saved_choice == "" and not review:
                 choices[sample] = saved_choice
                 continue
-            dialog = _ROIMaskChoiceDialog(self.root, sample, names, saved_choice)
+            automatic, candidates = roi_match_candidates(sample, masks)
+            replacement = chosen_roi_path(saved_choice)
+            candidates = list(dict.fromkeys(
+                path for path in (replacement, automatic, *candidates) if path))
+            if not candidates:
+                if saved_choice == "":
+                    choices[sample] = saved_choice
+                continue
+            image_path = find_one_file(sample_folder, SPLIT_TIFF_PATTERN.format(ch=channel), required=False)
+            label_path = find_one_file(sample_folder, PRED_TIFF_PATTERN.format(ch=channel), required=False)
+            if not image_path or not label_path:
+                continue
+            try:
+                shape = roi_mask_shape(label_path)
+            except (OSError, ValueError, IndexError):
+                continue  # Analysis reports a damaged segmentation TIFF for this sample.
+            if not review and replacement and saved_roi_alignment(saved_choice, replacement, image_path, shape):
+                choices[sample] = saved_choice
+                continue
+            named = next((path for path in candidates if os.path.basename(path) == saved_choice), None)
+            selected = automatic or named
+            if not review and not replacement and selected:
+                try:
+                    mask_shape = roi_mask_shape(selected)
+                    if mask_shape is None or mask_shape == shape:
+                        if named and not automatic:
+                            choices[sample] = saved_choice
+                        continue
+                except (OSError, ValueError, IndexError):
+                    pass
+            candidate = replacement or selected
+            dialog = _ROIMaskChoiceDialog(
+                self.root, sample, candidates, image_path=image_path, target_shape=shape,
+                previous=os.path.basename(candidate) if candidate else None)
+            opened = True
             if dialog.result is None:
                 return False
             choices[sample] = dialog.result
-        self.config["ana_roi_mask_choices"] = {"context": context, "samples": choices}
-        if review and not choices:
-            messagebox.showinfo("ROI mask matches", "There are no mask choices to confirm. "
-                                "Samples with matching names are paired automatically.",
+        config["ana_roi_mask_choices"] = {"context": context, "samples": choices}
+        if review and not opened:
+            messagebox.showinfo("ROI mask matches", "No matching TIFF or Fiji ROI masks were found.",
                                 parent=self.root)
         return True
 
@@ -1715,8 +1878,9 @@ class CellMatchrLauncher:
         subfolders = {configured, "analysis_results", "colocalization_analysis"}
         if not os.path.isdir(filesystem_path(seg_root)):
             return files
+        blocked = blocked_samples(seg_root)
         for sample in os.listdir(filesystem_path(seg_root)):
-            if sample.startswith((".", "DEBUG")):
+            if sample in blocked or sample.startswith((".", "DEBUG")):
                 continue
             sample_dir = os.path.join(seg_root, sample)
             if not os.path.isdir(filesystem_path(sample_dir)):
@@ -2187,6 +2351,9 @@ class CellMatchrLauncher:
             return
         try:
             os.makedirs(folder, exist_ok=True)
+            if not os.path.isfile(os.path.join(folder, PROJECT_CONFIG_FILE)):
+                for key in ("seg_step_run", "seg_new_run_name", "seg_draft_settings"):
+                    self.config.pop(key, None)
             save_config(self.config)
             save_project_config(self.config)
             self._update_project_display()
@@ -2557,16 +2724,194 @@ class CellMatchrLauncher:
     # STEP 3 — Segmentation
     # ==================================================================
 
+    def _seg_step_runs(self):
+        project = self.config.get("project_output_folder", "")
+        try:
+            return [name for name in self._find_variants(SUBFOLDER["seg"])
+                    if os.listdir(filesystem_path(os.path.join(project, name)))]
+        except OSError:
+            return []
+
+    def _apply_seg_step_settings(self, settings):
+        self.config.update(settings)
+        for key, value in settings.items():
+            if key in self._vars:
+                self._vars[key].set(value)
+
+    def _select_seg_step_run(self, name):
+        if (getattr(self, "_seg_starting", False)
+                or self._is_running("Parameter Wizard") or self._is_running("Segmentation")):
+            self._seg_run_choice.set(self._seg_current_choice)
+            return
+        self._sync_vars_to_config()
+        if not self.config.get("seg_step_run"):
+            self.config["seg_draft_settings"] = {
+                key: self.config[key] for key in (*SETTINGS_KEYS, "input_root_folder")
+            }
+        self.config["seg_step_run"] = name
+        if name:
+            self.config["seg_input_subfolder"] = name
+        else:
+            self._apply_seg_step_settings(self.config.get("seg_draft_settings", {}))
+        self._show_step(2)
+
+    def _new_seg_step_run(self, project, name, previous):
+        names = self._seg_step_runs()
+        number = next_run_number(names)
+        dialog = _NewSegmentationRunDialog(self.root, project, number)
+        if dialog.result is None:
+            return
+        self._sync_vars_to_config()
+        self.config.update(seg_new_run_name=dialog.result, seg_step_run="", seg_resume=False)
+        self._vars["seg_resume"].set(False)
+        self.config["seg_draft_settings"] = {
+            key: self.config[key] for key in (*SETTINGS_KEYS, "input_root_folder")
+        }
+        if (previous and previous.get("finished") is False
+                and not os.path.islink(os.path.join(project, name)) and messagebox.askyesno(
+            "Remove the unfinished run?",
+            f"{run_display_name(name)} is unfinished. Remove it from this project's run list? "
+            "Choose No to keep it available for resuming.",
+            parent=self.root, default=messagebox.NO, icon="warning",
+        )):
+            self._remove_incomplete_seg_run(project, name, previous)
+        self._show_step(2)
+
+    def _remove_incomplete_seg_run(self, project, name, previous):
+        from .validation_state import has_mask_review_work
+
+        folder = os.path.join(project, name)
+        try:
+            masks = [path for path in matching_paths(folder, "*/*_predict_original_ch*.tif*")
+                     if prediction_channel(path) is not None]
+            reviews = {os.path.dirname(path) for path in masks
+                       if has_mask_review_work(path, prediction_channel(path))}
+            if not messagebox.askyesno(
+                "Confirm removal from the run list",
+                f"Move {name} out of the project run list?\n\n"
+                f"{previous.get('n_completed', 0)} of {previous.get('total', 0)} samples complete\n"
+                f"{len(masks)} prediction masks · {len(reviews)} samples with review work\n\n"
+                "The run folder will go to the system Trash or to Archived Segmentation Runs "
+                "inside this project. Separate Analysis folders will stay where they are.",
+                parent=self.root, default=messagebox.NO, icon="warning",
+            ):
+                return
+            if self._is_running("Segmentation"):
+                raise ValueError("Wait for the segmentation to finish before moving the run.")
+            location = archive_unfinished_run(project, name, previous)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Could not move the unfinished run", str(error), parent=self.root)
+        else:
+            if self.config.get("seg_input_subfolder") == name:
+                self.config["seg_input_subfolder"] = ""
+            if self.config.get("output_root_folder") == folder:
+                self.config["output_root_folder"] = ""
+            messagebox.showinfo("Unfinished run moved", location, parent=self.root)
+
+    def _seg_run_header(self, parent):
+        project = self.config.get("project_output_folder", "")
+        variants = self._seg_step_runs()
+        selected = self.config.get("seg_step_run")
+        if selected is None or (selected and selected not in variants):
+            selected = self.config.get("seg_input_subfolder", "")
+            if selected not in variants:
+                unfinished = self._seg_run_progress()
+                selected = (os.path.basename(unfinished["folder"]) if unfinished else
+                            variants[-1] if variants else "")
+        self.config["seg_step_run"] = selected
+        draft_name = self.config.get("seg_new_run_name")
+        record = previous = None
+        problem = ""
+        if selected:
+            folder = os.path.join(project, selected)
+            self.config["seg_input_subfolder"] = selected
+            try:
+                previous = run_progress(folder)
+                record = saved_run_settings(folder)
+                if record:
+                    settings = dict(record["settings"])
+                    source = record.get("source", {})
+                    path = source.get("path", "")
+                    if source.get("relative"):
+                        path = os.path.join(project, *path.split("/"))
+                    if os.path.isdir(path):
+                        settings["input_root_folder"] = path
+                    self._apply_seg_step_settings(settings)
+                elif previous and previous.get("run_identity"):
+                    settings = legacy_model_settings(previous["run_identity"])
+                    converter = (previous.get("input_sources") or {}).get("converter_run")
+                    if converter:
+                        sources = dict(self._find_input_variants())
+                        if converter in sources:
+                            settings["input_root_folder"] = sources[converter]
+                    self._apply_seg_step_settings(settings)
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                problem = str(error)
+
+        card = self._card(parent)
+        row = tk.Frame(card, bg=CARD)
+        row.pack(fill="x")
+        tk.Label(row, text="Segmentation run", bg=CARD, fg=FG, font=FONT_BOLD).pack(side="left")
+        labels = {f"{run_display_name(name)}": name for name in variants}
+        if not selected or draft_name:
+            label = f"{run_display_name(draft_name)} (new)" if draft_name else "Segmentation #1 (new)"
+            labels[label] = ""
+        self._seg_current_choice = next(label for label, name in labels.items() if name == selected)
+        self._seg_run_choice = tk.StringVar(value=self._seg_current_choice)
+        self._seg_run_picker = ttk.Combobox(row, textvariable=self._seg_run_choice,
+                                            values=list(labels), state="readonly", width=36)
+        self._seg_run_picker.pack(side="left", padx=10)
+        self._bind_combobox_scroll(self._seg_run_picker)
+        self._seg_run_picker.bind("<<ComboboxSelected>>",
+                                  lambda _: self._select_seg_step_run(labels[self._seg_run_choice.get()]))
+        settings_locked = bool(record or problem)
+        self._seg_model_locked = settings_locked or bool(previous and previous.get("run_identity"))
+        self._seg_unlock_btn = None
+        if selected:
+            self._seg_unlock_btn = ttk.Button(
+                row, text="🔒  Settings locked" if self._seg_model_locked else "New run…",
+                command=lambda: self._new_seg_step_run(project, selected, previous),
+            )
+            self._seg_unlock_btn.pack(side="right")
+            status = ("Complete" if previous and previous.get("finished") else
+                      f"Incomplete · {previous.get('n_completed', 0)} of {previous.get('total', 0)} samples complete"
+                      if previous else "Completion unknown")
+            if problem:
+                explanation = f"Saved settings or progress could not be read. {problem}"
+            elif record:
+                explanation = ("This run’s models, preprocessing, filters, and tiling are locked. "
+                               "Click the lock to change them in a new run.")
+                if record.get("legacy_confirmed"):
+                    explanation += " Earlier masks may predate the settings confirmed when this run was resumed."
+            elif self._seg_model_locked:
+                explanation = ("This older run’s saved models, preprocessing, and channels are locked. "
+                               "Check any unsaved settings before continuing. Click the lock to change the model in a new run.")
+            else:
+                explanation = ("This older run did not save all its settings. Check the original values "
+                               "before continuing, or start a new run.")
+            tk.Label(card, text=f"{status}\n{explanation}", bg=CARD,
+                     fg=YELLOW if problem or not record else MUTED, font=FONT,
+                     wraplength=700, justify="left").pack(anchor="w", pady=(7, 0))
+        return selected, settings_locked, bool(problem), bool(previous and previous.get("finished"))
+
+    @staticmethod
+    def _disable_seg_controls(*containers, exclude=None):
+        for container in containers:
+            for widget in container.winfo_children():
+                if widget is exclude:
+                    continue
+                if isinstance(widget, (tk.Entry, tk.Button, tk.Checkbutton,
+                                       ttk.Button, ttk.Combobox)):
+                    widget.configure(state="disabled")
+                CellMatchrLauncher._disable_seg_controls(widget, exclude=exclude)
+
     def _build_segmentation_step(self, parent) -> None:
+        self._section_header(parent, 3, "Choose a model and segment cells in your images.")
+        selected_run, self._seg_settings_locked, unreadable_run, completed_run = self._seg_run_header(parent)
         slide_scanner = self._vars["input_type"].get() == "vsi"
         is_brightfield = slide_scanner and self._vars["slide_signal_type"].get() == "brightfield"
         if is_brightfield:
             self._vars["seg_channels"].set("0")
-        self._section_header(
-            parent, 3,
-            "Choose a model and segment cells in your images.",
-        )
-
         # ── Input folder status ──────────────────────────────────────
         input_card = self._card(parent, "Input Folder")
 
@@ -2602,7 +2947,8 @@ class CellMatchrLauncher:
             roi_status.pack(anchor="w")
 
         # Dropdown to choose among multiple converter outputs (like Val/Analysis)
-        if len(self._seg_input_variants) > 1 or (self._seg_input_variants and not input_ok):
+        if (not self._seg_settings_locked
+                and (len(self._seg_input_variants) > 1 or (self._seg_input_variants and not input_ok))):
             _names = [n for n, _ in self._seg_input_variants]
             _cur = next((n for n, p in self._seg_input_variants
                          if os.path.normpath(p) == os.path.normpath(folder)), "")
@@ -2641,9 +2987,10 @@ class CellMatchrLauncher:
                 self._seg_input_warn.config(
                     text="" if has else f"⚠  No images found in:  {p}")
                 roi_status.config(text=self._saved_roi_mask_text())
-                self._seg_run_btn.config(state="normal" if has else "disabled")
+                self._seg_run_btn.config(state="normal" if has and not completed_run else "disabled")
                 self._wizard_btn.config(state="normal" if has else "disabled")
-                self._model_wizard_btn.config(state="normal" if (has and _PIL) else "disabled")
+                self._model_wizard_btn.config(
+                    state="normal" if has and _PIL and not self._seg_model_locked else "disabled")
                 # reset the channel preview for the newly chosen source
                 self._ch_images = []
                 self._ch_index = 0
@@ -2677,7 +3024,9 @@ class CellMatchrLauncher:
 
         self._ch_field_lbl = tk.Label(
             ch_card,
-            text="Click the preview to add or remove this channel from prediction.",
+            text=("The channels saved for this run are selected."
+                  if self._seg_model_locked else
+                  "Click the preview to add or remove this channel from prediction."),
             bg=CARD, fg=SECONDARY_FG, font=FONT,
         )
         self._ch_field_lbl.pack(anchor="w")
@@ -2698,8 +3047,9 @@ class CellMatchrLauncher:
                               values=list(_BK_DISPLAY.values()), state="readonly", width=18)
         _cb_bk.pack(side="left", padx=8)
         self._bind_combobox_scroll(_cb_bk)
-        ttk.Button(_bk_frame, text=f"{DOWNLOADS_TITLE}…",
-                   command=self._open_builtin_model_downloads).pack(side="left", padx=(10, 0))
+        downloads_button = ttk.Button(_bk_frame, text=f"{DOWNLOADS_TITLE}…",
+                                      command=self._open_builtin_model_downloads)
+        downloads_button.pack(side="left", padx=(10, 0))
         tk.Label(model_card, text="Optional. The wizard downloads the models it needs. "
                  "Use this button to download additional models ahead of time.",
                  bg=CARD, fg=MUTED, font=FONT, wraplength=660, justify="left"
@@ -2847,7 +3197,7 @@ class CellMatchrLauncher:
             options = segmentation_preprocessing_modes(
                 backend, is_brightfield, self._vars["seg_cellpose_variant"].get())
             field = self._vars[key]
-            if field.get() not in options:
+            if field.get() not in options and not self._seg_model_locked:
                 field.set(DEFAULT_CONFIG[key])
             _cb_prep.configure(textvariable=field, values=options)
         sam2_hint = tk.Label(
@@ -3081,7 +3431,9 @@ class CellMatchrLauncher:
                     ttk.Button(row, text="Use shared settings", command=lambda ch=channel: reset_channel_model(ch)).pack(side="right")
                 tk.Label(row, text=f"Channel {channel}   {label}", bg=CARD, fg=FG, font=FONT).pack(side="left")
 
-        self._vars["seg_channels"].trace_add("write", update_channel_models)
+        channel_model_trace = self._vars["seg_channels"].trace_add("write", update_channel_models)
+        model_card.bind("<Destroy>", lambda event: self._vars["seg_channels"].trace_remove(
+            "write", channel_model_trace) if event.widget is model_card else None)
         update_channel_models()
 
         filt_card = self._card(parent, "Object Filtering")
@@ -3152,14 +3504,17 @@ class CellMatchrLauncher:
         self._per_ch_filt_frame = tk.Frame(filt_card, bg=CARD)
         self._per_ch_filter_vars: dict = {}
         # Rebuild rows whenever the channel list changes
-        self._vars["seg_channels"].trace_add(
+        filter_trace = self._vars["seg_channels"].trace_add(
             "write", lambda *_: self._rebuild_per_ch_filter_rows()
         )
+        filt_card.bind("<Destroy>", lambda event: self._vars["seg_channels"].trace_remove(
+            "write", filter_trace) if event.widget is filt_card else None)
         if self._per_ch_filt_enabled.get():
             self._per_ch_filt_frame.pack(fill="x", padx=(20, 0), pady=(0, 4))
             self._rebuild_per_ch_filter_rows()
 
-        self._form_grid(self._card(parent, "Tiling"), [
+        tiling_card = self._card(parent, "Tiling")
+        self._form_grid(tiling_card, [
             ("Tile height (px):",             "seg_tile_h"),
             ("Tile width (px):",              "seg_tile_w"),
             ("Halo height (px):",             "seg_halo_h"),
@@ -3186,43 +3541,40 @@ class CellMatchrLauncher:
         run_card = self._card(parent, "Run Segmentation")
         btn_row = tk.Frame(run_card, bg=CARD)
         btn_row.pack(anchor="w")
+        self._seg_setting_cards = (input_card, model_card, filt_card, tiling_card, flags_card)
+        if self._seg_model_locked:
+            # Older single-model Cellpose runs recorded the model but did
+            # not record its inference thresholds.
+            allow_cellpose_tuning = (not self._seg_settings_locked and
+                                     not self._vars["seg_per_channel_models_enabled"].get())
+            self._disable_seg_controls(
+                model_card, exclude=self._cellpose_frame if allow_cellpose_tuning else None)
+            downloads_button.configure(state="normal")
+        if self._seg_settings_locked:
+            self._disable_seg_controls(filt_card, tiling_card, flags_card)
+        run_label = ("Segmentation complete" if completed_run else
+                     "⟲  Continue this run" if selected_run else "▶  Run Segmentation")
         self._seg_run_btn = tk.Button(
-            btn_row, text="▶  Run Segmentation",
-            command=self._run_segmentation_step,
+            btn_row, text=run_label,
+            command=lambda: self._run_segmentation_step(resume=bool(selected_run)),
             bg=ACCENT, fg="#1e1e2e", font=FONT_BOLD, relief="flat",
             padx=18, pady=10,
-            state="normal" if input_ok else "disabled",
+            state="normal" if input_ok and not (unreadable_run or completed_run) else "disabled",
         )
         self._seg_run_btn.pack(side="left")
-
-        # Check the saved run on click so a disconnected share can be reconnected
-        # while this page is open.
-        self._seg_resume_btn = tk.Button(
-            btn_row, text="⟲  Continue a previous run",
-            command=lambda: self._run_segmentation_step(resume=True),
-            bg=ACTIVE, fg=FG, font=FONT_BOLD, relief="flat",
-            padx=14, pady=10,
-            state="normal" if self.config.get("project_output_folder", "").strip() else "disabled",
-        )
-        self._seg_resume_btn.pack(side="left", padx=(8, 0))
 
         self._seg_status = tk.Label(btn_row, text="", bg=CARD, fg=MUTED, font=FONT,
                                     wraplength=420, justify="left")
         self._seg_status.pack(side="left", padx=12)
 
-        self._seg_resume_note = None
-        progress = self._seg_run_progress()
-        if progress:
-            completed = progress.get("n_completed", 0)
-            total = progress.get("total", 0)
-            self._seg_resume_note = tk.Label(
-                run_card,
-                text=f"⚠  Previous run did not finish — {completed} of {total} file(s) segmented in "
-                     f"“{os.path.basename(progress['folder'])}”.  "
-                     "Click “Continue a previous run” to segment the rest (finished files are skipped).",
-                bg=CARD, fg=YELLOW, font=FONT, wraplength=700, justify="left",
-            )
-            self._seg_resume_note.pack(anchor="w", pady=(2, 0))
+        self._seg_channel_warning = tk.Label(
+            run_card, bg=YELLOW, fg=BG, font=FONT_BOLD, anchor="w",
+            justify="left", wraplength=830, padx=12, pady=9,
+        )
+        project = self.config.get("project_output_folder")
+        run = selected_run
+        if project and run:
+            self._show_channel_warning(os.path.join(project, run))
 
         self._seg_progress = ttk.Progressbar(run_card, mode="indeterminate", length=500)
         self._seg_progress.pack(anchor="w", pady=(8, 4))
@@ -3255,7 +3607,8 @@ class CellMatchrLauncher:
             self._save_per_ch_filter_config()
 
     def _rebuild_per_ch_filter_rows(self) -> None:
-        if not hasattr(self, "_per_ch_filt_frame") or not self._per_ch_filt_enabled.get():
+        if (not hasattr(self, "_per_ch_filt_frame") or not self._per_ch_filt_frame.winfo_exists()
+                or not self._per_ch_filt_enabled.get()):
             return
         for w in self._per_ch_filt_frame.winfo_children():
             w.destroy()
@@ -3803,7 +4156,8 @@ class CellMatchrLauncher:
         self._show_channel(self._ch_index + delta)
 
     def _ch_toggle_current(self) -> None:
-        if not self._ch_images:
+        if (not self._ch_images or getattr(self, "_seg_model_locked", False)
+                or getattr(self, "_seg_starting", False)):
             return
         idx = self._ch_index
         if idx in self._ch_selected:
@@ -4015,7 +4369,7 @@ class CellMatchrLauncher:
         resume=True ("Continue a previous run"): re-use the existing
         Segmentation output and skip files already segmented.
         """
-        if self._is_running("Segmentation"):
+        if getattr(self, "_seg_starting", False) or self._is_running("Segmentation"):
             if hasattr(self, "_seg_status"):
                 self._seg_status.config(text="Segmentation is already running…", fg=ACCENT)
             return
@@ -4064,63 +4418,63 @@ class CellMatchrLauncher:
                     return
                 break
 
+        project = self.config.get("project_output_folder", "").strip()
+        if not os.path.isdir(project):
+            self._seg_status.config(text="The project folder is unavailable. Reconnect its drive and try again.", fg=RED)
+            return
+        flags = ["--interactive-channel-check"]
         if resume:
-            project = self.config.get("project_output_folder", "").strip()
-            if not os.path.isdir(project):
+            name = self.config.get("seg_step_run")
+            if name not in self._seg_step_runs():
                 self._seg_status.config(
-                    text="⚠  The project folder is unavailable. Reconnect the drive and try again.", fg=RED)
+                    text="The selected segmentation run is unavailable.", fg=RED)
                 return
-            progress = self._seg_run_progress()
-            if not progress:
-                self._seg_status.config(
-                    text="⚠  No unfinished run found. Check that the original project is open and its drive is connected.",
-                    fg=RED)
+            out = os.path.join(project, name)
+            try:
+                record = saved_run_settings(out)
+                progress = run_progress(out) or {}
+            except (OSError, ValueError) as error:
+                self._seg_status.config(text=str(error), fg=RED)
                 return
-            out = progress["folder"]
-            saved_identity = progress.get("run_identity")
-            if saved_identity is not None:
-                try:
-                    current_identity = self._segmentation_identity_from_config()
-                except ValueError:
-                    self._seg_status.config(
-                        text="⚠  Check the channel list before continuing.", fg=RED)
+            if record is None:
+                identity = progress.get("run_identity")
+                if identity is not None and identity != self._segmentation_identity_from_config():
+                    self._seg_status.config(text="Restore this run’s saved model and channel settings to continue.", fg=RED)
                     return
-                if saved_identity != current_identity:
-                    messagebox.showwarning(
-                        "Settings do not match this run",
-                        "This unfinished run used a different method, model, "
-                        "preprocessing mode, or channel list. Match its settings "
-                        "before continuing, or start a new run. No masks were changed.",
-                        parent=self.root,
-                    )
+                if not messagebox.askyesno(
+                    "Confirm the settings for this older run",
+                    f"{name} predates complete settings records. Check that the current "
+                    "filtering, tiling and any other unsaved settings match the original run. "
+                    "The app will save your confirmed settings for future resumes.\n\n"
+                    "Continue with these settings?",
+                    parent=self.root, default=messagebox.NO, icon="warning",
+                ):
                     return
-            elif not messagebox.askyesno(
-                "Continue older segmentation run?",
-                "This older run has no saved method or settings, so the app "
-                "cannot verify that the current choices match it. Continuing "
-                "could mix methods in one folder.\n\n"
-                f"Continue {os.path.basename(out)} anyway? Choose No to "
-                "start a new run instead.",
-                parent=self.root, default=messagebox.NO, icon="warning",
-            ):
-                return
+                flags.append("--confirm-legacy-settings")
         else:
-            out = self._resolve_segmentation_output_dir()
-            if out is None:
+            name = self.config.get("seg_new_run_name") or SUBFOLDER["seg"]
+            out = os.path.join(project, name)
+            if os.path.lexists(filesystem_path(out)) and (
+                    name in self._seg_step_runs() or not os.path.isdir(out) or os.path.islink(out)):
+                self._seg_status.config(text="That run folder already exists. Select it in the run picker.", fg=RED)
                 return
         self.config["output_root_folder"] = out
-        self.config["seg_input_subfolder"] = os.path.basename(out)
         self.config["seg_resume"] = bool(resume)
+        self._vars["seg_resume"].set(bool(resume))
         save_config(self.config)
         save_project_config(self.config)
+        job = self.config.copy()
+        self._seg_starting = True
+        self._disable_seg_controls(*self._seg_setting_cards)
 
-        if getattr(self, "_seg_resume_note", None) is not None:
-            self._seg_resume_note.pack_forget()
-        if hasattr(self, "_seg_resume_btn"):
-            self._seg_resume_btn.config(state="disabled")
+        self._seg_run_picker.config(state="disabled")
+        if self._seg_unlock_btn is not None:
+            self._seg_unlock_btn.config(state="disabled")
         self._seg_run_btn.config(state="disabled", text="Running…")
         self._seg_progress.start(12)
         self._seg_status.config(text="Starting…", fg=ACCENT)
+        if hasattr(self, "_seg_channel_warning"):
+            self._seg_channel_warning.pack_forget()
 
         # Clear log
         self._seg_log.config(state="normal")
@@ -4128,10 +4482,11 @@ class CellMatchrLauncher:
         self._seg_log.config(state="disabled")
 
         script = self._script("segmentation.py")
+        log_widget = self._seg_log
 
         def _seg_log_line(line: str) -> None:
             try:
-                if not (hasattr(self, "_seg_log") and self._seg_log.winfo_exists()):
+                if not log_widget.winfo_exists():
                     return
                 self._seg_log.config(state="normal")
                 self._seg_log.insert("end", line + "\n")
@@ -4140,61 +4495,208 @@ class CellMatchrLauncher:
                 # Also update the one-liner status with the last meaningful line
                 if line.strip() and hasattr(self, "_seg_status") \
                         and self._seg_status.winfo_exists():
-                    self._seg_status.config(text=line.strip()[:120], fg=MUTED)
+                    if line.startswith("[CHANNELS] "):
+                        self._show_channel_warning(out)
+                    else:
+                        self._seg_status.config(text=line.strip()[:120], fg=MUTED)
             except tk.TclError:
                 pass
 
-        self._archive_model_preview(out, _seg_log_line)
+        def finish(rc, detail):
+            self._seg_starting = False
+            try:
+                if self.config.get("project_output_folder") != project:
+                    return
+                if saved_run_settings(out):
+                    if log_widget.winfo_exists():
+                        self._archive_model_preview(out, _seg_log_line)
+                    self.config["seg_step_run"] = name
+                    self.config["seg_input_subfolder"] = name
+                    if self.config.get("seg_new_run_name") == name:
+                        self.config.pop("seg_new_run_name")
+                        self.config.pop("seg_draft_settings", None)
+                if not log_widget.winfo_exists():
+                    save_project_config(self.config)
+                    return
+                log_text = log_widget.get("1.0", "end-1c")
+                self._show_step(2)
+                self._seg_log.config(state="normal")
+                self._seg_log.insert("end", log_text)
+                has_warning = self._show_channel_warning(out)
+                if rc == 0:
+                    self._seg_log.insert("end", "\n✔  Segmentation complete.\n")
+                    self._resolve_channel_inclusions(out)
+                    self._show_channel_warning(out)
+                    self._seg_status.config(
+                        text="Segmentation complete with channel warnings." if has_warning
+                        else "✔  Segmentation complete.", fg=YELLOW if has_warning else GREEN)
+                else:
+                    self._seg_log.insert("end", f"\n✗  {detail or f'Failed (exit {rc}).'}\n")
+                    self._seg_status.config(text=f"✗  {detail[:140] or f'Failed (exit {rc}). See the log below.'}", fg=RED)
+                self._seg_log.see("end")
+                self._seg_log.config(state="disabled")
+            except (tk.TclError, OSError, ValueError) as error:
+                self._log(f"Could not refresh the segmentation run: {error}")
 
         def _thread():
             try:
-                if (self.config.get("seg_backend") == "cellpose"
-                        and self.config.get("seg_cellpose_variant", "cpsam") != "cpsam"):
+                if (job.get("seg_backend") == "cellpose"
+                        and job.get("seg_cellpose_variant", "cpsam") != "cpsam"):
                     self.root.after(0, _seg_log_line,
                                     "Preparing the selected Cellpose model; first use "
                                     "downloads its weights and separate runtime…")
-                command, environment = segmentation_command(script, CONFIG_PATH, self.config)
-                environment["PYTHONUNBUFFERED"] = "1"
-                proc = subprocess.Popen(
-                    command, env=environment,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, bufsize=1,
-                )
-                self._track_proc(proc, "Segmentation")
-                rc, detail = _stream_segmentation_output(
-                    proc, lambda line: self.root.after(0, _seg_log_line, line))
-
-                def _done():
-                    try:
-                        self._seg_progress.stop()
-                        self._seg_run_btn.config(state="normal", text="▶  Run Segmentation")
-                        if hasattr(self, "_seg_resume_btn"):
-                            self._seg_resume_btn.config(state="normal")
-                        if rc == 0:
-                            _seg_log_line("\n✔  Segmentation complete.")
-                            self._seg_status.config(text="✔  Segmentation complete.", fg=GREEN)
-                        else:
-                            _seg_log_line(f"\n✗  Failed (exit code {rc}).")
-                            reason = detail[:140] or f"Failed (exit {rc}). See the log below."
-                            self._seg_status.config(text=f"✗  {reason}", fg=RED)
-                    except tk.TclError:
-                        pass
-                self.root.after(0, _done)
+                with TemporaryDirectory(prefix="cellmatchr-segmentation-") as scratch:
+                    config_path = Path(scratch) / "config.json"
+                    config_path.write_text(json.dumps(job), encoding="utf-8")
+                    command, environment = segmentation_command(script, str(config_path), job)
+                    environment["PYTHONUNBUFFERED"] = "1"
+                    proc = subprocess.Popen(
+                        command + flags, env=environment,
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, bufsize=1,
+                    )
+                    self._track_proc(proc, "Segmentation")
+                    rc, detail = _stream_segmentation_output(
+                        proc, lambda line: self.root.after(0, _seg_log_line, line),
+                        lambda request: self._ask_channel_check(proc, request))
+                self.root.after(0, finish, rc, detail)
             except Exception as exc:
-                error_text = str(exc)
-                def _err():
-                    try:
-                        self._seg_progress.stop()
-                        self._seg_run_btn.config(state="normal", text="▶  Run Segmentation")
-                        if hasattr(self, "_seg_resume_btn"):
-                            self._seg_resume_btn.config(state="normal")
-                        self._seg_status.config(text=f"✗  {error_text}", fg=RED)
-                        _seg_log_line(f"[ERROR] {error_text}")
-                    except tk.TclError:
-                        pass
-                self.root.after(0, _err)
+                self.root.after(0, finish, 1, str(exc))
 
         threading.Thread(target=_thread, daemon=True).start()
+
+    def _show_channel_warning(self, folder):
+        try:
+            report = read_channel_report(folder)
+            text = f"⚠  {channel_summary(report)}\n{ACQUISITION_NOTE}"
+        except (OSError, ValueError) as error:
+            report = None
+            text = f"⚠  Could not read the channel check for this run. {error}"
+        flagged = report is None or any(
+            item.get("skip") or item["different_count"] or item["different_identity"]
+            for item in report.get("samples", []))
+        label = getattr(self, "_seg_channel_warning", None)
+        if label is not None and label.winfo_exists():
+            if flagged:
+                label.config(text=text)
+                label.pack(fill="x", pady=(8, 0))
+            else:
+                label.pack_forget()
+        return flagged
+
+    def _channel_choice_dialog(self, title, instructions, report, items, *, mapping=False):
+        """Get explicit choices for any number of affected images at once."""
+        dialog = tk.Toplevel(self.root)
+        dialog.title(title)
+        dialog.transient(self.root)
+        dialog.geometry("820x500")
+        dialog.minsize(560, 340)
+        tk.Label(dialog, text=f"⚠  {channel_summary(report)}", bg=YELLOW, fg=BG,
+                 font=FONT_BOLD, padx=12, pady=9).pack(fill="x")
+        tk.Label(dialog, text=f"{instructions}\n{ACQUISITION_NOTE}", wraplength=770,
+                 justify="left", anchor="w", padx=14, pady=9).pack(fill="x")
+        controls = tk.Frame(dialog)
+        controls.pack(side="bottom", fill="x", padx=14, pady=12)
+        panel = tk.Frame(dialog)
+        panel.pack(fill="both", expand=True, padx=14)
+        choices = tk.Listbox(panel, selectmode="extended", exportselection=False)
+        vbar = ttk.Scrollbar(panel, orient="vertical", command=choices.yview)
+        hbar = ttk.Scrollbar(panel, orient="horizontal", command=choices.xview)
+        choices.config(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
+        hbar.pack(side="bottom", fill="x")
+        vbar.pack(side="right", fill="y")
+        choices.pack(side="left", fill="both", expand=True)
+        for item in items:
+            text = sample_label(item)
+            if mapping:
+                names = item["names"]
+                description = []
+                expected = report["reference"][1]
+                for channel in report["channels"]:
+                    source = item["mapping"].get(str(channel), channel)
+                    name = names[source]
+                    identity = f" ({expected[channel]})" if channel < len(expected) and expected[channel] else ""
+                    description.append(f"Ch {channel}{identity} ← input {source} ({name or 'unnamed'})")
+                text += "   " + ", ".join(description)
+            choices.insert("end", text)
+        answer = None
+
+        def confirm():
+            nonlocal answer
+            answer = [items[index]["sample"] for index in choices.curselection()]
+            dialog.destroy()
+
+        ttk.Button(controls, text="Select all", command=lambda: choices.selection_set(0, "end")).pack(side="left")
+        ttk.Button(controls, text="Clear selection", command=lambda: choices.selection_clear(0, "end")).pack(side="left", padx=6)
+        ttk.Button(controls, text="Confirm selection", command=confirm).pack(side="right")
+        ttk.Button(controls, text="Cancel", command=dialog.destroy).pack(side="right", padx=8)
+        choices.focus_set()
+        dialog.grab_set()
+        self.root.wait_window(dialog)
+        return answer
+
+    def _ask_channel_check(self, process, request):
+        """Keep Tk dialogs on the UI thread while the worker waits for a choice."""
+        def show():
+            if request["kind"] == "reference":
+                options = [f"{i + 1}. {count} channels" + (f" · {', '.join(names)}" if names else "")
+                           for i, (count, names) in enumerate(request["options"])]
+                selected = simpledialog.askinteger(
+                    "Choose the reference channel layout",
+                    "The most common channel layouts are tied. Enter the number to use.\n\n"
+                    + "\n".join(options), minvalue=1, maxvalue=len(options), parent=self.root)
+                return None if selected is None else selected - 1
+            return self._channel_choice_dialog(
+                "Confirm channel mapping",
+                "Select the images whose shown channel mapping you approve. "
+                "Images left unselected will be skipped before segmentation.",
+                request["report"], request["items"], mapping=True)
+
+        return self._wait_for_channel_dialog(show, lambda: process.poll() is not None)
+
+    def _wait_for_channel_dialog(self, show, stopped):
+        ready = threading.Event()
+        answer = None
+
+        def finish():
+            nonlocal answer
+            try:
+                if not stopped():
+                    answer = show()
+            finally:
+                ready.set()
+
+        self.root.after(0, finish)
+        while not ready.wait(0.25):
+            if stopped():
+                return None
+        return answer
+
+    def _resolve_channel_inclusions(self, folder):
+        try:
+            report = read_channel_report(folder)
+            if not report:
+                return True
+            from .slide_signal import read_run_progress
+            completed = set(read_run_progress(folder).get("completed", []))
+            pending = [item for item in report["samples"] if item["sample"] in completed
+                       and item["different_count"] and not item.get("skip") and "include" not in item]
+            if not pending:
+                return True
+            included = self._channel_choice_dialog(
+                "Choose images with different channel counts",
+                "Select the images to include in Review and Analysis. Unselected images "
+                "will be excluded. Their segmentation files stay in the run folder.",
+                report, pending)
+            if included is None:
+                return False
+            for item in pending:
+                item["include"] = item["sample"] in included
+            write_channel_report(folder, report)
+            return True
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Could not verify channel decisions", str(error), parent=self.root)
+            return False
 
     def _open_builtin_model_downloads(self) -> None:
         from .model_wizard import open_model_downloads
@@ -4530,6 +5032,8 @@ class CellMatchrLauncher:
                 self._review_status.config(
                     text=f"⚠  Segmentation output not found: {seg_sub}", fg=RED)
             return
+        if not self._resolve_channel_inclusions(seg_folder):
+            return
 
         channel = self._selected_validation_channel()
         if channel is None:
@@ -4598,6 +5102,8 @@ class CellMatchrLauncher:
             if hasattr(self, "_val_status"):
                 self._val_status.config(
                     text=f"⚠  Segmentation output not found: {seg_sub}", fg=RED)
+            return
+        if not self._resolve_channel_inclusions(val_input):
             return
 
         self.config["val_main_folder"] = val_input
@@ -4896,7 +5402,7 @@ class CellMatchrLauncher:
             project = self.config.get("project_output_folder", "").strip()
             self._confirm_legacy_roi_matches(os.path.join(project, run), review=True)
 
-        ttk.Button(roi_options, text="Review ROI mask matches",
+        ttk.Button(roi_options, text="Review ROI mask alignment",
                    command=review_roi_matches).pack(anchor="w", pady=(6, 0))
 
         measurement_card = self._card(parent, "Measurements")
@@ -5104,9 +5610,11 @@ class CellMatchrLauncher:
         )
 
         # Collect per-channel aggregate status across all sample sub-folders
+        blocked = blocked_samples(scan_root)
         project_dirs = [
             d for d in sorted(os.listdir(scan_root))
             if os.path.isdir(os.path.join(scan_root, d))
+            and d not in blocked
             and not d.startswith(".")
             and not d.startswith("DEBUG")
         ]
@@ -5187,9 +5695,11 @@ class CellMatchrLauncher:
             tk.Label(frame, text="No segmentation output found yet.", bg=CARD, fg=MUTED, font=FONT).pack(anchor="w")
             return
 
+        blocked = blocked_samples(val_root)
         project_dirs = [
             d for d in sorted(os.listdir(val_root))
             if os.path.isdir(os.path.join(val_root, d))
+            and d not in blocked
             and not d.startswith(".") and not d.startswith("DEBUG")
         ]
 
@@ -5248,6 +5758,9 @@ class CellMatchrLauncher:
             f"{skipped} skipped (missing channel), "
             f"{errors} {'error' if errors == 1 else 'errors'}."
         )
+        no_iou_samples = summary.get("iou_no_match_samples")
+        if analyzed and isinstance(no_iou_samples, list) and len(no_iou_samples) == analyzed:
+            status += " No IoU found."
         if output_error:
             status += " Excel output warning; see report in log."
         elif skipped or errors:
@@ -5295,6 +5808,8 @@ class CellMatchrLauncher:
             if hasattr(self, "_ana_status"):
                 self._ana_status.config(
                     text=f"⚠  Segmentation output not found: {seg_sub}", fg=RED)
+            return
+        if not self._resolve_channel_inclusions(ana_input):
             return
         if not self._confirm_legacy_roi_matches(ana_input):
             return
@@ -5781,22 +6296,32 @@ class CellMatchrLauncher:
 
                         def run_stage(command, env):
                             environment = dict(env or os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+                            checking_channels = any(Path(arg).name == "segmentation.py" for arg in command)
+                            if checking_channels:
+                                command = command + ["--interactive-channel-check"]
                             with self._batch_lock:
                                 if stop.is_set():
                                     return 1
                                 proc = subprocess.Popen(
-                                    command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    command, env=environment,
+                                    stdin=subprocess.PIPE if checking_channels else None,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, encoding="utf-8", errors="replace", bufsize=1,
                                 )
                                 self._track_proc(proc, BATCH_TITLE)
                             with proc.stdout:
-                                for line in proc.stdout:
-                                    log(line.rstrip())
-                            return proc.wait()
+                                prompt = (lambda request: self._ask_channel_check(proc, request)) \
+                                    if checking_channels else None
+                                return _stream_segmentation_output(proc, log, prompt)[0]
 
                         log(f"Saving batch results in {batch_folder}")
                         rows = run_batch(config, queue, batch_folder, run_stage=run_stage,
                                          stopped=stop.is_set, log=log,
+                                         approve_channels=lambda folder: self._wait_for_channel_dialog(
+                                             lambda: self._resolve_channel_inclusions(folder), stop.is_set),
+                                         approve_roi_masks=lambda folder, job: self._wait_for_channel_dialog(
+                                             lambda: self._confirm_legacy_roi_matches(folder, config=job),
+                                             stop.is_set),
                                          on_update=lambda *args: self.root.after(0, update, *args))
                         complete = sum(row["status"] == "complete" for row in rows)
                         warnings = sum(row["status"] == "warnings" for row in rows)

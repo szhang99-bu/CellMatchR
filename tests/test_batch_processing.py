@@ -81,10 +81,16 @@ class BatchProcessingTests(unittest.TestCase):
                 self._make_analysis_outputs(cfg)
             return int(cfg["input_root_folder"] == str(first))
 
+        def approve_masks(segmentation, job):
+            self.assertEqual(job["ana_roi_mask_choices"], {})
+            job["ana_roi_mask_choices"] = {"context": [str(segmentation), str(masks)],
+                                           "samples": {"image": ""}}
+            return True
+
         batch = create_batch_folder(self.root / "results")
         rows = run_batch(self.config, [(first, None), (second, masks)], batch,
                          run_stage=stage, stopped=lambda: False, on_update=lambda *args: None,
-                         log=lambda line: None)
+                         log=lambda line: None, approve_roi_masks=approve_masks)
         self.assertEqual([row["status"] for row in rows], ["failed", "complete"])
         self.assertEqual([stage_name for stage_name, _ in visits],
                          ["segmentation.py", "segmentation.py", "analysis.py"])
@@ -92,7 +98,7 @@ class BatchProcessingTests(unittest.TestCase):
         self.assertEqual(visits[0][1]["ana_roi_mask_folder"], "")
         job = visits[-1][1]
         self.assertEqual(job["ana_roi_mask_folder"], str(masks))
-        self.assertEqual(job["ana_roi_mask_choices"], {})
+        self.assertEqual(job["ana_roi_mask_choices"]["samples"], {"image": ""})
         self.assertEqual(job["seg_min_object_size"], 41)
         self.assertEqual(job["ana_iou_threshold"], "0.42")
         self.assertEqual(self.config_path.read_bytes(), snapshot)

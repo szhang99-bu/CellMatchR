@@ -1,7 +1,9 @@
 import os
 import sys
 import gc
+import json
 from contextlib import ExitStack
+from uuid import uuid4
 
 # Prompt-grid SAM models use torchvision NMS, which can fall back to CPU
 # while the encoder still runs on Apple Silicon's GPU.
@@ -34,6 +36,17 @@ else:
 from cellmatchr.microsam2 import DEFAULT_MODEL as MICROSAM2_DEFAULT_MODEL
 from cellmatchr.microsam2 import DISPLAY_NAME as MICROSAM2_DISPLAY, MicroSam2, preprocessing_name
 from cellmatchr.file_paths import prediction_channel
+from cellmatchr.channel_checks import (
+    ACQUISITION_NOTE, PROMPT_PREFIX, channel_summary, classify_channels, inspect_channels,
+    read_channel_report, sample_label, tiff_axes_index, write_channel_report,
+)
+from cellmatchr.segmentation_checkpoints import (
+    prediction_is_current, prediction_mask_path, record_prediction, recover_prediction,
+    verify_written_prediction,
+)
+from cellmatchr.segmentation_runs import (
+    check_run_settings, prediction_settings, save_run_settings, saved_run_settings, segmentation_run_lock,
+)
 
 
 def _save_png(path, image):
@@ -190,8 +203,14 @@ FINAL_QC_DOWNSAMPLE = 4  # 4 = detailed; 8 or 10 = smaller/faster
 # PREPROCESSING
 # =============================================================================
 
+def _as_preprocessing_float(image):
+    """Use extra precision for wide integers and 64-bit floating-point input."""
+    wide = image.dtype.itemsize > (4 if image.dtype.kind == "f" else 2)
+    return image.astype(np.float64 if wide else np.float32, copy=False)
+
+
 def robust_percentile_normalize_to_uint8(image, p_low=0.5, p_high=99.8):
-    img = image.astype(np.float32)
+    img = _as_preprocessing_float(image)
 
     low, high = np.percentile(img, [p_low, p_high])
 
@@ -224,7 +243,7 @@ def preprocess_tile_for_sam(tile_data, mode="raw_percentile"):
             tile_uint8 = 255 - tile_uint8
 
     elif mode == "local_bg_subtract":
-        img = tile_data.astype(np.float32)
+        img = _as_preprocessing_float(tile_data)
 
         background = cv2.GaussianBlur(
             img,
@@ -243,7 +262,7 @@ def preprocess_tile_for_sam(tile_data, mode="raw_percentile"):
         )
 
     elif mode == "local_bg_subtract_mild":
-        img = tile_data.astype(np.float32)
+        img = _as_preprocessing_float(tile_data)
 
         background = cv2.GaussianBlur(
             img,
@@ -848,7 +867,10 @@ def segment_by_tiling(
     # skipping the only tile would mean no prediction at all — so disable it.
     # Brightfield background is bright, so a fluorescence-style bright-pixel
     # check cannot identify empty tiles. Process every tile to avoid misses.
+    # The absolute cutoffs have no calibrated scale on signed, floating-point,
+    # or high-range images.
     do_skip_empty = (SKIP_EMPTY_TILES and len(coords) > 1
+                     and image.dtype.kind == "u" and image.dtype.itemsize <= 2
                      and SLIDE_SIGNAL_TYPE != "brightfield")
 
     # The default signal thresholds assume 16-bit data. Scale them to the
@@ -1272,8 +1294,9 @@ def _mip(arr):
     return arr
 
 
-def _save_split_tiff(channel_data, ch_index, output_subfolder, base_name, split_tiff_paths):
-    """Write one 2D channel array and record the path."""
+def _save_split_tiff(channel_data, ch_index, output_subfolder, base_name, split_tiff_paths,
+                     *, source_dtype=None):
+    """Write a measurement plane without narrowing its pixel values."""
     print(
         f"    Channel {ch_index}: shape={channel_data.shape}, "
         f"dtype={channel_data.dtype}, "
@@ -1281,7 +1304,12 @@ def _save_split_tiff(channel_data, ch_index, output_subfolder, base_name, split_
         f"size_MB={channel_data.nbytes / 1024**2:.1f}"
     )
     tiff_path = filesystem_path(os.path.join(output_subfolder, f"{base_name}_split_ch{ch_index}.tif"))
-    imwrite(tiff_path, channel_data, photometric="minisblack", imagej=True)
+    # ImageJ supports a limited set of dtypes. Use ordinary TIFF (or BigTIFF
+    # for large planes) when needed to retain the original representation.
+    imagej = channel_data.dtype.char in "BHhf" and channel_data.nbytes < 2**32 - 2**25
+    imwrite(tiff_path, channel_data, photometric="minisblack", imagej=imagej,
+            metadata={"axes": "YX", "source_dtype": np.dtype(
+                channel_data.dtype if source_dtype is None else source_dtype).name})
     split_tiff_paths[ch_index] = tiff_path
 
 
@@ -1311,7 +1339,7 @@ def _split_array_by_channel(data, axes, output_subfolder, base_name,
         while ch.ndim > 2:
             ch = np.max(ch, axis=0)
         print(f"    No C axis — single channel after MIP: shape={ch.shape}")
-        _save_split_tiff(ch.astype(np.uint16), 0, output_subfolder, base_name, split_tiff_paths)
+        _save_split_tiff(ch, 0, output_subfolder, base_name, split_tiff_paths)
     else:
         num_channels = data.shape[c_axis]
         num_z = data.shape[z_axis] if z_axis != -1 else 1
@@ -1323,7 +1351,7 @@ def _split_array_by_channel(data, axes, output_subfolder, base_name,
             ch = np.squeeze(ch)
             while ch.ndim > 2:
                 ch = np.max(ch, axis=0)
-            _save_split_tiff(ch.astype(np.uint16), ch_index, output_subfolder, base_name, split_tiff_paths)
+            _save_split_tiff(ch, ch_index, output_subfolder, base_name, split_tiff_paths)
 
 
 def _pick_main_lif_image(lif):
@@ -1522,23 +1550,24 @@ def _brightfield_gray(data: np.ndarray, axes_meta: str = "") -> np.ndarray:
         return channels
     # Limit temporary memory for full-resolution ROI exports. The original
     # color TIFF is retained; only this single-channel working copy is gray.
-    gray = np.empty(channels.shape[:2], dtype=data.dtype)
+    opencv_dtype = channels.dtype.type in (np.uint8, np.uint16, np.float32)
+    gray = np.empty(channels.shape[:2], dtype=channels.dtype if opencv_dtype else np.float64)
     for row in range(0, gray.shape[0], 1024):
-        rgb = np.ascontiguousarray(channels[row:row + 1024])
-        gray[row:row + 1024] = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        rgb = channels[row:row + 1024]
+        if opencv_dtype:
+            gray[row:row + 1024] = cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2GRAY)
+        else:
+            gray[row:row + 1024] = rgb @ np.array([0.299, 0.587, 0.114])
     return gray
 
 
 def _labelled_tiff_channels(data, axes):
     """Return C/S channels in TIFF order, projected along Z."""
-    if len(axes) != data.ndim:
-        return None
     # Generic TIFF pages (Q/I) still use the historical shape heuristic.
-    index = tuple(0 if (axis not in "ZCSYX" and size == 1)
-                  else slice(None) for axis, size in zip(axes, data.shape))
-    axes = "".join(axis for axis, pos in zip(axes, index) if isinstance(pos, slice))
-    if len(set(axes)) != len(axes) or not {"Y", "X"} <= set(axes) <= set("ZCSYX"):
+    layout = tiff_axes_index(data.shape, axes)
+    if layout is None:
         return None
+    axes, index = layout
     data = data[index]
     if "Z" in axes:
         data = data.max(axis=axes.index("Z"))
@@ -1593,7 +1622,7 @@ def save_raw_split_tiffs(file_path, output_subfolder, base_name, lif_scene=None,
             ch = np.squeeze(ch)
             while ch.ndim > 2:
                 ch = np.max(ch, axis=0)
-            _save_split_tiff(ch.astype(np.uint16), ch_index,
+            _save_split_tiff(ch, ch_index,
                              output_subfolder, base_name, split_tiff_paths)
 
     elif file_path.lower().endswith(".nd2"):
@@ -1639,7 +1668,7 @@ def save_raw_split_tiffs(file_path, output_subfolder, base_name, lif_scene=None,
             while ch.ndim > 2:
                 ch = np.max(ch, axis=0)
             print(f"    No C axis — single channel after MIP: shape={ch.shape}")
-            _save_split_tiff(ch.astype(np.uint16), 0, output_subfolder, base_name, split_tiff_paths)
+            _save_split_tiff(ch, 0, output_subfolder, base_name, split_tiff_paths)
         else:
             num_channels = data.shape[c_axis]
             num_z = data.shape[z_axis] if z_axis != -1 else 1
@@ -1651,7 +1680,7 @@ def save_raw_split_tiffs(file_path, output_subfolder, base_name, lif_scene=None,
                 ch = np.squeeze(ch)
                 while ch.ndim > 2:      # MIP over Z and any remaining singleton dims
                     ch = np.max(ch, axis=0)
-                _save_split_tiff(ch.astype(np.uint16), ch_index, output_subfolder, base_name, split_tiff_paths)
+                _save_split_tiff(ch, ch_index, output_subfolder, base_name, split_tiff_paths)
 
     elif file_path.lower().endswith((".tif", ".tiff")):
         with tifffile.TiffFile(filesystem_path(file_path)) as tif:
@@ -1664,8 +1693,8 @@ def save_raw_split_tiffs(file_path, output_subfolder, base_name, lif_scene=None,
             native_gray = _brightfield_gray(data, axes_meta)
             print("    Brightfield: combining native RGB into one visible gray channel; "
                   "model inversion happens only during prediction")
-            _save_split_tiff(native_gray.astype(np.uint16), 0,
-                             output_subfolder, base_name, split_tiff_paths)
+            _save_split_tiff(native_gray, 0, output_subfolder, base_name, split_tiff_paths,
+                             source_dtype=data.dtype)
             return split_tiff_paths
 
         if "T" in axes_meta and len(axes_meta) == data.ndim:
@@ -1676,12 +1705,12 @@ def save_raw_split_tiffs(file_path, output_subfolder, base_name, lif_scene=None,
         labelled_channels = _labelled_tiff_channels(data, axes_meta)
         if labelled_channels is not None:
             for ch_index, channel in enumerate(labelled_channels):
-                _save_split_tiff(channel.astype(np.uint16), ch_index, output_subfolder,
+                _save_split_tiff(channel, ch_index, output_subfolder,
                                  base_name, split_tiff_paths)
 
         elif data.ndim == 2:
             # (Y, X) — single channel, no Z
-            _save_split_tiff(data.astype(np.uint16), 0, output_subfolder, base_name, split_tiff_paths)
+            _save_split_tiff(data, 0, output_subfolder, base_name, split_tiff_paths)
 
         elif data.ndim == 3:
             has_z = "Z" in axes_meta
@@ -1690,7 +1719,7 @@ def save_raw_split_tiffs(file_path, output_subfolder, base_name, lif_scene=None,
             if has_z and not has_c:
                 # (Z, Y, X) — single-channel Z-stack → MIP
                 print(f"    Single-channel Z-stack ({data.shape[0]} slices) — applying MIP")
-                _save_split_tiff(np.max(data, axis=0).astype(np.uint16), 0,
+                _save_split_tiff(np.max(data, axis=0), 0,
                                  output_subfolder, base_name, split_tiff_paths)
 
             elif has_c:
@@ -1699,27 +1728,27 @@ def save_raw_split_tiffs(file_path, output_subfolder, base_name, lif_scene=None,
                 num_channels = data.shape[c_pos]
                 print(f"    Multi-channel TIFF ({num_channels} channels, axis {c_pos})")
                 for ch_index in range(num_channels):
-                    cd = np.take(data, ch_index, axis=c_pos).astype(np.uint16)
+                    cd = np.take(data, ch_index, axis=c_pos)
                     _save_split_tiff(cd, ch_index, output_subfolder, base_name, split_tiff_paths)
 
             elif data.shape[0] <= 10:
                 # No metadata: small first dim → treat as channels (C, Y, X)
                 print(f"    Interpreting as channel-first: C={data.shape[0]}, Y, X")
                 for ch_index in range(data.shape[0]):
-                    _save_split_tiff(data[ch_index].astype(np.uint16), ch_index,
+                    _save_split_tiff(data[ch_index], ch_index,
                                      output_subfolder, base_name, split_tiff_paths)
 
             elif data.shape[-1] <= 10:
                 # No metadata: small last dim → treat as channels (Y, X, C)
                 print(f"    Interpreting as channel-last: Y, X, C={data.shape[-1]}")
                 for ch_index in range(data.shape[-1]):
-                    _save_split_tiff(data[..., ch_index].astype(np.uint16), ch_index,
+                    _save_split_tiff(data[..., ch_index], ch_index,
                                      output_subfolder, base_name, split_tiff_paths)
 
             else:
                 # Large first dim, no metadata → assume Z-stack, single channel
                 print(f"    Large first dim ({data.shape[0]}) — treating as Z-stack, applying MIP")
-                _save_split_tiff(np.max(data, axis=0).astype(np.uint16), 0,
+                _save_split_tiff(np.max(data, axis=0), 0,
                                  output_subfolder, base_name, split_tiff_paths)
 
         elif data.ndim == 4:
@@ -1737,7 +1766,7 @@ def save_raw_split_tiffs(file_path, output_subfolder, base_name, lif_scene=None,
 
             for ch_index in range(num_channels):
                 ch = np.take(data, ch_index, axis=c_pos)   # (Z, Y, X) or similar
-                channel_data = _mip(ch).astype(np.uint16)
+                channel_data = _mip(ch)
                 _save_split_tiff(channel_data, ch_index, output_subfolder, base_name, split_tiff_paths)
 
         else:
@@ -1750,8 +1779,20 @@ def save_raw_split_tiffs(file_path, output_subfolder, base_name, lif_scene=None,
 
 
 def prepare_prediction_channels(file_path, output_subfolder, base_name, lif_scene,
-                                brightfield, use_microsam2=False, *, native_color=False):
+                                brightfield, use_microsam2=False, *, native_color=False,
+                                channel_mapping=None):
     """Keep original stain colors available to the model and save gray for measurement."""
+    if channel_mapping:
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory(dir=filesystem_path(output_subfolder)) as staging:
+            source = save_raw_split_tiffs(file_path, staging, base_name, lif_scene=lif_scene)
+            channels = {index: source[channel_mapping.get(str(index), index)] for index in source}
+            for index, path in channels.items():
+                target = filesystem_path(os.path.join(output_subfolder, f"{base_name}_split_ch{index}.tif"))
+                os.replace(path, target)
+                channels[index] = target
+            return channels, None
     if not (brightfield and (use_microsam2 or native_color)):
         return save_raw_split_tiffs(file_path, output_subfolder, base_name,
                                    lif_scene=lif_scene, brightfield=brightfield), None
@@ -1759,41 +1800,30 @@ def prepare_prediction_channels(file_path, output_subfolder, base_name, lif_scen
         native = _brightfield_pixels(tif.asarray(), tif.series[0].axes)
     gray = _brightfield_gray(native, "YXS")
     paths = {}
-    _save_split_tiff(gray.astype(np.uint16), 0, output_subfolder, base_name, paths)
+    _save_split_tiff(gray, 0, output_subfolder, base_name, paths, source_dtype=native.dtype)
     return paths, native
 
 
 def save_segmentation_tiff(output_path, result):
-    """
-    Save segmentation in ImageJ-compatible format when possible.
-    ImageJ TIFF does not support uint32 labels.
-    """
+    """Publish a complete prediction TIFF, using ImageJ format when possible."""
     output_path = filesystem_path(output_path)
     max_label = int(result.max())
-
     print(f"    Max label in result: {max_label}")
-
-    if max_label <= 65535:
-        result_to_save = result.astype(np.uint16)
-
-        imwrite(
-            output_path,
-            result_to_save,
-            photometric="minisblack",
-            imagej=True
-        )
-
-    else:
-        print("    [WARNING] More than 65535 objects.")
-        print("    Saving as uint32 non-ImageJ TIFF.")
-
-        result_to_save = result.astype(np.uint32)
-
-        imwrite(
-            output_path,
-            result_to_save,
-            photometric="minisblack"
-        )
+    imagej = max_label <= 65535
+    if not imagej:
+        print("    [WARNING] More than 65535 objects. Saving as uint32 TIFF.")
+    temporary = filesystem_path(os.path.join(
+        os.path.dirname(output_path), f".prediction-{uuid4().hex}.tif"))
+    try:
+        imwrite(temporary, result.astype(np.uint16 if imagej else np.uint32),
+                photometric="minisblack", imagej=imagej)
+        verify_written_prediction(temporary, result.shape)
+        os.replace(temporary, output_path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
 
 
 
@@ -1919,6 +1949,84 @@ def load_microsam_model(model_type, device, checkpoint=None):
 RUN_PROGRESS_FILENAME = "_run_progress.json"
 CHANNEL_MODEL_GROUP = None
 CHANNEL_MODEL_PROFILES = {}
+INTERACTIVE_CHANNEL_CHECK = False
+PROJECT_CHANNEL_NAMES = ()
+CONFIRM_LEGACY_SETTINGS = False
+
+
+def _channel_answer(request):
+    print(PROMPT_PREFIX + json.dumps(request, ensure_ascii=True), flush=True)
+    answer = json.loads(sys.stdin.readline() or "null")
+    if answer is None:
+        raise RuntimeError("Channel check cancelled before segmentation.")
+    return answer
+
+
+def _prepare_channel_report(work_items, channels):
+    report = inspect_channels(
+        work_items, channels, PROJECT_CHANNEL_NAMES,
+        brightfield=INPUT_TYPE == "vsi" and SLIDE_SIGNAL_TYPE == "brightfield",
+    )
+    previous = read_channel_report(MAIN_OUTPUT_FOLDER) if RESUME else {}
+    options = report["reference_options"]
+    reference = previous.get("reference")
+    if reference and reference[0] is not None and previous["channels"] == report["channels"]:
+        classify_channels(report, reference)
+    elif len(options) > 1:
+        if not INTERACTIVE_CHANNEL_CHECK:
+            raise ValueError("Channel layouts are tied. Open Step 3 to choose the reference layout.")
+        choice = _channel_answer({"kind": "reference", "options": options})
+        if not isinstance(choice, int) or not 0 <= choice < len(options):
+            raise ValueError("Choose a reference channel layout before segmenting.")
+        classify_channels(report, options[choice])
+
+    old_items = {item["sample"]: item for item in previous.get("samples", [])}
+    review = []
+    for item in report["samples"]:
+        prior = old_items.get(item["sample"], {})
+        same_layout = (prior and prior["count"] == item["count"] and prior["names"] == item["names"]
+                       and prior["mapping"] == item["mapping"] and previous["reference"] == report["reference"])
+        if prior and not same_layout and not (prior["error"] or item["error"]):
+            raise ValueError("The channel layout differs from the saved run. Start a new run to keep existing masks.")
+        if same_layout and "include" in prior:
+            item["include"] = prior["include"]
+        if item["missing"] or item["error"]:
+            item["skip"] = True
+        elif item["different_identity"]:
+            if same_layout and prior.get("confirmed"):
+                item["confirmed"] = True
+            else:
+                review.append(item)
+
+    if review:
+        confirmed = (_channel_answer({"kind": "mapping", "report": report, "items": review})
+                     if INTERACTIVE_CHANNEL_CHECK else [])
+        for item in review:
+            item["confirmed"] = item["sample"] in confirmed
+            item["skip"] = not item["confirmed"]
+
+    # Older masks have no channel-mapping record. Leave them where they are
+    # and require a new run rather than attaching different raw data to them.
+    if RESUME:
+        for item in report["samples"]:
+            prior = old_items.get(item["sample"], {})
+            folder = os.path.join(MAIN_OUTPUT_FOLDER, item["sample"])
+            if item["mapping"] and not prior.get("confirmed") and os.path.isdir(filesystem_path(folder)):
+                if any("_predict_original_ch" in name for name in os.listdir(filesystem_path(folder))):
+                    item["skip"] = True
+                    item["reason"] = "Start a new run to apply this mapping to existing masks"
+
+    write_channel_report(MAIN_OUTPUT_FOLDER, report)
+    print(f"[CHANNELS] {channel_summary(report)}. {ACQUISITION_NOTE}", flush=True)
+    for item in report["samples"]:
+        if item.get("skip"):
+            reason = item.get("reason") or item["error"] or (
+                "missing prediction channels " + ", ".join(map(str, item["missing"]))
+                if item["missing"] else "channel mapping was not confirmed")
+            print(f"  [SKIP] {sample_label(item)}: {reason}", flush=True)
+        elif item["different_count"] and "include" not in item:
+            print(f"  [WARNING] {sample_label(item)}: confirm before Review or Analysis.", flush=True)
+    return report
 
 
 def _run_progress_path(out_dir: str) -> str:
@@ -1927,6 +2035,21 @@ def _run_progress_path(out_dir: str) -> str:
 
 def _group_progress_filename(index):
     return f"_run_progress_model_group_{index}.json"
+
+
+def _read_progress(path):
+    try:
+        with open(path, encoding="utf-8") as source:
+            return json.load(source)
+    except FileNotFoundError:
+        return {}
+
+
+def _prediction_preprocess(backend, brightfield, profile):
+    if backend == "microsam2":
+        mode = profile.get("seg_microsam2_preprocess_mode", MICROSAM2_PREPROCESS_MODE)
+        return preprocessing_name(brightfield, mode)
+    return profile.get("seg_preprocess_mode", PREPROCESS_MODE)
 
 
 def _run_identity() -> dict:
@@ -1952,9 +2075,49 @@ def _run_identity() -> dict:
     return identity
 
 
+def _current_prediction_settings(grouped_profiles=None):
+    # Snapshot the effective values, including defaults when running the
+    # script directly, before per-channel filters modify the worker globals.
+    settings = {
+        "input_type": INPUT_TYPE,
+        "slide_signal_type": SLIDE_SIGNAL_TYPE,
+        "seg_channels": ",".join(map(str, CHANNELS_TO_PREDICT)),
+        "seg_backend": SEG_BACKEND,
+        "seg_model_type": MODEL_TYPE,
+        "seg_microsam2_model": MICROSAM2_MODEL,
+        "seg_preprocess_mode": PREPROCESS_MODE,
+        "seg_microsam2_preprocess_mode": MICROSAM2_PREPROCESS_MODE,
+        "seg_custom_model_path": CUSTOM_MODEL_PATH,
+        "seg_cellpose_variant": CELLPOSE_VARIANT,
+        "seg_cellpose_model_path": CELLPOSE_MODEL_PATH,
+        "seg_stardist_model_path": STARDIST_MODEL_PATH,
+        "seg_cellpose_diameter": CELLPOSE_DIAMETER,
+        "seg_cellpose_flow_threshold": CELLPOSE_FLOW_THRESHOLD,
+        "seg_cellpose_cellprob_threshold": CELLPOSE_CELLPROB_THRESHOLD,
+        "seg_per_channel_models": CHANNEL_MODEL_PROFILES,
+        "seg_min_object_size": MIN_OBJECT_SIZE,
+        "seg_max_object_size": MAX_OBJECT_SIZE,
+        "seg_max_ratio": MAX_MAJOR_MINOR_RATIO,
+        "seg_raw_mean_min": RAW_MEAN_MIN,
+        "seg_raw_mean_max": RAW_MEAN_MAX,
+        "seg_per_channel_filters_enabled": PER_CHANNEL_FILTERS_ENABLED,
+        "seg_per_channel_filters": PER_CHANNEL_FILTERS if PER_CHANNEL_FILTERS_ENABLED else {},
+        "seg_tile_h": TILE_SHAPE_2D[0],
+        "seg_tile_w": TILE_SHAPE_2D[1],
+        "seg_halo_h": HALO_2D[0],
+        "seg_halo_w": HALO_2D[1],
+        "seg_test_run": TEST_RUN,
+        "seg_skip_subdirs": SKIP_SUBDIRS,
+    }
+    if grouped_profiles is not None:
+        settings["seg_per_channel_models_enabled"] = True
+        settings["seg_per_channel_models"] = grouped_profiles
+    return prediction_settings(settings)
+
+
 def _check_resume_identity(out_dir: str) -> None:
     """Prevent a new method from silently adding masks to an existing run."""
-    if not RESUME:
+    if not RESUME or saved_run_settings(out_dir, CHANNEL_MODEL_GROUP) is not None:
         return
     progress_path = _run_progress_path(out_dir)
     if not os.path.isfile(progress_path):
@@ -2079,9 +2242,8 @@ def _check_new_run_output(out_dir: str, channels=None) -> None:
 
 
 def _write_run_progress(out_dir, total, completed, finished, channels=None,
-                        input_sources=None):
-    """Record how far this segmentation run has got, so the GUI can detect an
-    unfinished run and offer to continue it. Written/updated after every image."""
+                        input_sources=None, skipped=(), *, completed_channels=None):
+    """Save channel checkpoints and the image totals used by the launcher."""
     import datetime as _dt
     try:
         os.makedirs(filesystem_path(out_dir), exist_ok=True)
@@ -2095,8 +2257,14 @@ def _write_run_progress(out_dir, total, completed, finished, channels=None,
             "input_sources": input_sources,
             "updated_at": _dt.datetime.now().isoformat(timespec="seconds"),
         }
+        if skipped:
+            data.update(skipped=sorted(skipped), n_skipped=len(skipped))
+        if completed_channels is not None:
+            data["completed_channels"] = completed_channels
         write_json_atomically(_run_progress_path(out_dir), data)
     except Exception as exc:
+        if completed_channels is not None:
+            raise RuntimeError(f"Could not save the segmentation channel checkpoint: {exc}") from exc
         print(f"  [WARNING] Could not write run progress: {exc}")
 
 
@@ -2115,65 +2283,85 @@ def _run_channel_model_groups(config, groups):
     out = config["output_root_folder"]
     target = _run_progress_path(out)
     identity = channel_model_run_identity(config, groups)
+    settings = _current_prediction_settings(identity["channel_models"])
     passes = channel_model_passes(groups)
     dry = DRY_RUN and not TEST_RUN
-
-    def read_progress(path):
-        if not os.path.isfile(path):
-            return {}
-        with open(path, encoding="utf-8") as source:
-            return json.load(source)
 
     history = [filesystem_path(os.path.join(out, _group_progress_filename(index)))
                for index in range(1, len(passes) + 1)]
     last = None
+    eligible = set()
+    verified_passes = set()
+    brightfield = INPUT_TYPE == "vsi" and SLIDE_SIGNAL_TYPE == "brightfield"
 
     def update_progress():
         nonlocal last
-        records = [read_progress(path) for path in history]
+        records = [_read_progress(path) for path in history]
         completed = set.intersection(*(set(item.get("completed", [])) for item in records))
         data = {"total": max(item.get("total", 0) for item in records),
                 "completed": sorted(completed), "n_completed": len(completed),
-                "finished": all(item.get("finished") for item in records),
+                "finished": len(verified_passes) == len(passes) and all(item.get("finished") for item in records),
                 "channels": identity["channels"], "run_identity": identity,
                 "input_sources": next((item["input_sources"] for item in records if item.get("input_sources")), None)}
+        skipped = set.union(*(set(item.get("skipped", [])) for item in records))
+        if skipped:
+            data.update(skipped=sorted(skipped), n_skipped=len(skipped))
         if data != last:
             write_json_atomically(target, {**data, "updated_at": datetime.now().isoformat(timespec="seconds")})
             last = data
 
     if not dry:
         _check_new_run_output(out)
+        record = saved_run_settings(out)
+        check_run_settings(out, settings, resume=RESUME, allow_legacy=CONFIRM_LEGACY_SETTINGS)
         os.makedirs(filesystem_path(out), exist_ok=True)
-        previous = read_progress(target) if RESUME else {}
-        if RESUME and previous.get("run_identity") != identity:
+        previous = _read_progress(target) if RESUME else {}
+        if (RESUME and record is None and previous.get("run_identity") is not None
+                and previous["run_identity"] != identity):
             raise ValueError("The per-channel model assignments differ from the unfinished run. "
                              "Restore its settings before continuing.")
+        files = find_input_files(ROOT_INPUT_FOLDER)
+        work, collisions = _plan_work_items(files, ROOT_INPUT_FOLDER, return_collisions=True)
         if RESUME and previous.get("input_sources"):
-            files = find_input_files(ROOT_INPUT_FOLDER)
-            work, collisions = _plan_work_items(files, ROOT_INPUT_FOLDER, return_collisions=True)
             sources = _input_source_record(ROOT_INPUT_FOLDER, files, work,
                                            project_root=os.path.dirname(os.path.abspath(out)), input_type=INPUT_TYPE)
             _check_resume_sources(out, sources, has_name_collisions=collisions)
+        report = _prepare_channel_report(work[:1] if TEST_RUN else work, identity["channels"])
+        eligible = {item["sample"] for item in report["samples"] if not item.get("skip")}
+        save_run_settings(out, settings, ROOT_INPUT_FOLDER, PROJECT_OUTPUT_FOLDER, resume=RESUME)
         update_progress()
 
     failed = False
     with TemporaryDirectory(prefix="cellmatchr-model-groups-") as scratch:
         for index, profiles in enumerate(passes, 1):
-            prior = read_progress(history[index - 1]) if RESUME and not dry else {}
+            prior = _read_progress(history[index - 1]) if RESUME and not dry else {}
             channel_list = ",".join(map(str, profiles))
-            if prior.get("finished"):
+            receipts = prior.get("completed_channels", {})
+            if prior.get("finished") and eligible and all(
+                prediction_is_current(
+                    prediction_mask_path(out, sample, ch,
+                                         _prediction_preprocess(profile["seg_backend"], brightfield, profile)),
+                    receipts.get(sample, {}).get(str(ch)),
+                )
+                for sample in eligible for ch, profile in profiles.items()
+            ):
                 print(f"[RESUME] Model group {index} already finished (channels {channel_list}).", flush=True)
+                verified_passes.add(index)
+                update_progress()
                 continue
             profile = next(iter(profiles.values()))
             job = {**config, **profile, "seg_channels": channel_list,
                    "seg_per_channel_models_enabled": False, "seg_per_channel_models": profiles,
-                   "seg_resume": bool(prior)}
+                   "seg_resume": bool(prior or (RESUME and saved_run_settings(out, index)))}
             path = str(Path(scratch) / f"group-{index}.json")
             write_json_atomically(path, job)
             print(f"\n[MODEL] Group {index} of {len(passes)} · {profile['seg_backend']} · "
                   f"channels {channel_list} · processing the full image folder", flush=True)
             cmd, env = segmentation_command(__file__, path, job)
-            with subprocess.Popen(cmd + ["--channel-model-group", str(index)],
+            flags = ["--channel-model-group", str(index)]
+            if not dry and (CONFIRM_LEGACY_SETTINGS or (record and record.get("legacy_confirmed"))):
+                flags.append("--confirm-legacy-settings")
+            with subprocess.Popen(cmd + flags,
                                   env=dict(env, PYTHONUNBUFFERED="1")) as process:
                 try:
                     while process.poll() is None:
@@ -2183,7 +2371,10 @@ def _run_channel_model_groups(config, groups):
                 except BaseException:
                     process.terminate()
                     raise
-            failed |= process.returncode != 0
+            if process.returncode:
+                failed = True
+            else:
+                verified_passes.add(index)
             if not dry:
                 update_progress()
     return int(failed or (not dry and not last["finished"]))
@@ -2193,8 +2384,43 @@ def _run_channel_model_groups(config, groups):
 # MAIN
 # =============================================================================
 
+def _plan_pending_predictions(work_items, channel_preprocessing, skipped):
+    """Adopt valid legacy masks and plan only channels needing prediction."""
+    previous = _read_progress(_run_progress_path(MAIN_OUTPUT_FOLDER)) if RESUME else {}
+    saved = previous.get("completed_channels", {})
+    legacy = RESUME and "completed_channels" not in previous
+    receipts, pending, failures = {}, {}, set()
+    for _, _, sample in work_items:
+        if sample in skipped:
+            continue
+        remaining = []
+        for channel, preprocess in channel_preprocessing.items():
+            receipt = None
+            if RESUME:
+                path = prediction_mask_path(MAIN_OUTPUT_FOLDER, sample, channel, preprocess)
+                raw_path = os.path.join(MAIN_OUTPUT_FOLDER, sample, f"{sample}_split_ch{channel}.tif")
+                try:
+                    receipt = recover_prediction(
+                        path, raw_path, channel, saved.get(sample, {}).get(str(channel)), legacy=legacy)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    if legacy and isinstance(exc, PermissionError):
+                        raise
+                    failures.add(sample)
+                    print(f"  [ERROR] {sample} · channel {channel}: {exc}")
+                    continue
+            if receipt:
+                receipts.setdefault(sample, {})[str(channel)] = receipt
+            else:
+                remaining.append(channel)
+        if remaining and sample not in failures:
+            pending[sample] = remaining
+    return receipts, pending, failures
+
+
 def main():
     with ExitStack() as resources:
+        if not (DRY_RUN and not TEST_RUN):
+            resources.enter_context(segmentation_run_lock(MAIN_OUTPUT_FOLDER, CHANNEL_MODEL_GROUP))
         return _run(resources)
 
 
@@ -2205,6 +2431,9 @@ def _run(resources):
     if not is_dry_run:
         group_channels = CHANNELS_TO_PREDICT if CHANNEL_MODEL_GROUP is not None else None
         _check_new_run_output(MAIN_OUTPUT_FOLDER, group_channels)
+        settings = _current_prediction_settings()
+        check_run_settings(MAIN_OUTPUT_FOLDER, settings, resume=RESUME,
+                           allow_legacy=CONFIRM_LEGACY_SETTINGS, group=CHANNEL_MODEL_GROUP)
         _check_resume_identity(MAIN_OUTPUT_FOLDER)
 
     all_files = find_input_files(ROOT_INPUT_FOLDER)
@@ -2241,6 +2470,52 @@ def _run(resources):
             print(f"  [PLAN] {base_name}: {file_path}{scene}")
         print(f"  [PLAN] Requested channels: {CHANNELS_TO_PREDICT}")
         return 0
+
+    report = (read_channel_report(MAIN_OUTPUT_FOLDER) if CHANNEL_MODEL_GROUP is not None
+              else _prepare_channel_report(work_items, CHANNELS_TO_PREDICT))
+    checks = {item["sample"]: item for item in report["samples"]}
+    skipped = {name for _, _, name in work_items if checks[name].get("skip")}
+    brightfield = INPUT_TYPE == "vsi" and SLIDE_SIGNAL_TYPE == "brightfield"
+    channel_preprocessing = {
+        channel: _prediction_preprocess(SEG_BACKEND, brightfield,
+                                        CHANNEL_MODEL_PROFILES.get(str(channel), {}))
+        for channel in CHANNELS_TO_PREDICT
+    }
+    if not channel_preprocessing:
+        raise ValueError("Choose at least one prediction channel.")
+    receipts, pending, failures = _plan_pending_predictions(work_items, channel_preprocessing, skipped)
+    failures.update(item["sample"] for item in report["samples"] if item["error"])
+    completed = {sample for sample, channels in receipts.items()
+                 if len(channels) == len(channel_preprocessing) and sample not in failures}
+    total = len(work_items)
+    run_settings = save_run_settings(MAIN_OUTPUT_FOLDER, settings, ROOT_INPUT_FOLDER, PROJECT_OUTPUT_FOLDER,
+                                     resume=RESUME, group=CHANNEL_MODEL_GROUP)
+    use_channel_minimum = run_settings.get("microsam_per_channel_min_size", False)
+    if (SEG_BACKEND == "microsam" and not use_channel_minimum and PER_CHANNEL_FILTERS_ENABLED
+            and any(int(PER_CHANNEL_FILTERS.get(ch, {}).get("min_size", MIN_OBJECT_SIZE)) != MIN_OBJECT_SIZE
+                    for ch in channel_preprocessing)):
+        print("[WARNING] Resuming an older Micro-SAM run with its original shared generation minimum. "
+              "Start a new run to apply each channel's minimum during generation.")
+
+    def save_progress(finished=False):
+        _write_run_progress(MAIN_OUTPUT_FOLDER, total, completed, finished,
+                            CHANNELS_TO_PREDICT, input_sources, skipped,
+                            completed_channels=receipts)
+
+    if not pending:
+        finished = not failures and bool(completed) and len(completed | skipped) == total
+        save_progress(finished)
+        if finished:
+            print(f"[RESUME] Verified all channels for {len(completed)} image(s).")
+        elif failures:
+            print(f"[ERROR] Could not verify or segment {len(failures)} of {total} images.")
+        else:
+            print("[ERROR] No images are eligible for segmentation after checking channels.")
+        return int(not finished)
+
+    # Persist the migrated legacy records before replacing any masks. A retry
+    # after this point only reuses channels with a receipt or saved review work.
+    save_progress()
 
     predictor = segmenter = cellpose_model = stardist_model = microsam2_model = None
 
@@ -2293,58 +2568,24 @@ def _run(resources):
             print(f"Segmentation backend: Micro-SAM (model {MODEL_TYPE})")
             predictor, segmenter = load_microsam_model(MODEL_TYPE, device, CUSTOM_MODEL_PATH)
 
-    generate_kwargs = {
-        "min_size": MIN_OBJECT_SIZE,
-    }
+    model_generation_options = {}
     if SEG_BACKEND == "microsam" and CUSTOM_MODEL_PATH:
         from cellmatchr.retraining import registered_microsam_foreground_threshold
         tested_threshold = registered_microsam_foreground_threshold(
             CUSTOM_MODEL_PATH, PROJECT_OUTPUT_FOLDER)
         if tested_threshold is not None:
-            generate_kwargs["foreground_threshold"] = tested_threshold
+            model_generation_options["foreground_threshold"] = tested_threshold
             print(f"Micro-SAM tested foreground threshold: {tested_threshold:g}")
 
-    # Track run progress so the GUI can detect an unfinished run and offer to
-    # continue it. Persisted to <output>/_run_progress.json after every image.
-    _total_samples = len(work_items)
-    _completed = set()
-    failures = 0
-    brightfield = INPUT_TYPE == "vsi" and SLIDE_SIGNAL_TYPE == "brightfield"
-    preprocess_key = "seg_microsam2_preprocess_mode" if microsam2_model is not None else "seg_preprocess_mode"
-    default_preprocess = MICROSAM2_PREPROCESS_MODE if microsam2_model is not None else PREPROCESS_MODE
-    channel_preprocessing = {}
-    for channel in CHANNELS_TO_PREDICT:
-        profile = CHANNEL_MODEL_PROFILES.get(str(channel), {})
-        mode = profile.get(preprocess_key, default_preprocess)
-        channel_preprocessing[channel] = (preprocessing_name(brightfield, mode)
-                                          if microsam2_model is not None else mode)
-    if not RESUME or not os.path.isfile(_run_progress_path(MAIN_OUTPUT_FOLDER)):
-        _write_run_progress(MAIN_OUTPUT_FOLDER, _total_samples, _completed,
-                            finished=False, channels=CHANNELS_TO_PREDICT,
-                            input_sources=input_sources)
-
     for file_path, lif_scene, base_name in work_items:
+        if base_name not in pending:
+            continue
+        remaining = pending[base_name]
         print(f"\n--- Planning for: {base_name} ---")
         print(f"Input file: {file_path}"
               + (f"  [LIF scene {lif_scene}]" if lif_scene is not None else ""))
 
         output_subfolder = os.path.join(MAIN_OUTPUT_FOLDER, base_name)
-
-        def _predict_path(ch):
-            return filesystem_path(os.path.join(
-                output_subfolder,
-                f"{base_name}_predict_original_ch{ch}_{channel_preprocessing[ch]}_tile2048.tif"))
-
-        # Resume: if every requested channel for this sample is already
-        # segmented, skip it entirely (don't even re-read/re-split the file).
-        if RESUME and CHANNELS_TO_PREDICT and all(
-                os.path.isfile(_predict_path(ch)) for ch in CHANNELS_TO_PREDICT):
-            print(f"  [RESUME] '{base_name}' already segmented for all channels — skipping.")
-            _completed.add(base_name)
-            _write_run_progress(MAIN_OUTPUT_FOLDER, _total_samples, _completed,
-                                finished=False, channels=CHANNELS_TO_PREDICT,
-                                input_sources=input_sources)
-            continue
 
         _saved_filters = (MIN_OBJECT_SIZE, MAX_OBJECT_SIZE,
                           MAX_MAJOR_MINOR_RATIO, RAW_MEAN_MIN, RAW_MEAN_MAX)
@@ -2359,16 +2600,13 @@ def _run(resources):
                 brightfield=brightfield,
                 native_color=((microsam2_model is not None and MICROSAM2_PREPROCESS_MODE == "native")
                               or (cellpose_model is not None and PREPROCESS_MODE == "native")),
+                channel_mapping=checks[base_name]["mapping"],
             )
 
-            for ch_to_predict in CHANNELS_TO_PREDICT:
-                if ch_to_predict not in split_tiff_paths:
-                    print(f"  [SKIP] Channel {ch_to_predict} not found.")
-                    continue
-
-                if RESUME and os.path.isfile(_predict_path(ch_to_predict)):
-                    print(f"  [RESUME] Channel {ch_to_predict} already segmented — skipping.")
-                    continue
+            missing = set(remaining) - set(split_tiff_paths)
+            if missing:
+                raise ValueError(f"Decoded image is missing prediction channels {sorted(missing)}.")
+            for ch_to_predict in remaining:
 
                 # Apply per-channel filter overrides if configured
                 if PER_CHANNEL_FILTERS_ENABLED and ch_to_predict in PER_CHANNEL_FILTERS:
@@ -2387,7 +2625,7 @@ def _run(resources):
 
                 preprocess = channel_preprocessing[ch_to_predict]
                 tiff_path = split_tiff_paths[ch_to_predict]
-                image_data = read_tiff(tiff_path).astype(np.uint16)
+                image_data = read_tiff(tiff_path)
 
                 print(
                     f"    Loaded split TIFF: shape={image_data.shape}, "
@@ -2406,6 +2644,9 @@ def _run(resources):
                 print("    Full-image prediction is disabled.")
                 print(f"    Debug folder: {debug_folder}")
 
+                # Resolve the minimum after applying this channel's overrides.
+                # Resumed older runs retain their shared generation minimum.
+                generation_minimum = MIN_OBJECT_SIZE if use_channel_minimum else _saved_filters[0]
                 result = segment_by_tiling(
                     predictor,
                     segmenter,
@@ -2419,11 +2660,14 @@ def _run(resources):
                     microsam2_model=microsam2_model,
                     native_brightfield=native_brightfield,
                     channel_profile=CHANNEL_MODEL_PROFILES.get(str(ch_to_predict)),
-                    **generate_kwargs
+                    min_size=generation_minimum,
+                    **model_generation_options
                 )
 
-                output_path = _predict_path(ch_to_predict)
+                output_path = prediction_mask_path(MAIN_OUTPUT_FOLDER, base_name, ch_to_predict, preprocess)
 
+                if result.shape != image_data.shape:
+                    raise ValueError(f"Prediction shape {result.shape} differs from input {image_data.shape}.")
                 save_segmentation_tiff(output_path, result)
 
                 print(f"    Saved prediction to: {output_path}")
@@ -2454,12 +2698,24 @@ def _run(resources):
                         downsample=FINAL_QC_DOWNSAMPLE
                     )
 
+                channel_key = str(ch_to_predict)
+                sample_receipts = receipts.setdefault(base_name, {})
+                sample_receipts[channel_key] = record_prediction(output_path, image_data.shape)
+                if ch_to_predict == remaining[-1]:
+                    completed.add(base_name)
+                try:
+                    save_progress()
+                except Exception:
+                    sample_receipts.pop(channel_key)
+                    completed.discard(base_name)
+                    raise
+
                 # Restore global filter values for the next channel
                 (MIN_OBJECT_SIZE, MAX_OBJECT_SIZE,
                  MAX_MAJOR_MINOR_RATIO, RAW_MEAN_MIN, RAW_MEAN_MAX) = _saved_filters
 
         except Exception as e:
-            failures += 1
+            failures.add(base_name)
             print(f"  [ERROR] Failed: {e}")
             import traceback
             traceback.print_exc()
@@ -2470,18 +2726,12 @@ def _run(resources):
              MAX_MAJOR_MINOR_RATIO, RAW_MEAN_MIN, RAW_MEAN_MAX) = _saved_filters
             _free_memory()
 
-        _completed.add(base_name)
-        _write_run_progress(MAIN_OUTPUT_FOLDER, _total_samples, _completed,
-                            finished=False, channels=CHANNELS_TO_PREDICT,
-                            input_sources=input_sources)
         print(f"--- Finished: {base_name} ---\n")
 
-    # Mark the run finished only if every planned sample completed.
-    _write_run_progress(MAIN_OUTPUT_FOLDER, _total_samples, _completed,
-                        finished=(len(_completed) == _total_samples),
-                        channels=CHANNELS_TO_PREDICT, input_sources=input_sources)
+    # Deliberate skips are terminal, but never count as completed images.
+    save_progress(not failures and bool(completed) and len(completed | skipped) == total)
     if failures:
-        print(f"[ERROR] Segmentation failed for {failures} of {_total_samples} samples.")
+        print(f"[ERROR] Segmentation failed for {len(failures)} of {total} samples.")
     return int(bool(failures))
 
 
@@ -2497,11 +2747,13 @@ def _apply_config(config_path: str) -> None:
     global PER_CHANNEL_FILTERS_ENABLED, PER_CHANNEL_FILTERS
     global SEG_BACKEND, CELLPOSE_DIAMETER, CELLPOSE_FLOW_THRESHOLD, CELLPOSE_CELLPROB_THRESHOLD
     global CUSTOM_MODEL_PATH, CELLPOSE_MODEL_PATH, CELLPOSE_VARIANT, STARDIST_MODEL_PATH
+    global PROJECT_CHANNEL_NAMES
 
     with open(config_path) as f:
         cfg = json.load(f)
 
     PROJECT_OUTPUT_FOLDER = str(cfg.get("project_output_folder") or "")
+    PROJECT_CHANNEL_NAMES = str(cfg.get("val_channel_names") or "").split(",")
 
     if cfg.get("input_type") in ("czi", "vsi"):
         INPUT_TYPE = cfg["input_type"]
@@ -2582,6 +2834,7 @@ def _apply_config(config_path: str) -> None:
         globals()["RESUME"] = bool(cfg["seg_resume"])
 
     PER_CHANNEL_FILTERS_ENABLED = bool(cfg.get("seg_per_channel_filters_enabled", False))
+    PER_CHANNEL_FILTERS = {}
     raw_pcf = cfg.get("seg_per_channel_filters", "{}")
     if PER_CHANNEL_FILTERS_ENABLED and raw_pcf:
         try:
@@ -2603,7 +2856,12 @@ if __name__ == "__main__":
         help="Path to CellMatchr config JSON",
     )
     _parser.add_argument("--channel-model-group", type=int, help=argparse.SUPPRESS)
+    _parser.add_argument("--interactive-channel-check", action="store_true", help=argparse.SUPPRESS)
+    _parser.add_argument("--confirm-legacy-settings", action="store_true",
+                         help="Resume an older run after checking settings that were never saved")
     _args, _ = _parser.parse_known_args()
+    INTERACTIVE_CHANNEL_CHECK = _args.interactive_channel_check
+    CONFIRM_LEGACY_SETTINGS = _args.confirm_legacy_settings
     CHANNEL_MODEL_GROUP = _args.channel_model_group
     if CHANNEL_MODEL_GROUP is not None:
         RUN_PROGRESS_FILENAME = _group_progress_filename(CHANNEL_MODEL_GROUP)
@@ -2619,5 +2877,8 @@ if __name__ == "__main__":
                 raise SystemExit(1)
 
             signal.signal(signal.SIGTERM, _terminate_groups)
-            raise SystemExit(_run_channel_model_groups(_config, _groups))
+            with ExitStack() as _resources:
+                if not (DRY_RUN and not TEST_RUN):
+                    _resources.enter_context(segmentation_run_lock(MAIN_OUTPUT_FOLDER))
+                raise SystemExit(_run_channel_model_groups(_config, _groups))
     raise SystemExit(main())

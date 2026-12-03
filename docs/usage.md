@@ -227,7 +227,7 @@ Upgrades of completed installs keep using the existing caches. On the first
 launch of an older install without a completion marker, CellMatchR checks
 basic dependencies in the background. Later launches use the saved marker.
 
-As setup finishes, it hides the macOS app bundles in Windows Explorer.
+As setup finishes, it hides the macOS app bundles and `run-linux.sh` in Windows Explorer.
 Finder and Linux file managers that support `.hidden` hide the stock
 launchers for other platforms. The files stay in place, so `git pull` can
 still update them.

@@ -64,9 +64,7 @@ def tidy_platform_launchers(repo, platform=None):
     """Hide other systems' launchers without moving or replacing tracked files."""
     platform = sys.platform if platform is None else platform
     if platform == "win32":
-        # The Windows Hidden attribute on regular files can make editors'
-        # attempts to overwrite them fail. Hide only the foreign app bundles.
-        names = MACOS_LAUNCHERS
+        names = MACOS_LAUNCHERS + LINUX_LAUNCHERS
     elif platform == "darwin":
         names = WINDOWS_LAUNCHERS + LINUX_LAUNCHERS
     elif platform.startswith("linux"):

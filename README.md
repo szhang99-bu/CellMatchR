@@ -25,7 +25,7 @@ press **Ctrl+K** to skip the current optional model and continue. **Ctrl+C**
 stops setup. You can retry skipped or unavailable models from Step 3 under
 **Additional Pretrained Model Downloads**.
 
-At the end of setup, Explorer hides the macOS app bundles. Finder and
+At the end of setup, Explorer hides the macOS app bundles and `run-linux.sh`. Finder and
 Linux file managers that support `.hidden` hide the other platforms’
 launchers. The files stay in place for Git updates.
 

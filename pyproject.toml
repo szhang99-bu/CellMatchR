@@ -11,6 +11,8 @@ requires-python = ">=3.9"
 authors = [{ name = "Shiyu Zhang" }]
 
 dependencies = [
+    "packaging>=23",
+    "filelock>=3.12",
     "numpy",
     "tifffile",
     "scikit-image",

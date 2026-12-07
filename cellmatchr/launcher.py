@@ -869,6 +869,8 @@ class CellMatchrLauncher:
         self.sidebar = tk.Frame(self.root, bg=SIDEBAR, width=220)
         self.sidebar.grid(row=0, column=0, rowspan=2, sticky="nsw")
         self.sidebar.grid_propagate(False)
+        sidebar_footer = tk.Frame(self.sidebar, bg=SIDEBAR)
+        sidebar_footer.pack(side="bottom", fill="x")
 
         # Logo
         if _PIL and LOGO_PATH.is_file():
@@ -911,27 +913,32 @@ class CellMatchrLauncher:
             self._step_btns.append(btn)
 
         # ── Project info panel (bottom of sidebar) ───────────────────
-        ttk.Separator(self.sidebar).pack(side="bottom", fill="x", padx=16, pady=4)
+        ttk.Separator(sidebar_footer).pack(side="bottom", fill="x", padx=16, pady=4)
         self._proj_folder_lbl = tk.Label(
-            self.sidebar, text="—", bg=SIDEBAR, fg=MUTED,
+            sidebar_footer, text="—", bg=SIDEBAR, fg=MUTED,
             font=("Segoe UI", 8), wraplength=190, justify="left",
         )
         self._proj_folder_lbl.pack(side="bottom", anchor="w", padx=14, pady=(0, 4))
         self._proj_name_lbl = tk.Label(
-            self.sidebar, text="No project set", bg=SIDEBAR, fg=FG,
+            sidebar_footer, text="No project set", bg=SIDEBAR, fg=FG,
             font=("Segoe UI", 9, "bold"), wraplength=190, justify="left",
         )
         self._proj_name_lbl.pack(side="bottom", anchor="w", padx=14, pady=(0, 2))
-        tk.Label(self.sidebar, text="PROJECT", bg=SIDEBAR, fg=MUTED,
+        tk.Label(sidebar_footer, text="PROJECT", bg=SIDEBAR, fg=MUTED,
                  font=("Segoe UI", 7)).pack(side="bottom", anchor="w", padx=14, pady=(6, 0))
-        tk.Label(self.sidebar, text="v0.1.0", bg=SIDEBAR, fg=MUTED,
+        tk.Label(sidebar_footer, text="v0.1.0", bg=SIDEBAR, fg=MUTED,
                  font=("Segoe UI", 7)).pack(side="bottom", pady=4)
+        tk.Button(
+            sidebar_footer, text="  Plugin Manager…", bg=SIDEBAR, fg=MUTED, font=FONT_STEP,
+            anchor="w", relief="flat", bd=0, activebackground=ACTIVE, activeforeground=FG,
+            command=self._open_plugin_manager,
+        ).pack(side="bottom", fill="x", padx=8, ipady=7, pady=(2, 6))
         batch_button = tk.Button(
-            self.sidebar, text=f"  {BATCH_TITLE}", bg=SIDEBAR, fg=MUTED, font=FONT_STEP,
+            sidebar_footer, text=f"  {BATCH_TITLE}", bg=SIDEBAR, fg=MUTED, font=FONT_STEP,
             anchor="w", relief="flat", bd=0, activebackground=ACTIVE, activeforeground=FG,
             command=lambda: self._show_step(BATCH_PAGE),
         )
-        batch_button.pack(side="bottom", fill="x", padx=8, ipady=7, pady=(0, 10))
+        batch_button.pack(side="bottom", fill="x", padx=8, ipady=7, pady=2)
         self._step_btns.append(batch_button)
 
         # ── Scrollable content area ───────────────────────────────────
@@ -1163,6 +1170,9 @@ class CellMatchrLauncher:
 
     def _on_close(self) -> None:
         """Window-close (X) handler — single warning if a process is running."""
+        manager = getattr(self, "_plugin_manager_window", None)
+        if manager is not None and manager.winfo_exists() and not self._close_plugin_manager():
+            return
         wizard = getattr(self, "_model_wizard", None)
         if wizard is not None and wizard.window.winfo_exists():
             wizard.close()
@@ -2155,6 +2165,14 @@ class CellMatchrLauncher:
     # ------------------------------------------------------------------
     # Script path helper
     # ------------------------------------------------------------------
+
+    def _open_plugin_manager(self) -> None:
+        window = getattr(self, "_plugin_manager_window", None)
+        if window is not None and window.winfo_exists():
+            window.lift()
+            return
+        from .plugin_dialog import open_plugin_manager
+        self._plugin_manager_window, self._close_plugin_manager = open_plugin_manager(self.root)
 
     def _script(self, name: str) -> str:
         here = os.path.dirname(os.path.abspath(__file__))

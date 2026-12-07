@@ -58,6 +58,8 @@ dependencies:
   - opencv=4.13.0              # Windows build compatible with the pinned NumPy and CUDA stack
 
   # ── Pipeline utilities ─────────────────────────────────────────────────────
+  - packaging>=23
+  - filelock>=3.12
   - tqdm>=4.60
   - openpyxl>=3.1              # Excel output from analysis step
 

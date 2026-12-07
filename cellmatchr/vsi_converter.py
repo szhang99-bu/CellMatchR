@@ -13,6 +13,9 @@ import numpy as np
 import tifffile as tiff
 import sys
 import warnings
+
+if not __package__:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import napari
 import slideio
 
@@ -634,6 +637,7 @@ class VSINapariROIApp:
         self.viewer = None
         self.shapes = None
         self._sidecar_controls = None
+        self._slide_tools = None
 
         # Header UI
         self.lbl_file = None
@@ -720,20 +724,20 @@ class VSINapariROIApp:
         if scene_id < 0 or scene_id >= self.total_scenes:
             raise ValueError(f"scene_id {scene_id} out of range 0..{self.total_scenes-1}")
 
-        self.scene_id = scene_id
-        self.scene = self.slide.get_scene(scene_id)
-        self.is_last_scene = (scene_id == self.total_scenes - 1)
-
-        W_full, H_full = self.scene.size
+        scene = self.slide.get_scene(scene_id)
+        is_last_scene = scene_id == self.total_scenes - 1
+        W_full, H_full = scene.size
         signal = ("brightfield Channel 0" if self.brightfield
-                  else f"{self.scene.num_channels} fluorescence channel(s)")
-        debug(f"Using scene {scene_id + 1}: full={W_full}x{H_full}, {signal} | last_scene={self.is_last_scene}")
+                  else f"{scene.num_channels} fluorescence channel(s)")
+        debug(f"Using scene {scene_id + 1}: full={W_full}x{H_full}, {signal} | last_scene={is_last_scene}")
 
         overview_width = OVERVIEW_WIDTH
         if self.is_tiff:
             # Bound both preview dimensions, including for tall single-strip scans.
             overview_width = min(W_full, max(1, round(OVERVIEW_WIDTH * W_full / max(W_full, H_full))))
-        self.overview, self.scale_overview_per_full = compute_overview(self.scene, overview_width)
+        overview, scale = compute_overview(scene, overview_width)
+        self.scene_id, self.scene, self.is_last_scene = scene_id, scene, is_last_scene
+        self.overview, self.scale_overview_per_full = overview, scale
 
         self._overview_metadata = {
             "vsi_path": self.vsi_path,
@@ -791,6 +795,12 @@ class VSINapariROIApp:
         except (ImportError, AttributeError, TypeError, RuntimeError) as exc:
             debug(f"Sidecar controls unavailable: {exc}")
 
+        try:
+            from cellmatchr.slide_tools import SlideTools
+            self._slide_tools = SlideTools(self)
+        except Exception as exc:
+            debug(f"Slide tools unavailable: {exc}")
+
         debug("Dock widgets added.")
         debug("Napari launched.")
 
@@ -818,6 +828,8 @@ class VSINapariROIApp:
 
         self.shapes.events.data.connect(self._on_shapes_data_changed)
         self._sync_roi_ui()
+        if self._slide_tools is not None:
+            self._slide_tools.scene_changed()
 
     def _force_polygon_mode(self):
         try:
@@ -1332,8 +1344,13 @@ class VSINapariROIApp:
             self._syncing_ui = False
 
     def _on_shapes_data_changed(self, event=None):
-        if getattr(event, "action", None) in ("adding", "changing", "removing"):
+        action = getattr(event, "action", None)
+        if action in ("adding", "changing", "removing"):
             return
+        if action == "removed":
+            removed = set(getattr(event, "data_indices", ()))
+            self.roi_names = [name for index, name in enumerate(self.roi_names) if index not in removed]
+            self.roi_colors = [color for index, color in enumerate(self.roi_colors) if index not in removed]
         debug(f"Shapes changed. ROI count now = {len(self.shapes.data)}")
         self._sync_roi_ui()
 
@@ -1497,7 +1514,10 @@ class VSINapariROIApp:
             debug(f"ROI {i+1} read OK: dtype={img.dtype}, shape={img.shape}")
 
             write_multichannel_tiff(out_path, img, brightfield=self.brightfield)
-            exported.append({"roi_idx": i, "tiff_path": out_path})
+            exported.append({"roi_idx": i, "tiff_path": out_path, "crop_xywh": [fx0, fy0, fw, fh]})
+        if self._slide_tools is not None:
+            from cellmatchr.slide_tools import write_plugin_exports
+            write_plugin_exports(self, exported, tag)
         return exported
 
     # ---------- ROI naming validation ----------

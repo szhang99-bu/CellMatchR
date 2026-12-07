@@ -1,4 +1,6 @@
 # Core
+packaging>=23
+filelock>=3.12
 numpy
 tifffile
 scikit-image

@@ -57,6 +57,8 @@ dependencies:
   - opencv=4.12.0               # cv2 used by segmentation.py; exact CellMatchR version
 
   # ── Pipeline utilities ─────────────────────────────────────────────────────
+  - packaging>=23
+  - filelock>=3.12
   - tqdm>=4.60
   - openpyxl>=3.1              # Excel output from analysis step
 

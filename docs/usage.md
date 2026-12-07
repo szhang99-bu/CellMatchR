@@ -293,6 +293,7 @@ acquisition. CellMatchR checks its contents and skips a LIF in the wrong mode.
 | Nikon `.nd2`, Olympus `.oib` / `.oif` | **Confocal** | Available as beta readers; check a test image first. |
 | Olympus slide-scanner `.vsi` | **Slide scanner** | Draw and export named, full-resolution regions. Keep its companion folder beside the VSI. |
 | Stitched Leica slide-scanner `.lif` | **Slide scanner** | Draw and export regions; confocal LIFs are skipped here. |
+| Tiled Zeiss `.czi` | **Slide scanner** | Draw and export regions on the mosaic. Each scanned area opens as a scene. |
 | Large TIFF or BigTIFF slide | **Slide scanner** | Draw and export regions, including from an already converted scan. |
 | Olympus `.oir` | Neither | Convert to TIFF in Fiji/ImageJ or another reader before using CellMatchR. |
 
@@ -353,7 +354,9 @@ You can also use TIFF files as direct input.
 1. Select **Slide scanner**, then **Laser fluorescence** or **Brightfield
    stain**.
 2. Click **Launch Slide Scanner Converter** and choose the VSI, stitched LIF,
-   or TIFF slide.
+   tiled CZI, or TIFF slide. For CZI stacks, fluorescence uses a maximum-intensity
+   projection across Z and brightfield uses the first focal plane. Both use the
+   first time point.
 3. Draw and name the regions you need. Save and export them as full-resolution
    TIFF crops and matching region masks.
 4. After closing the ROI editor, review the saved ROIs in the converter

@@ -2510,6 +2510,7 @@ class CellMatchrLauncher:
             (".vsi", "Olympus slide scanner", "tested", None),
             (".lif", "Leica (slide scanner)", "tested",
              "a confocal .lif placed in this folder is detected automatically and skipped"),
+            (".czi", "Zeiss tiled scan", "tested", None),
             (".tif / .tiff", "TIFF or BigTIFF slide", "tested",
              "draw regions on a large TIFF or a previously converted scan"),
         ]:

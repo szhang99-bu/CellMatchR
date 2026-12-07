@@ -409,7 +409,26 @@ def _parse_scene_physical_coords(slide) -> dict:
         return {}
 
 
-def compute_overview(scene, overview_width: int):
+def _read_scene_block(scene, rect, size=None, *, is_czi=False, brightfield=False):
+    options = {"size": size} if size is not None else {}
+    image = scene.read_block(rect, **options)
+    if not is_czi:
+        return image
+    if brightfield:
+        # SlideIO returns Zeiss colour samples in BGR/BGRA order.
+        if image.ndim == 3 and image.shape[-1] in (3, 4):
+            order = (2, 1, 0) if image.shape[-1] == 3 else (2, 1, 0, 3)
+            image = np.ascontiguousarray(image[..., order])
+        return image
+
+    # Read one focal plane at a time so memory depends on the requested block.
+    for z in range(1, scene.num_z_slices):
+        plane = scene.read_block(rect, slices=(z, z + 1), **options)
+        np.maximum(image, plane, out=image)
+    return image
+
+
+def compute_overview(scene, overview_width: int, *, is_czi=False, brightfield=False):
     W_full, H_full = scene.size
     scale = overview_width / W_full
     overview_h = max(1, int(round(H_full * scale)))
@@ -417,7 +436,10 @@ def compute_overview(scene, overview_width: int):
     debug(f"Scene full size W,H = {W_full},{H_full}")
     debug(f"Overview requested W,H = {overview_width},{overview_h} (scale={scale:.8f})")
 
-    img = scene.read_block((0, 0, W_full, H_full), (overview_width, overview_h))
+    img = _read_scene_block(
+        scene, (0, 0, W_full, H_full), (overview_width, overview_h),
+        is_czi=is_czi, brightfield=brightfield,
+    )
     debug(f"Overview read OK: dtype={img.dtype}, shape={img.shape}")
 
     return img, scale
@@ -624,8 +646,10 @@ class VSINapariROIApp:
         ensure_dir(self.export_dir)
 
         self.slide = None
-        self.is_lif = self.vsi_path.lower().endswith(".lif")
-        self.is_tiff = self.vsi_path.lower().endswith(TIFF_EXTENSIONS)
+        lower_path = self.vsi_path.lower()
+        self.is_lif = lower_path.endswith(".lif")
+        self.is_czi = lower_path.endswith(".czi")
+        self.is_tiff = lower_path.endswith(TIFF_EXTENSIONS)
         self.scene_id = START_SCENE_ID
         self.scene = None
         self.total_scenes = 0
@@ -694,8 +718,9 @@ class VSINapariROIApp:
             debug(f"Opening TIFF: {self.vsi_path}")
             self.slide = TiffSlide(self.vsi_path)
         else:
-            debug(f"Opening VSI with slideio: {self.vsi_path}")
-            self.slide = slideio.open_slide(self.vsi_path, "VSI")
+            driver = "CZI" if self.is_czi else "VSI"
+            debug(f"Opening {driver} with slideio: {self.vsi_path}")
+            self.slide = slideio.open_slide(self.vsi_path, driver)
         debug("Opened slide successfully.")
         self.total_scenes = self.slide.num_scenes
         debug(f"Number of scenes: {self.total_scenes}")
@@ -705,8 +730,8 @@ class VSINapariROIApp:
                       else f"{s.num_channels} fluorescence channel(s)")
             debug(f"Scene {i + 1}: size=({s.size[0]} x {s.size[1]}), {signal}")
 
-        if self.is_lif or self.is_tiff:
-            # These readers do not supply a slide label or a physical scene map.
+        if self.is_lif or self.is_tiff or self.is_czi:
+            # The label thumbnail and physical scene map below are VSI-specific.
             self._label_img = None
             self._scene_coords = {}
         else:
@@ -732,10 +757,12 @@ class VSINapariROIApp:
         debug(f"Using scene {scene_id + 1}: full={W_full}x{H_full}, {signal} | last_scene={is_last_scene}")
 
         overview_width = OVERVIEW_WIDTH
-        if self.is_tiff:
-            # Bound both preview dimensions, including for tall single-strip scans.
+        if self.is_tiff or self.is_czi:
+            # Bound both preview dimensions, including for tall scans.
             overview_width = min(W_full, max(1, round(OVERVIEW_WIDTH * W_full / max(W_full, H_full))))
-        overview, scale = compute_overview(scene, overview_width)
+        overview, scale = compute_overview(
+            scene, overview_width, is_czi=self.is_czi, brightfield=self.brightfield
+        )
         self.scene_id, self.scene, self.is_last_scene = scene_id, scene, is_last_scene
         self.overview, self.scale_overview_per_full = overview, scale
 
@@ -906,14 +933,14 @@ class VSINapariROIApp:
         if self.viewer is None:
             return
         file_name = os.path.basename(self.vsi_path)
-        scene_label = "Scene" if self.is_tiff else "Slice"
+        scene_label = "Scene" if self.is_tiff or self.is_czi else "Slice"
         self.viewer.title = (f"Slide Scanner ROI Tool — {file_name} — "
                              f"{scene_label} {self.scene_id + 1}/{self.total_scenes}")
 
         if self.lbl_file is not None:
             self.lbl_file.setText(f"<b>File:</b> {file_name}")
         if self.lbl_slice is not None:
-            label = "Scene" if self.is_tiff else "Brain slice"
+            label = "Scene" if self.is_tiff or self.is_czi else "Brain slice"
             self.lbl_slice.setText(f"<b>{label}:</b> {self.scene_id + 1} / {self.total_scenes}")
 
         self._sync_skip_button()
@@ -1510,7 +1537,9 @@ class VSINapariROIApp:
             )
 
             debug(f"Export ROI {i+1}: full XYWH=({fx0},{fy0},{fw},{fh}) -> {out_path}")
-            img = self.scene.read_block((fx0, fy0, fw, fh))
+            img = _read_scene_block(
+                self.scene, (fx0, fy0, fw, fh), is_czi=self.is_czi, brightfield=self.brightfield
+            )
             debug(f"ROI {i+1} read OK: dtype={img.dtype}, shape={img.shape}")
 
             write_multichannel_tiff(out_path, img, brightfield=self.brightfield)
@@ -1777,7 +1806,7 @@ class SlidePickerDialog(QDialog):
                          else "Select a slide-scanner image for processing")
         heading.setStyleSheet("font-weight: bold; font-size: 17px;")
         layout.addWidget(heading)
-        layout.addWidget(QLabel("Choose a VSI, LIF, TIFF, or BigTIFF image."))
+        layout.addWidget(QLabel("Choose a VSI, LIF, CZI, TIFF, or BigTIFF image."))
 
         saved = saved_roi_exports(output_dir)
         count = len(saved)
@@ -1813,8 +1842,9 @@ def pick_vsi_file(start_dir: str) -> str:
     dlg = QFileDialog(None, "Select a slide-scanner image (VSI / LIF / TIFF)", start_dir)
     dlg.setFileMode(QFileDialog.ExistingFile)
     tiffs = " ".join(f"*{ext} *{ext.upper()}" for ext in TIFF_EXTENSIONS)
-    dlg.setNameFilter(f"Slide-scanner images (*.vsi *.VSI *.lif *.LIF {tiffs});;"
-                      f"Olympus VSI (*.vsi *.VSI);;Leica LIF (*.lif *.LIF);;TIFF / BigTIFF ({tiffs})")
+    dlg.setNameFilter(f"Slide-scanner images (*.vsi *.VSI *.lif *.LIF *.czi *.CZI {tiffs});;"
+                      "Olympus VSI (*.vsi *.VSI);;Leica LIF (*.lif *.LIF);;"
+                      f"Zeiss CZI (*.czi *.CZI);;TIFF / BigTIFF ({tiffs})")
     dlg.setOption(QFileDialog.DontUseNativeDialog, True)  # <- IMPORTANT on mac
     dlg.setModal(True)
 
@@ -1889,7 +1919,7 @@ def main():
             return
         last_dir = os.path.dirname(vsi_path)
 
-        debug(f"Chosen VSI: {vsi_path}")
+        debug(f"Chosen slide: {vsi_path}")
 
         # Leica writes both confocal and slide-scanner data as .lif. A pure
         # confocal file belongs in direct-read mode; keep it out of the ROI

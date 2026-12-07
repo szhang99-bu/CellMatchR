@@ -225,60 +225,13 @@ can be selected for later training or segmentation in any project. See the
 [detailed Step 6 guide](docs/usage.md#step-6-retrain-a-model) for every control,
 advanced setting, validation choice, and result.
 
-## CellMatchR plugins
+## Install a plugin
 
-Open **Plugin Manager…** near the bottom of the left sidebar. Choose **Install…**, select a trusted
-`.whl` file, then select the plugin and click **Enable**. In Step 2, open the Slide Scanner
-converter. Select the plugin under **ROI Editor** and click **Open tool**. You can change plugin
-settings during a run. The next Slide Scanner window will use the new settings, and work
-already in progress can finish.
+1. Open **Plugin Manager…** near the bottom of the left sidebar and click **Install…**.
+2. Choose a `.whl` file from a plugin author you trust. After it appears in the list,
+   select it and click **Enable**.
+3. Open the **Slide Scanner** converter from Step 2. In **ROI Editor**, select the
+   plugin and click **Open tool**. Exit and relaunch an open converter to apply changes.
 
-Select an installed plugin to disable it, install a newer wheel with **Update…**, restore
-its previous version, or uninstall it. CellMatchR manages the plugin files for your user
-account and leaves projects, outputs, and separately stored models and atlas data in place.
-Only install releases from people you trust. An enabled plugin can run Python code when opened.
-
-### Create a slide tool
-
-Package a pure Python wheel containing one named package and one entry point. For example,
-a wheel called `my_slide_tool-1.0.0-py3-none-any.whl` uses the `my_slide_tool` package and
-declares the following in its `pyproject.toml`.
-
-```toml
-[project.entry-points."cellmatchr.slide_tools.v1"]
-my-slide-tool = "my_slide_tool.tool:create_dock"
-```
-
-The factory receives a `cellmatchr.slide_tool_api.SlideToolContext` and returns a Qt widget.
-Use `context.viewer` for layers and controls and `context.get_scene()` for the read-only
-overview, its scene key and scale, and the scanner calibration when available. Submit
-`SlideROI` objects with `context.add_rois(scene.key, rois)`. Supply polygons in overview
-pixel coordinates in `(y, x)` order, stable IDs, and optional JSON-compatible provenance.
-CellMatchR handles ROI names, full-resolution export, and the provenance sidecar.
-The widget can implement `on_scene_changed()` and `on_tool_closed()` to clear previews
-or cancel pending work. Capture the scene key when starting a job and discard stale results.
-
-Declare the host libraries your widget imports, such as `qtpy` or `numpy`, in the wheel
-metadata. Plugin Manager checks them against the installed CellMatchR runtime. To distribute
-a tool, build its wheel with `python -m build --wheel`, then test that exact wheel in Plugin
-Manager on the platforms you support. Keep models, atlas data, and other large assets outside
-the wheel. For a working example, Atlas Match uses this interface to add user-checked,
-named marmoset atlas regions to the slide converter. It runs inside the CellMatchR
-environment and uses the installed napari and scientific libraries.
-
-### Run prediction in a separate environment
-
-A plugin can define its own review UI and run inference with a separately provisioned Python
-environment. For example, a future 5-HTT fibre plugin could display traces over a scan, offer
-its own tracing and review controls, and run its predictor in a dedicated Python
-environment, as CellMatchR does for Micro-SAM2. It could use CellMatchR for slide navigation
-and ROI export. Provision and select that worker environment separately.
-
-Call `cellmatchr.plugin_workers.run_worker(python, script, request, cancelled=...)` off
-the GUI thread. Pass the worker environment's Python executable, a Python script and a JSON
-object. The script receives the request and response file paths as its first two arguments.
-For large inputs and outputs, put absolute image and mask paths in those JSON objects.
-The worker should finish writing results before it exits. Return to the UI thread to show
-the result and check the scene key again before drawing or exporting. This interface is
-available to plugins. The built-in segmentation model picker uses the models shipped with
-CellMatchR.
+[Using plugins, including updates and Atlas Match](docs/usage.md#work-with-plugins) ·
+[Plugin design and development guide](docs/plugin-development.md)

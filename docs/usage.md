@@ -13,6 +13,7 @@ the full workflow and answers common questions.
 - [Choose the right input](#choose-the-right-input)
 - [Step 1: Create or open a project](#step-1-create-or-open-a-project)
 - [Step 2: Select images and regions](#step-2-select-images-and-regions)
+- [Work with plugins](#work-with-plugins)
 - [Step 3: Segment cells](#step-3-segment-cells)
 - [Step 4: Correct and validate predictions](#step-4-correct-and-validate-predictions)
 - [Step 5: Analyze results](#step-5-analyze-results)
@@ -365,6 +366,91 @@ convert the same or another scan later, inspect the output choice: existing
 exports can be replaced or kept in a numbered folder. Step 3 lets you choose
 among multiple converted outputs. The optional output and input folder
 overrides in Step 2 are for data already stored elsewhere.
+
+## Work with plugins
+
+Plugins add optional tools to the Slide Scanner converter in Step 2. For
+example, Atlas Match aligns a brightfield brain section to an atlas and adds
+the selected regions as named ROIs. Once exported, they follow the same
+segmentation and analysis workflow as regions you draw yourself.
+
+### Install and enable a plugin
+
+1. Get the plugin's `.whl` file from its author or release page. Keep the
+   wheel intact and check the author's requirements for the CellMatchR
+   version, supported systems, and any separate data or models. A plugin can
+   run Python code with your user permissions, so install releases from
+   authors you trust.
+2. Open **Plugin Manager…** near the bottom of CellMatchR's left sidebar.
+3. Click **Install…**, choose the wheel, and accept the trust prompt. The
+   new row shows the plugin name, version, and **Disabled** status.
+4. Select the row and click **Enable** when you want to use it.
+
+The list belongs to your operating-system user account, so the plugin is
+available across projects on that computer. If you use CellMatchR on another
+computer, install the wheel there too. The manager checks the wheel against
+your current CellMatchR Python environment. The plugin author supplies any
+instructions for a separate prediction environment or external assets.
+
+### Open a plugin in the Slide Scanner
+
+1. Go to **Step 2**, select **Slide scanner** and the appropriate signal type,
+   then click **Launch Slide Scanner Converter** and open your slide.
+2. In the viewer's **ROI Editor** panel, select the enabled plugin and click
+   **Open tool**. Use the controls in the panel that opens.
+3. If the plugin adds named ROIs, review their placement in the viewer before
+   exporting. Use the converter's regular save and export controls, then
+   continue to Step 3 with the exported TIFFs.
+
+You can use Plugin Manager during a run. A tool that's already open can
+finish its work with the version it started with. To refresh the available
+tools or pick up a change, finish or close the converter, choose **Done —
+return to CellMatchR** in the slide picker, and launch the converter again
+from Step 2. Selecting another slide in the same converter session keeps
+that session's plugin list.
+
+### Example workflow with Atlas Match
+
+1. Open your slide with **Brightfield stain** and select **Atlas Match** in
+   **ROI Editor**. In the Atlas Match panel, browse to the labelled atlas
+   library folder that contains `levels.csv`. The author supplies that
+   library separately from the wheel.
+2. Check the displayed full-resolution pixel size. If the scanner metadata
+   is unavailable, enter the verified value in µm/px. Click **Match section**.
+3. Compare the atlas outline and region boundaries with the section. Inspect
+   nearby candidate levels and adjust the fit if needed. Use the region labels
+   and anatomical landmarks to verify placement before accepting a region.
+4. Tick your regions and click **Add ticked regions as ROIs**. If you refit and
+   want to replace an earlier ROI, delete that ROI in **ROI Editor** before
+   adding the newly aligned region.
+5. Save and export the regions as usual. The converter writes the TIFF crops
+   to `exports/`, the masks to `DONOTDELETE-MASK_FOR_VSI/`, and a
+   `*_plugin_rois.json` record in `intermediate_files/`. The record links each
+   plugin ROI to its crop, coordinates, selected atlas level, and fit metadata.
+
+### Update, disable, restore, or uninstall
+
+| Action | How it works |
+|---|---|
+| **Update…** | Select a plugin and choose a newer wheel for that same plugin. Your Enabled or Disabled setting carries over. |
+| **Restore Previous** | Switch back to the version saved by the most recent successful update. This option is available when a previous version is retained. |
+| **Disable** | Hide the plugin from future converter sessions while keeping it installed. Select **Enable** to use it again. |
+| **Uninstall…** | Remove the plugin from your account's registry. Saved crops, masks, and project outputs stay in the project, and separately stored atlas data and environments stay in their own folders. |
+
+After any change, exit and relaunch an open Slide Scanner converter to apply it.
+
+### Troubleshoot plugins
+
+| Symptom | Check and next action |
+|---|---|
+| **Plugin Manager…** is missing | [Update CellMatchR](#update-an-existing-git-installation) and launch the updated copy. |
+| The plugin is installed but absent from **ROI Editor** | Confirm the row says **Enabled** and relaunch the Slide Scanner converter from Step 2. Check that you opened the Slide Scanner viewer for a slide. |
+| The wheel is rejected or a dependency is missing | Read the message in Plugin Manager. Check the author's supported versions, then use the matching wheel or update the CellMatchR environment. |
+| A plugin update causes a problem | Choose **Restore Previous** if available, then relaunch the converter. |
+| Atlas Match asks for a library or calibration | Select the folder containing `levels.csv` and check the slide's physical pixel size. |
+| **Open tool** reports that the package is already importable | An older manual or editable installation may be present in the CellMatchR Python environment. Ask the plugin author for migration instructions before removing that copy. |
+
+For plugin development, see the [CellMatchR plugin design guide](plugin-development.md).
 
 ## Step 3: Segment cells
 

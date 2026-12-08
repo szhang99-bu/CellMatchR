@@ -11,6 +11,7 @@ from unittest.mock import patch
 import numpy as np
 import tifffile
 
+from cellmatchr.launcher import _browse_microsam_checkpoint, _validate_microsam_checkpoint
 from cellmatchr.retraining import (collect_source_examples, plan_examples,
                                   project_runs, _prepare_pair,
                                   microsam_architecture, select_training_labels,
@@ -387,6 +388,26 @@ class TrainingWorkflowTests(unittest.TestCase):
         (folder / "model.json").write_text(json.dumps({
             "backend": "microsam", "starting_model_name": "vit_h_lm"}))
         self.assertEqual(microsam_architecture(str(checkpoint)), "vit_h")
+
+    def test_microsam_browse_rejects_metadata_and_only_accepts_pth(self):
+        metadata = self.root / "model.json"
+        renamed = self.root / "renamed.pth"
+        legacy = self.root / "saved.pt"
+        weights = self.root / "trained_model.pth"
+        for path in (metadata, renamed):
+            path.write_bytes(b'\xef\xbb\xbf\n{"backend": "microsam"}')
+        for path in (legacy, weights):
+            path.write_bytes(b"\x80\x02weights")
+        for chosen in (metadata, renamed, legacy, weights, ""):
+            with (self.subTest(chosen=chosen),
+                  patch("cellmatchr.launcher.filedialog.askopenfilename", return_value=str(chosen)) as dialog,
+                  patch("cellmatchr.launcher.messagebox.showwarning") as warning):
+                accepted = chosen == weights
+                self.assertEqual(_browse_microsam_checkpoint(None), str(weights) if accepted else "")
+                self.assertEqual(dialog.call_args.kwargs["filetypes"],
+                                 (("Micro-SAM weights", ("*.pth", "*.PTH")),))
+                self.assertEqual(warning.call_count, int(bool(chosen) and not accepted))
+        _validate_microsam_checkpoint(str(legacy))
 
     def test_training_aggregates_projects_excludes_image_and_reports_to_current_project(self):
         current, current_run = self.project("current")

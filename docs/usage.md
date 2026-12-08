@@ -1082,6 +1082,8 @@ or choose the receiving computer's `CellMatchR/Models` library directly if it
 is accessible. The export contains the checkpoint and the metadata needed
 to list and reuse it. To use the export elsewhere, copy the whole exported
 folder into that computer's model library and select it in Step 3.
+When browsing to a Micro-SAM export manually in Step 3 or Step 6, select
+`trained_model.pth` and keep `model.json` alongside it.
 
 Deletion requires two confirmations: answer the
 warning and then type the exact model name. Deleting a model does not remove

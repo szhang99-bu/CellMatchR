@@ -105,6 +105,36 @@ SUBFOLDER = {
 }
 
 
+def _validate_microsam_checkpoint(path: str, *, require_pth: bool = False) -> None:
+    checkpoint = Path(os.path.expanduser(path))
+    suffix = checkpoint.suffix.lower()
+    if suffix == ".json" or (require_pth and suffix != ".pth"):
+        raise ValueError("Choose a Micro-SAM weights file ending in .pth, such as trained_model.pth. "
+                         "Leave model.json in the same folder.")
+    try:
+        with open(filesystem_path(checkpoint), "rb") as stream:
+            header = stream.read(512).removeprefix(b"\xef\xbb\xbf").lstrip()
+    except OSError as error:
+        raise ValueError(f"Could not open the Micro-SAM weights file. {error}") from error
+    if not header or header.startswith((b"{", b"[")):
+        raise ValueError("This file is empty or contains JSON. "
+                         "Choose the original Micro-SAM weights file, such as trained_model.pth.")
+
+
+def _browse_microsam_checkpoint(parent) -> str:
+    chosen = filedialog.askopenfilename(
+        parent=parent, title="Choose Micro-SAM weights (.pth)",
+        filetypes=(("Micro-SAM weights", ("*.pth", "*.PTH")),),
+    )
+    if chosen:
+        try:
+            _validate_microsam_checkpoint(chosen, require_pth=True)
+        except ValueError as error:
+            messagebox.showwarning("Invalid Micro-SAM weights file", str(error), parent=parent)
+            return ""
+    return chosen
+
+
 def _brightfield_preprocess_for_model(backend: str, variant: str,
                                       model_path: str, project: str) -> str:
     """Use a registered model's training input; invert built-in bright-signal models."""
@@ -3126,11 +3156,14 @@ class CellMatchrLauncher:
         model_path_row = tk.Frame(custom_card, bg=CARD)
         model_path_row.pack(fill="x", pady=(2, 4))
         custom_path = tk.StringVar()
-        tk.Entry(model_path_row, textvariable=custom_path, bg=BG, fg=FG,
-                 insertbackground=FG, relief="flat", font=FONT).pack(
-                     side="left", fill="x", expand=True)
+        custom_entry = tk.Entry(model_path_row, textvariable=custom_path, bg=BG, fg=FG,
+                                readonlybackground=BG, insertbackground=FG, relief="flat", font=FONT)
+        custom_entry.pack(side="left", fill="x", expand=True)
         def _browse_model():
-            if self._vars["seg_backend"].get() == "stardist":
+            backend = self._vars["seg_backend"].get()
+            if backend == "microsam":
+                chosen = _browse_microsam_checkpoint(self.root)
+            elif backend == "stardist":
                 chosen = filedialog.askdirectory(parent=self.root,
                                                    title="Choose trained StarDist model folder")
             else:
@@ -3295,6 +3328,7 @@ class CellMatchrLauncher:
                                 state="readonly" if bk == "microsam" else "disabled")
             if bk == "cellpose":
                 self._cellpose_frame.pack(fill="x", pady=(6, 0))
+            custom_entry.configure(state="readonly" if bk == "microsam" else "normal")
             selected_key[0] = model_keys[bk]
             custom_path.set(self._vars[selected_key[0]].get())
             refresh_model_choices(bk)
@@ -4425,6 +4459,12 @@ class CellMatchrLauncher:
             selected_model = str(profile.get(model_key) or "") if model_key else ""
             if not selected_model:
                 continue
+            if backend == "microsam":
+                try:
+                    _validate_microsam_checkpoint(selected_model)
+                except ValueError as error:
+                    self._seg_status.config(text=str(error), fg=RED)
+                    return
             for record in list_trained_models(
                     self.config.get("project_output_folder", ""), backend):
                 if os.path.normpath(record["model_path"]) != os.path.normpath(selected_model):
@@ -6560,11 +6600,14 @@ class CellMatchrLauncher:
         manual_row.pack(fill="x", pady=(8, 2))
         tk.Label(manual_row, text="Other starting model:", bg=CARD, fg=FG,
                  font=FONT, width=22, anchor="w").pack(side="left")
-        tk.Entry(manual_row, textvariable=manual_path_var, bg=BG, fg=FG,
-                 insertbackground=FG, relief="flat").pack(side="left", fill="x",
-                                                         expand=True, padx=8)
+        manual_entry = tk.Entry(manual_row, textvariable=manual_path_var, bg=BG, fg=FG,
+                                readonlybackground=BG, insertbackground=FG, relief="flat")
+        manual_entry.pack(side="left", fill="x", expand=True, padx=8)
         def browse_base():
-            if backend_var.get() == "stardist":
+            backend = backend_var.get()
+            if backend == "microsam":
+                selected = _browse_microsam_checkpoint(self.root)
+            elif backend == "stardist":
                 selected = filedialog.askdirectory(parent=self.root,
                                                    title="Choose a StarDist model folder")
             else:
@@ -6784,6 +6827,7 @@ class CellMatchrLauncher:
         def show_backend_advanced(*_):
             loss_row.pack_forget()
             freeze_row.pack_forget()
+            manual_entry.configure(state="readonly" if backend_var.get() == "microsam" else "normal")
             for widget in advanced_rows["patch_size"]:
                 (widget.grid_remove() if backend_var.get() == "cellpose"
                  else widget.grid())
@@ -7502,13 +7546,15 @@ class CellMatchrLauncher:
                     if var.get().strip():
                         advanced[key] = var.get().strip()
                 backend = backend_var.get()
+                if backend == "microsam" and not starting_choice.get().startswith("Built-in: "):
+                    _validate_microsam_checkpoint(base_var.get().strip())
                 if starting_choice.get() == "Other model from file/folder":
                     chosen = os.path.expanduser(manual_path_var.get().strip())
-                    valid = (os.path.isdir(chosen) if backend == "stardist"
-                             else os.path.isfile(chosen))
-                    if not valid:
-                        raise ValueError("Choose an existing starting model "
-                                         + ("folder" if backend == "stardist" else "file"))
+                    if backend != "microsam":
+                        valid = os.path.isdir(chosen) if backend == "stardist" else os.path.isfile(chosen)
+                        if not valid:
+                            raise ValueError("Choose an existing starting model "
+                                             + ("folder" if backend == "stardist" else "file"))
                     base_var.set(os.path.abspath(chosen))
                 if backend == "cellpose":
                     advanced.pop("patch_size", None)

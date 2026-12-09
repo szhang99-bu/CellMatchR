@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 import numpy as np
 import tifffile
-from cellmatchr.manual_roi_review import (AddedROIReview, _guide_outline, _overlay_preview,
+from cellmatchr.manual_roi_review import (AddedROIReview, _guide_outline, _manual_guide_levels, _overlay_preview,
                                          _saved_objects, original_additions)
 from cellmatchr.roi_editor import _find_mask, _previous_editor_ids, _prediction_baseline_path
 from cellmatchr.validation_state import get_change_state, save_review_decision, sidecar_path
@@ -74,6 +74,51 @@ class WholeImageRepairTests(unittest.TestCase):
         self.assertEqual(preview.shape, (9, 12))
         classes = np.array([[1, 0, 0], [2, 3, 0], [0, 0, 3]], np.uint8)
         np.testing.assert_array_equal(_overlay_preview(classes, 2), [[3, 0], [0, 3]])
+
+    def test_native_guide_seams_preserve_distinct_ids_across_pyramid_and_strip_edges(self):
+        mask = np.zeros((517, 523), np.uint32)
+        mask[248:256, 18:28] = 70001
+        mask[256:263, 18:28] = 70002
+        mask[250:259, 28:34] = 7
+        mask[252:258, 34:38] = 8  # protected, outside the blue guides
+        mask[-2:, -4:-2] = 7
+        mask[-2:, -2:] = 70001
+        original = mask.copy()
+        guide = np.isin(mask, [70001, 70002, 7])
+        native, overview = _manual_guide_levels(mask, guide)
+        self.assertTrue(np.all(native[255, 19:27] == 3))
+        self.assertTrue(np.all(native[256, 19:27] == 2))
+        self.assertTrue(np.all(native[251:255, 27] == 3))
+        self.assertTrue(np.all(native[251:255, 28] == 2))
+        self.assertEqual((native[-1,-3], native[-1,-2]), (3,2))
+        self.assertEqual((native[254,33],native[254,34]), (1,0))
+        self.assertEqual(native[252,24], 0)
+        np.testing.assert_array_equal(overview, _overlay_preview(native, 2))
+        self.assertEqual(overview[255//2,22//2], 3)
+        np.testing.assert_array_equal(mask, original)
+
+    def test_small_and_stitched_guide_layers_use_the_same_native_coordinates(self):
+        from cellmatchr.native_brush import NativeGridLabels
+        for shape in ((35, 47), (513, 517)):
+            with self.subTest(shape=shape):
+                mask = np.ones(shape, np.uint32)
+                mask[:, 17:] = 2
+                layer = NativeGridLabels.from_levels(_manual_guide_levels(mask, mask != 0))
+                self.assertEqual(layer.ndim, 2)
+                self.assertEqual(layer.multiscale, max(shape) > 512)
+                native = layer.data[0] if layer.multiscale else layer.data
+                self.assertEqual(native.shape, shape)
+                self.assertEqual(native[4, 16:18].tolist(), [3, 2])
+
+    def test_guides_do_not_guess_dividers_for_a_single_id_a_gap_or_a_corner(self):
+        mask = np.array([[7, 7, 0, 9], [7, 7, 0, 9], [0, 0, 8, 0]], np.uint32)
+        guide = mask > 0
+        level, = _manual_guide_levels(mask, guide)
+        np.testing.assert_array_equal(level, _guide_outline(mask, guide))
+        for shape in ((1, 1), (1, 2), (2, 1)):
+            mask = np.arange(1, 1+np.prod(shape), dtype=np.uint32).reshape(shape)
+            native, = _manual_guide_levels(mask, mask != 0)
+            self.assertEqual(native.ravel().tolist(), [1] if mask.size == 1 else [3,2])
 
     def test_archive_creates_fresh_ids_and_review_only_new(self):
         self.drawing[32:37,42:49] = 1

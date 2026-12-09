@@ -89,6 +89,29 @@ def _overlay_preview(values, stride):
     return result
 
 
+def _manual_guide_levels(mask, guide):
+    """Hollow original additions with a two-tone line only at shared pixel edges."""
+    display = _guide_outline(mask, guide).astype(np.uint8)
+    # Work in strips to bound scratch memory on stitched slides. The lower and
+    # right neighbours include the next strip so its first row keeps the seam.
+    for top in range(0, mask.shape[0], 256):
+        bottom = min(top + 256, mask.shape[0])
+        row = slice(top, bottom)
+        above = slice(top, min(bottom, mask.shape[0] - 1))
+        below = slice(top + 1, min(bottom + 1, mask.shape[0]))
+        vertical = guide[row, :-1] & guide[row, 1:] & (mask[row, :-1] != mask[row, 1:])
+        horizontal = guide[above] & guide[below] & (mask[above] != mask[below])
+        # A dark pixel wins at junctions. Touching a corner alone shares no edge.
+        np.maximum(display[row, 1:], vertical * np.uint8(2), out=display[row, 1:])
+        np.maximum(display[below], horizontal * np.uint8(2), out=display[below])
+        display[row, :-1][vertical] = 3
+        display[above][horizontal] = 3
+    levels = [display]
+    while max(levels[-1].shape) > 512:
+        levels.append(_overlay_preview(levels[-1], 2))
+    return levels
+
+
 def archive_originals(sample, channel, ids):
     # The TIFF remains inside a ZIP. No mask finder, trainer or reviewer reads
     # this directory. Copying the compressed source also preserves every pixel.
@@ -150,16 +173,27 @@ class AddedROIReview(RoiEditorApp):
         self._mask_lyr.data = _overlay_preview(classes, self._scale)
         self._mask_lyr.colormap = DirectLabelColormap(color_dict={
             None: "transparent", 1: UNKNOWN_COLOR, 2: REPAIR_COLOR, 3: PREDICTION_COLOR})
-        preview = _overlay_preview(_guide_outline(mask, guide), self._scale).astype(np.uint8)
-        if self._guide_layer is None:
-            self._guide_layer = self.viewer.add_labels(
-                preview, name="Manual additions (outlines)", opacity=0.90,
-                colormap=DirectLabelColormap(color_dict={None: "transparent", 1: GUIDE_COLOR}))
-            self._guide_layer.editable = False
-            self.viewer.layers.move(self.viewer.layers.index(self._guide_layer), self.viewer.layers.index(self._add_lyr))
+        if __package__:
+            from .native_brush import NativeGridLabels
         else:
-            self._guide_layer.data = preview
-        self._guide_layer.scale = (self._scale,) * 2
+            from native_brush import NativeGridLabels
+        levels = _manual_guide_levels(mask, guide)
+        # Recreate on a field change: its native shape and number of pyramid
+        # levels may differ. Restore the user's visibility and active tool.
+        previous = self._guide_layer
+        selected = self.viewer.layers.selection.active
+        visible = previous is None or previous.visible
+        if previous is not None:
+            self.viewer.layers.remove(previous)
+        self._guide_layer = NativeGridLabels.from_levels(
+            levels, name="Manual additions (outlines)", opacity=0.95,
+            visible=visible, colormap=DirectLabelColormap(color_dict={
+                None: "transparent", 1: GUIDE_COLOR, 2: "#ffffff", 3: "#17121d"}))
+        self._guide_layer.editable = False
+        self.viewer.add_layer(self._guide_layer)
+        self.viewer.layers.move(self.viewer.layers.index(self._guide_layer), self.viewer.layers.index(self._add_lyr))
+        if selected is not previous and selected is not None:
+            self.viewer.layers.selection.active = selected
         self._add_lyr.name = "New objects"
         self._add_lyr.colormap = DirectLabelColormap(color_dict={
             None: "yellow", 0: "transparent", **{key: colour for key, colour, _, _ in BRUSH_COLOURS}})
@@ -276,6 +310,8 @@ class AddedROIReview(RoiEditorApp):
         self._prog_lbl.setText(f"Image {self.idx + 1} of {len(self.samples)}")
         groups = self._groups
         rows = [(GUIDE_COLOR, "□", "Blue outlines", f"Earlier manual additions ({len(groups.guides)})")]
+        if groups.guides:
+            rows.append(("#e4e4eb", "━", "Black/white line", "Shared edge of two blue ROIs"))
         if groups.predictions is not None:
             rows.append((PREDICTION_COLOR, "■", "Green", f"Retained model predictions ({len(groups.predictions)})"))
         if groups.repairs:

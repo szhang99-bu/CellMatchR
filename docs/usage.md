@@ -717,7 +717,9 @@ before analysis or retraining.
 To repair older additions, click **Review Segmented Images** to open Bulk Review.
 In its sidebar, expand **Advanced settings** and click **Review added ROIs…**.
 The repair window shows one whole image. All identifiable original manual
-additions have hollow blue outlines. The right sidebar gives the color key and
+additions have hollow blue outlines. A black-and-white line follows the shared edge
+where two original additions with different ROI IDs touch. Zoom in to see the
+edge at the original image resolution. The right sidebar gives the color key and
 whole-image counts. Green marks surviving objects from the saved model prediction,
 orange marks previously saved redraws, and gray marks other saved objects whose
 origin cannot be verified. A gray line marks the slide region when present.

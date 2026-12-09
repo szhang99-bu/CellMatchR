@@ -714,8 +714,8 @@ edit preserves the mask as it exists then. Editing a mask after validation
 may flag only affected objects for revalidation; check the validation status
 before analysis or retraining.
 
-For older projects, open **Bulk Review → Show advanced settings → Review added ROIs…**.
-The same option is available under **Advanced settings** inside the normal Bulk Review window.
+To repair older additions, click **Review Segmented Images** to open Bulk Review.
+In its sidebar, expand **Advanced settings** and click **Review added ROIs…**.
 The selected channel's surviving manual additions appear one at a time. An orange
 outline shows the old shape in a window of at least 512 × 512 native pixels when
 the source image allows. Violet shading and borders show the pixels belonging

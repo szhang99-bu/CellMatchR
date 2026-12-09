@@ -78,13 +78,17 @@ class WholeObjectEraserTests(unittest.TestCase):
         app._base_display_mask = original
         stroke = np.zeros((5, 5), dtype=np.uint8)
         stroke[2, 2] = 1
-        app._erase_lyr = Mock(data=stroke)
+        app._erase_lyr = Mock(native=stroke)
+        app._active_mask = original
+        app._add_lyr = Mock()
+        app._erase_ids = set()
         app._mask_lyr = Mock()
         app._set_status = Mock()
         app._update_erasure_preview()
         self.assertFalse(np.any(app._mask_lyr.data == 3))
         def undo():
-            app._erase_lyr.data[2, 2] = 0
+            app._erase_lyr.native[2, 2] = 0
+            app._update_erasure_preview()
         app._erase_lyr.undo.side_effect = undo
         app._undo_eraser()
         np.testing.assert_array_equal(app._mask_lyr.data, original)
@@ -346,10 +350,15 @@ class ReviewedTrainingDataTests(unittest.TestCase):
         addition[3:5, 3:5] = 1
         erasure = np.zeros((8, 8), dtype=np.uint8)
         erasure[5, 5] = 1
-        app._add_lyr = Mock(data=addition)
-        app._erase_lyr = Mock(data=erasure)
+        app._add_lyr = Mock(native=addition)
+        app._erase_lyr = Mock(native=erasure)
+        app._active_mask = tifffile.imread(mask_path)
+        app._base_display_mask = app._active_mask.copy()
+        app._loaded_mask_stamp = app._mask_stamp(str(mask_path))
+        app._erase_ids = set()
         app._set_status = Mock()
 
+        app._update_erasure_preview()
         self.assertTrue(app._save_current())
         baseline = Path(_prediction_baseline_path(str(mask_path), 1))
         self.assertEqual(baseline.read_bytes(), original_bytes)
@@ -369,17 +378,19 @@ class ReviewedTrainingDataTests(unittest.TestCase):
         self.assertEqual(len(_focus_training_pairs([("image", "mask")], examples,
                                                     "rejected_cells")), 2)
 
-        app._add_lyr.data = np.zeros((8, 8), dtype=np.int32)
-        app._erase_lyr.data = np.zeros((8, 8), dtype=np.uint8)
-        app._erase_lyr.data[3, 3] = 1  # previously added, not model-predicted
+        app._add_lyr.native = np.zeros((8, 8), dtype=np.int32)
+        app._erase_lyr.native = np.zeros((8, 8), dtype=np.uint8)
+        app._erase_lyr.native[3, 3] = 1  # Remove this saved manual correction.
+        app._update_erasure_preview()
         self.assertTrue(app._save_current())
         self.assertEqual(baseline.read_bytes(), original_bytes)
-        np.testing.assert_array_equal(tifffile.imread(mask_path), edited)
+        np.testing.assert_array_equal(tifffile.imread(mask_path), np.where(edited == 3, 0, edited))
         self.assertEqual((sample / "_manual_deletions_ch1.tsv").read_text(),
                          deletion_log)
 
-        app._erase_lyr.data = np.zeros((8, 8), dtype=np.uint8)
-        app._add_lyr.data[7, 7] = 1
+        app._erase_lyr.native = np.zeros((8, 8), dtype=np.uint8)
+        app._add_lyr.native[7, 7] = 1
+        app._update_erasure_preview()
         self.assertTrue(app._save_current())
         self.assertEqual(baseline.read_bytes(), original_bytes)
         self.assertEqual(int(tifffile.imread(mask_path)[7, 7]), 4)
@@ -429,8 +440,8 @@ class ReviewedTrainingDataTests(unittest.TestCase):
         app.viewer.add_labels.side_effect = layer
         app._load_sample(0)
         self.assertEqual(app._erase_lyr.opacity, 0)
-        app._erase_lyr.data[5, 5] = 1
-        app._update_erasure_preview()
+        app._erase_lyr.brush_size = 1
+        app._erase_lyr.paint((5, 5), 1)
         self.assertFalse(np.any(app._mask_lyr.data == 2))
         app._undo_eraser()
         self.assertTrue(np.any(app._mask_lyr.data == 2))

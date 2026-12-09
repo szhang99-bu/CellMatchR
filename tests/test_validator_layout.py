@@ -6,13 +6,14 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 
 from matplotlib.figure import Figure
+from matplotlib.path import Path as PlotPath
 import numpy as np
 import tifffile
 
 from cellmatchr.cell_mask_editor import merge_cell_crop
 from cellmatchr.roi_editor import _prediction_baseline_path
 from cellmatchr.validation_state import get_change_state, get_review_decision, save_review_decision
-from cellmatchr.validator import RoiVerifierApp, _build_review_axes
+from cellmatchr.validator import RoiVerifierApp, _build_review_axes, _roi_contour_xy
 
 
 class ValidatorLayoutTests(unittest.TestCase):
@@ -82,3 +83,21 @@ class ValidatorLayoutTests(unittest.TestCase):
         crop = np.array([[7, 8], [0, 0]], dtype=np.uint16)
         with self.assertRaisesRegex(ValueError, "Artifact"):
             merge_cell_crop(crop, 7, crop == 8)
+
+    def test_outline_encloses_exactly_the_label_pixels(self):
+        mask = np.zeros((19, 22), dtype=bool)
+        np.fill_diagonal(mask[:9, :9], True)  # A thin stroke touching the crop edge.
+        mask[4:12, 12:18] = True
+        mask[6:10, 14:16] = False  # A hole in a second component of the same label.
+        mask[-1, -1] = True
+        top, left = 4513, 4207
+        xy = _roi_contour_xy(mask, top, left)
+        y, x = np.indices(mask.shape)
+        centers = np.column_stack((x.ravel()+left+0.5, y.ravel()+top+0.5))
+        inside = np.zeros(mask.size, dtype=bool)
+        breaks = np.flatnonzero(np.isnan(xy[:, 0]))
+        for vertices in np.split(xy, breaks):
+            loop = vertices[np.isfinite(vertices).all(axis=1)]
+            np.testing.assert_array_equal(loop[0], loop[-1])
+            inside ^= PlotPath(loop).contains_points(centers)
+        np.testing.assert_array_equal(inside.reshape(mask.shape), mask)

@@ -416,7 +416,7 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
         additions = _logged_ids(sample / f"_manual_additions_ch{channel}.tsv", "label_id")
         deletions = _logged_ids(sample / f"_manual_deletions_ch{channel}.tsv", "label_id")
         if baseline_exists:
-            erased_ids = baseline_ids - present
+            erased_ids = baseline_ids - present - additions
             original_count = len(baseline_ids)
             additions |= present - baseline_ids
         else:

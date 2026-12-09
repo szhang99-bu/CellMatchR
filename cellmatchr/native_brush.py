@@ -98,7 +98,35 @@ def pick_native(layer, event):
         _, layer.selected_label = layer._get_value(layer.world_to_data(event.position))
 
 
-class NativeBrushLabels(Labels):
+class NativeGridLabels(Labels):
+    """Labels on a pixel-aligned pyramid of 2× overview levels."""
+
+    @classmethod
+    def from_levels(cls, levels, **kwargs):
+        if len(levels) == 1:
+            return Labels(levels[0], **kwargs)
+        return cls(levels, multiscale=True, **kwargs)
+
+    @property
+    def _type_string(self):
+        return "labels"
+
+    @property
+    def downsample_factors(self):
+        # Ceil-divided pyramid shapes still have exactly 2x pixel spacing,
+        # including on odd-sized images.
+        factors = 2.0 ** np.arange(len(self.data))
+        return np.repeat(factors[:, None], 2, axis=1)
+
+    def _update_slice_response(self, response):
+        # A pooled pixel is centered over its contributing native pixels.
+        # At native zoom the correction is exactly zero.
+        transform = response.tile_to_data
+        transform.translate = transform.translate + (transform.scale - 1) / 2
+        super()._update_slice_response(response)
+
+
+class NativeBrushLabels(NativeGridLabels):
     # Bulk Review edits 2-D masks. Use napari's actual brush footprint, mouse
     # interpolation, normal paint/erase/fill controls and per-stroke history.
     def __init__(self, shape, dtype, *, autofill_enclosed=False, **kwargs):
@@ -120,28 +148,10 @@ class NativeBrushLabels(Labels):
             elif callback is pick:
                 self._drag_modes[mode] = pick_native
 
-    @property
-    def _type_string(self):
-        return "labels"
-
     def _ensure_int_labels(self, data):
         if isinstance(data, BrushPyramid):
             return data
         return super()._ensure_int_labels(data)
-
-    @property
-    def downsample_factors(self):
-        # Ceil-divided pyramid shapes still have exactly 2x pixel spacing,
-        # including on odd-sized images.
-        factors = 2.0 ** np.arange(len(self.data))
-        return np.repeat(factors[:, None], 2, axis=1)
-
-    def _update_slice_response(self, response):
-        # A pooled pixel is centered over its contributing native pixels.
-        # At native zoom the correction is exactly zero.
-        transform = response.tile_to_data
-        transform.translate = transform.translate + (transform.scale - 1) / 2
-        super()._update_slice_response(response)
 
     def _reset_editable(self):
         self.editable = self._slice_input.ndisplay == 2

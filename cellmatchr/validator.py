@@ -386,7 +386,7 @@ def _roi_contour_xy(mask, top, left):
 class RoiVerifierApp:
     def __init__(self, root, project_path, filtered_mask_path, channel_file_paths, output_file_path,
                  channel_configs=None, on_close_callback=None, val_channel=None, *,
-                 on_maybe_finished=None):
+                 on_maybe_finished=None, on_repair_finished=None):
         self.root = root
         ch_suffix = f" — Channel {val_channel}" if val_channel is not None else ""
         self.root.title(f"ROI Verifier - {os.path.basename(project_path)}{ch_suffix}")
@@ -404,7 +404,9 @@ class RoiVerifierApp:
         self.filtered_mask = None
         self.current_roi_index = 0
         self.focused_review = False
+        self.repair_review = False
         self.on_maybe_finished = on_maybe_finished
+        self.on_repair_finished = on_repair_finished
         self._maybe_rows = {}
         self._edited_maybe_ids = set()
         self._mask_editor = None
@@ -1047,6 +1049,19 @@ class RoiVerifierApp:
         if self.on_maybe_finished:
             self.on_maybe_finished()
             return
+        if self.repair_review:
+            state = finalize_if_ready(self.project_path, self.val_channel, self.filtered_mask_path)
+            if state["status"] == "unknown" or set(state["pending_ids"]).intersection(state.get("repair_review_ids", ())):
+                messagebox.showwarning("Review unfinished", "Some new objects still need review.")
+                return
+            if self.on_repair_finished:
+                self.on_repair_finished()
+            elif self.on_close_callback:
+                messagebox.showinfo("Individual Review", "All new objects for this image have been reviewed.", parent=self.root)
+                self.on_close_callback()
+            else:
+                self.root.destroy()
+            return
         if self.focused_review:
             state = finalize_if_ready(
                 self.project_path, self.val_channel, self.filtered_mask_path
@@ -1089,7 +1104,7 @@ class RoiVerifierApp:
             
             print("Calculating ROI properties...")
             props_df = pd.DataFrame(regionprops_table(self.filtered_mask, properties=('label', 'bbox')))
-            if props_df.empty: raise ValueError("No ROIs found.")
+
             if self.on_maybe_finished:
                 self._maybe_rows = saved_maybe_rows(
                     self.project_path, self.val_channel, self.filtered_mask_path
@@ -1099,6 +1114,8 @@ class RoiVerifierApp:
                 change_state = get_change_state(
                     self.project_path, self.val_channel, self.filtered_mask_path
                 )
+                if self.on_repair_finished and "repair_review_ids" not in change_state:
+                    raise ValueError("The repair queue changed. Reopen the repaired image.")
                 if change_state["status"] == "unknown":
                     change_state = begin_review(
                         self.project_path, self.val_channel, self.filtered_mask_path
@@ -1111,8 +1128,14 @@ class RoiVerifierApp:
                     change_state = finalize_if_ready(
                         self.project_path, self.val_channel, self.filtered_mask_path
                     )
+                self.repair_review = "repair_review_ids" in change_state
+                if self.repair_review:
+                    queued = set(change_state["repair_review_ids"]) & set(change_state["pending_ids"])
+                    props_df = props_df[props_df["label"].isin(queued)]
+                    if len(props_df) != len(queued):
+                        raise ValueError("New object IDs no longer match the mask. Reopen the image.")
                 self.focused_review = change_state["status"] == "pending"
-                if self.focused_review:
+                if self.focused_review and not self.repair_review:
                     pending = set(change_state["pending_ids"])
                     props_df = props_df[props_df["label"].isin(pending)]
                     if len(props_df) != len(pending):
@@ -1121,7 +1144,9 @@ class RoiVerifierApp:
                         )
             self.props = props_df.to_dict('records')
             self.total_rois = len(self.props)
-            if self.on_maybe_finished and not self.total_rois:
+            if not self.total_rois and not (self.on_maybe_finished or self.repair_review):
+                raise ValueError("No ROIs found.")
+            if (self.on_maybe_finished or self.repair_review) and not self.total_rois:
                 self.finish_session()
                 return
             
@@ -1174,7 +1199,7 @@ class RoiVerifierApp:
             return
         
         self.is_updating = True 
-        kind = "MAYBE ROI" if self.on_maybe_finished else "ROI"
+        kind = "MAYBE ROI" if self.on_maybe_finished else ("New ROI" if self.repair_review else "ROI")
         self.info_label.config(text=f"{kind} {self.current_roi_index + 1} / {self.total_rois}")
         
         roi = self.props[self.current_roi_index]
@@ -1674,6 +1699,49 @@ class ProjectChooser:
             on_app_close()
             messagebox.showerror("Could not open cell review", str(exc), parent=self.root)
 
+def review_repair_run(root, run, channel):
+    """Open only the outstanding new objects, across the repaired fields of this run."""
+    if __package__:
+        from .roi_editor import _find_samples
+    else:
+        from roi_editor import _find_samples
+    root.withdraw()
+    queue = deque()
+    for sample in _find_samples(run, channel):
+        state = get_change_state(sample["path"], channel, sample["mask"], verify_hash=False)
+        if set(state.get("repair_review_ids", ())).intersection(state["pending_ids"]):
+            queue.append(sample)
+    if not queue:
+        messagebox.showinfo("Individual Review", "No new repair objects are waiting for review.", parent=root)
+        root.destroy()
+        return
+
+    def open_next():
+        if not queue:
+            root.destroy()
+            return
+        sample = queue.popleft()
+        configs = detect_channel_configs(sample["path"])
+        paths = {}
+        for index, config in enumerate(configs):
+            files = matching_paths(sample["path"], config["glob_pattern"])
+            if files:
+                paths[index] = files[0]
+        top = tk.Toplevel(root)
+        top.geometry(f"{min(1320, top.winfo_screenwidth() - 60)}x{min(830, top.winfo_screenheight() - 100)}+20+35")
+        top.protocol("WM_DELETE_WINDOW", root.destroy)
+
+        def finished():
+            top.destroy()
+            root.after_idle(open_next)
+
+        out = os.path.join(sample["path"], VALIDATION_FOLDER_NAME, get_output_filename(channel))
+        RoiVerifierApp(top, sample["path"], sample["mask"], paths, out, channel_configs=configs,
+                       val_channel=channel, on_close_callback=root.destroy, on_repair_finished=finished)
+
+    open_next()
+
+
 def _apply_config(config_path: str) -> None:
     """Pre-populate main folder, mask pattern, channel names and colors from CellMatchr config."""
     import json
@@ -1728,10 +1796,17 @@ if __name__ == "__main__":
         default=os.path.expanduser("~/.cellmatchr/config.json"),
         help="Path to CellMatchr config JSON",
     )
+    _parser.add_argument("--repair-run", help=argparse.SUPPRESS)
+    _parser.add_argument("--repair-channel", type=int, help=argparse.SUPPRESS)
     _args, _ = _parser.parse_known_args()
-    if os.path.exists(_args.config):
+    if not _args.repair_run and os.path.exists(_args.config):
         _apply_config(_args.config)
 
     root = tk.Tk()
-    app = ProjectChooser(root)
+    if _args.repair_run:
+        if _args.repair_channel is None:
+            _parser.error("--repair-run requires --repair-channel")
+        root.after_idle(lambda: review_repair_run(root, _args.repair_run, _args.repair_channel))
+    else:
+        app = ProjectChooser(root)
     root.mainloop()

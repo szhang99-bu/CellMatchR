@@ -27,7 +27,7 @@ import tifffile
 
 from .file_paths import filesystem_path, read_tiff, write_json_atomically
 from .roi_editor import _find_mask, _find_raw, _prediction_baseline_path
-from .validation_state import get_change_state, get_validation_tsv_path
+from .validation_state import get_change_state, get_validation_tsv_path, repair_id_history
 
 BACKENDS = ("microsam", "cellpose", "stardist")
 DEFAULT_PATCH_TARGET_INCORRECT = 8
@@ -414,10 +414,12 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
             skipped.append(f"{sample.name}: no cells to train on")
             continue
         additions = _logged_ids(sample / f"_manual_additions_ch{channel}.tsv", "label_id")
+        repaired, retired = repair_id_history(sample, channel)
+        additions |= repaired | retired
         deletions = _logged_ids(sample / f"_manual_deletions_ch{channel}.tsv", "label_id")
         if baseline_exists:
             erased_ids = baseline_ids - present - additions
-            original_count = len(baseline_ids)
+            original_count = len(baseline_ids - retired)
             additions |= present - baseline_ids
         else:
             # Older edited projects may have no pre-edit mask to consult.

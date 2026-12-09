@@ -271,6 +271,15 @@ def _read_record(project_folder: str, channel: int | None) -> dict:
     return data
 
 
+def repair_id_history(sample, channel):
+    """Reserved numeric IDs only. Recovery archives are never read by the pipeline."""
+    try:
+        record = _read_record(sample, channel)
+    except (FileNotFoundError, ValueError, TypeError, KeyError):
+        return set(), set()
+    return set(record.get("repair_added_ids", ())), set(record.get("repair_retired_ids", ()))
+
+
 def _unknown(reason: str, mask_path: str | None) -> dict:
     return {"status": "unknown", "pending_ids": _all_ids(mask_path),
             "reason": reason}
@@ -316,7 +325,10 @@ def get_change_state(project_folder: str, channel: int | None,
             return {"status": "unknown", "pending_ids": pending,
                     "reason": "Mask changes require a full review."}
         status = "pending" if pending or not record.get("finalized", False) else "current"
-        return {"status": status, "pending_ids": pending, "reason": ""}
+        state = {"status": status, "pending_ids": pending, "reason": ""}
+        if "repair_review_ids" in record:
+            state["repair_review_ids"] = record["repair_review_ids"]
+        return state
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return _unknown(f"Validation change record could not be read: {exc}",
                         mask_path)
@@ -394,7 +406,8 @@ def _effective_rows(record: dict, val_dir: str,
 
 
 def save_edited_mask(mask_path: str, channel: int | None,
-                     old_mask: np.ndarray, new_mask: np.ndarray) -> dict:
+                     old_mask: np.ndarray, new_mask: np.ndarray, *,
+                     repair_added=None, repair_retired=(), expected_stamp=None, repair_log=None) -> dict:
     """Atomically replace an edited mask after making older readers safe.
 
     A hidden snapshot preserves all original validation files. The active
@@ -410,7 +423,7 @@ def save_edited_mask(mask_path: str, channel: int | None,
         adopted = _adopt_external_review(sample_dir, channel, mask_path)
         if adopted is not None:
             old_state = adopted
-    track = old_state["status"] != "legacy" or _has_validation(sample_dir, channel)
+    track = repair_added is not None or old_state["status"] != "legacy" or _has_validation(sample_dir, channel)
 
     fd, temp_mask = tempfile.mkstemp(prefix=".edited_mask_", suffix=".tif",
                                      dir=sample_dir)
@@ -495,6 +508,19 @@ def save_edited_mask(mask_path: str, channel: int | None,
                     or os.path.isfile(os.path.join(val_dir, "_validation_complete"))
                 ),
             }
+            prior = previous or {}
+            if repair_added is not None or "repair_added_ids" in prior:
+                known = set(prior.get("repair_added_ids", ()))
+                retired = set(prior.get("repair_retired_ids", ()))
+                record["repair_added_ids"] = sorted(known.union(repair_added or ()))
+                record["repair_retired_ids"] = sorted(retired.union(repair_retired))
+                if repair_added is not None:
+                    # Resume unfinished repair work, independently of unrelated
+                    # pending decisions. Never mark those other cells reviewed.
+                    queue = set(prior.get("repair_review_ids", ())) & pending
+                    record["repair_review_ids"] = sorted((queue | set(repair_added)) & present)
+                elif "repair_review_ids" in prior and touched <= known:
+                    record["repair_review_ids"] = sorted(set(prior["repair_review_ids"]) & present)
             _write_rows(os.path.join(stage, active_name), {})
             had_global_marker = os.path.isfile(
                 os.path.join(stage, "_validation_complete")
@@ -519,14 +545,32 @@ def save_edited_mask(mask_path: str, channel: int | None,
 
             moved_old = False
             installed_stage = False
+            installed_log = False
+            if repair_log is not None:
+                active_log = Path(sample_dir, f"_manual_additions_ch{channel}.tsv")
+                old_log = Path(repair_log).with_name("previous-additions.tsv")
+                if active_log.exists():
+                    shutil.copy2(active_log, old_log)
             try:
                 if os.path.isdir(val_dir):
                     os.replace(val_dir, snapshot)
                     moved_old = True
                 os.replace(stage, val_dir)
                 installed_stage = True
+                if expected_stamp is not None:
+                    info = os.stat(mask_path)
+                    if (info.st_size, info.st_mtime_ns, info.st_ino) != expected_stamp:
+                        raise RuntimeError("The mask changed in another window. Reopen this image.")
+                if repair_log is not None:
+                    os.replace(repair_log, active_log)
+                    installed_log = True
                 os.replace(temp_mask, mask_path)
             except Exception:
+                if installed_log:
+                    if old_log.exists():
+                        os.replace(old_log, active_log)
+                    else:
+                        active_log.unlink()
                 if installed_stage and os.path.isdir(val_dir):
                     shutil.rmtree(val_dir)
                 if moved_old and os.path.isdir(snapshot):

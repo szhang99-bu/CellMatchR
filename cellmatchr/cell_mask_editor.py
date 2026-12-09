@@ -29,6 +29,10 @@ def _open_editor(source, result, roi_id):
         images, names = data["images"], data["names"]
         mask, blocked = data["mask"], data["blocked"]
 
+    if (mask.ndim != 2 or blocked.shape != mask.shape or images.ndim != 4
+            or images.shape[1:3] != mask.shape or images.shape[-1] != 3):
+        raise ValueError("The image views and editable mask must share the same native pixel grid.")
+
     viewer = napari.Viewer(title=f"Edit Mask — ROI {roi_id}", show=False)
     image = viewer.add_image(images[0], rgb=True, name="Cell crop")
     labels = viewer.add_labels(mask.astype(np.uint8), name="Cell mask", opacity=0.45)

@@ -32,6 +32,7 @@ import csv
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -47,7 +48,7 @@ if __package__:
     from .file_paths import filesystem_path, matching_paths, prediction_channel, read_tiff
     from .slide_signal import read_run_progress, run_is_brightfield
     from .slide_tiff import TiffSlide
-    from .validation_state import (finalize_if_ready, save_edited_mask,
+    from .validation_state import (finalize_if_ready, repair_id_history, save_edited_mask,
                                    prediction_baseline_path as _prediction_baseline_path)
     from .sidecar_input import install_sidecar_controls
 else:
@@ -56,7 +57,7 @@ else:
     from file_paths import filesystem_path, matching_paths, prediction_channel, read_tiff
     from slide_signal import read_run_progress, run_is_brightfield
     from slide_tiff import TiffSlide
-    from validation_state import (finalize_if_ready, save_edited_mask,
+    from validation_state import (finalize_if_ready, repair_id_history, save_edited_mask,
                                   prediction_baseline_path as _prediction_baseline_path)
     from sidecar_input import install_sidecar_controls
 
@@ -256,7 +257,7 @@ def _remove_touched_objects(mask: np.ndarray, predicted: np.ndarray,
     return result, touched
 
 
-def _preserve_prediction_baseline(mask_path: str, channel: int) -> str:
+def _preserve_prediction_baseline(mask_path: str, channel: int, *, known_predictions=None) -> str:
     """Copy the prediction once before editing; later edits never replace it."""
     baseline = _prediction_baseline_path(mask_path, channel)
     if os.path.exists(baseline):
@@ -267,7 +268,10 @@ def _preserve_prediction_baseline(mask_path: str, channel: int) -> str:
                                    dir=os.path.dirname(mask_path))
     os.close(fd)
     try:
-        shutil.copy2(mask_path, staging)
+        if known_predictions is None:
+            shutil.copy2(mask_path, staging)
+        else:
+            tifffile.imwrite(filesystem_path(staging), known_predictions, compression="lzw")
         os.replace(staging, baseline)
     finally:
         if os.path.exists(staging):
@@ -292,7 +296,8 @@ def _logged_editor_ids(sample_dir: str, channel: int, kind: str) -> set[int]:
 
 def _previous_editor_ids(sample_dir: str, channel: int) -> set[int]:
     """Avoid reusing IDs that were already added or marked as artifacts."""
-    return (_logged_editor_ids(sample_dir, channel, "additions") |
+    repaired, retired = repair_id_history(sample_dir, channel)
+    return (repaired | retired | _logged_editor_ids(sample_dir, channel, "additions") |
             _logged_editor_ids(sample_dir, channel, "deletions"))
 
 
@@ -306,6 +311,8 @@ def _model_prediction_mask(mask_path: str, channel: int,
         raise ValueError("Prediction baseline shape differs from the active mask")
     predicted = predicted.copy()
     added = _logged_editor_ids(os.path.dirname(mask_path), channel, "additions")
+    repaired, retired = repair_id_history(os.path.dirname(mask_path), channel)
+    added |= repaired | retired
     original_ids = {int(value) for value in np.unique(current) if value > 0} - added
     predicted[~np.isin(predicted, list(original_ids))] = 0
     if added:
@@ -400,6 +407,7 @@ class RoiEditorApp:
     """
 
     DEFAULT_BRUSH_SIZE = 7
+    REGION_OUTLINE_RGBA = (56, 228, 237, 255)
 
     def __init__(self, seg_folder: str, channel: int, test_mode: bool = False):
         self.seg_folder = seg_folder
@@ -689,6 +697,17 @@ class RoiEditorApp:
             prev_btn.clicked.connect(self._prev)
             lay.addWidget(prev_btn)
 
+        if not self.test_mode:
+            advanced = QPushButton("Advanced settings ▸")
+            advanced.setCheckable(True)
+            review_added = QPushButton("Review added ROIs…")
+            review_added.setVisible(False)
+            advanced.toggled.connect(review_added.setVisible)
+            advanced.toggled.connect(lambda shown: advanced.setText("Advanced settings ▾" if shown else "Advanced settings ▸"))
+            review_added.clicked.connect(self._open_added_review)
+            lay.addWidget(advanced)
+            lay.addWidget(review_added)
+
         lay.addStretch()
 
         self._finish_btn = QPushButton("Finish  ✓")
@@ -798,7 +817,7 @@ class RoiEditorApp:
         if region is not None:
             # RGBA keeps the selected region visible without obscuring the image.
             overlay = np.zeros((*region.shape, 4), dtype=np.uint8)
-            overlay[region] = (56, 228, 237, 255)
+            overlay[region] = self.REGION_OUTLINE_RGBA
         self._active_mask = msk
         self._base_display_mask = msk_d.copy()
         self._erase_ids = set()
@@ -853,6 +872,19 @@ class RoiEditorApp:
         self.viewer.reset_view()
 
     # ── Button callbacks ─────────────────────────────────────────────────────
+
+    def _open_added_review(self):
+        if self._add_lyr.native.any() or self._erase_ids:
+            self._set_status("Save your current edits before opening Review added ROIs.")
+            return
+        try:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+                              "--seg-folder", str(self.seg_folder), "--channel", str(self.channel),
+                              "--redraw-added", "--start-field", self.samples[self.idx]["name"]])
+        except OSError as error:
+            self._set_status(f"Could not open redraw review: {error}")
+            return
+        self.viewer.close()
 
     def _toggle_prediction_visibility(self, _viewer=None) -> None:
         if self._mask_lyr is not None:
@@ -1005,7 +1037,7 @@ class RoiEditorApp:
 
     # ── Save logic ───────────────────────────────────────────────────────────
 
-    def _record_added_rois(self, s: dict, new_mask: np.ndarray, new_ids) -> None:
+    def _record_added_rois(self, s: dict, new_mask: np.ndarray, new_ids, painted=None, *, log_path=None) -> None:
         """Record the label IDs of manually-added ROIs (cells the model missed)
         to a TSV next to the prediction mask.  These are kept for a future
         fine-tuning step — they mark false negatives (objects the model should
@@ -1015,19 +1047,22 @@ class RoiEditorApp:
         try:
             import datetime
             sample_dir = os.path.dirname(s["mask"])
-            out_path = os.path.join(
-                sample_dir, f"_manual_additions_ch{self.channel}.tsv")
+            out_path = log_path or os.path.join(sample_dir, f"_manual_additions_ch{self.channel}.tsv")
             write_header = not os.path.exists(out_path)
             ts = datetime.datetime.now().isoformat(timespec="seconds")
             sample_name = s.get("name", os.path.basename(sample_dir))
+            ys, xs = np.nonzero(painted if painted is not None else np.isin(new_mask, list(new_ids)))
+            labels = new_mask[ys, xs]
+            valid = np.isin(labels, list(new_ids))
+            ys, xs, labels = ys[valid], xs[valid], labels[valid]
+            order = np.argsort(labels, kind="stable")
+            ys, xs, labels = ys[order], xs[order], labels[order]
+            ids, starts, counts = np.unique(labels, return_index=True, return_counts=True)
             rows = []
-            for nid in sorted(int(i) for i in new_ids):
-                ys, xs = np.where(new_mask == nid)
-                if ys.size == 0:
-                    continue
-                rows.append((nid, float(ys.mean()), float(xs.mean()), int(ys.size),
-                             int(ys.min()), int(xs.min()),
-                             int(ys.max()) + 1, int(xs.max()) + 1))
+            for nid, start, count in zip(ids, starts, counts):
+                rr, cc = ys[start:start + count], xs[start:start + count]
+                rows.append((int(nid), float(rr.mean()), float(cc.mean()), int(count),
+                             int(rr.min()), int(cc.min()), int(rr.max()) + 1, int(cc.max()) + 1))
             with open(out_path, "a") as f:
                 if write_header:
                     f.write("label_id\tcentroid_row\tcentroid_col\tarea_px\t"
@@ -1040,6 +1075,8 @@ class RoiEditorApp:
             print(f"[roi_editor] Recorded {len(rows)} manually-added ROI id(s) "
                   f"-> {os.path.basename(out_path)}")
         except Exception as exc:
+            if log_path is not None:
+                raise
             print(f"[roi_editor] WARNING: could not record added ROI ids: {exc}")
 
     def _record_deleted_rois(self, s: dict, old_mask: np.ndarray,
@@ -1109,7 +1146,7 @@ class RoiEditorApp:
                 print(f"[roi_editor] ERROR: could not save mask: {exc}")
                 self._set_status(f"Could not save mask: {exc}", colour="#f38ba8")
                 return False
-            self._record_added_rois(s, new_mask, new_ids)
+            self._record_added_rois(s, new_mask, new_ids, additions)
             try:
                 self._record_deleted_rois(s, existing, deleted_ids)
             except OSError as exc:
@@ -1230,9 +1267,13 @@ def main() -> None:
                         help="Segmentation run folder")
     parser.add_argument("--channel", type=int, required=True,
                         help="Channel number (e.g. 2)")
-    parser.add_argument("--test-mode", action="store_true", default=False,
+    review_mode = parser.add_mutually_exclusive_group()
+    review_mode.add_argument("--redraw-added", action="store_true",
+                             help="Rebuild manual additions on the whole image")
+    review_mode.add_argument("--test-mode", action="store_true", default=False,
                         help="Test mode: save to DEBUG_ files only, "
                              "process one image, print comparison")
+    parser.add_argument("--start-field", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if not os.path.isdir(args.seg_folder):
@@ -1248,7 +1289,14 @@ def main() -> None:
     mode_str = " [TEST MODE]" if args.test_mode else ""
     print(f"[roi_editor{mode_str}] {len(samples)} samples — channel {args.channel}")
 
-    RoiEditorApp(args.seg_folder, args.channel, test_mode=args.test_mode).run()
+    if args.redraw_added:
+        if __package__:
+            from .manual_roi_review import AddedROIReview
+        else:
+            from manual_roi_review import AddedROIReview
+        AddedROIReview(args.seg_folder, args.channel, args.start_field).run()
+    else:
+        RoiEditorApp(args.seg_folder, args.channel, test_mode=args.test_mode).run()
 
 
 if __name__ == "__main__":

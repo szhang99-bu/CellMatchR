@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import tifffile
-from cellmatchr.manual_roi_review import AddedROIReview, addition_regions
+from cellmatchr.manual_roi_review import AddedROIReview, _neighbor_overlay, _review_region
 from cellmatchr.roi_editor import _prediction_baseline_path
 from cellmatchr.validation_state import get_change_state
 
@@ -35,6 +35,32 @@ class ManualRedrawTests(unittest.TestCase):
         tifffile.imwrite(self.baseline, base)
         self.review = AddedROIReview(str(self.run), 0)
         self.addCleanup(self.review._close_slide)
+
+    def test_native_region_centers_shifts_at_edges_and_contains_large_rois(self):
+        shape = (8988, 8356)
+        self.assertEqual(_review_region(4368, 1832, 4391, 1871, shape),
+                         (slice(4124, 4636), slice(1596, 2108)))
+        self.assertEqual(_review_region(0, 8350, 2, 8355, shape),
+                         (slice(0, 512), slice(7844, 8356)))
+        self.assertEqual(_review_region(1000, 905, 1399, 1099, shape),
+                         (slice(600, 1800), slice(505, 1500)))
+        self.assertEqual(_review_region(0, 4, 0, 4, (1, 11)),
+                         (slice(0, 1), slice(0, 11)))
+
+    def test_all_protected_pixels_visible_including_adjacent_manual_addition(self):
+        crop = np.zeros((32, 48), np.uint32)
+        crop[5:25, 6:32] = 457
+        crop[3:30, 16:23] = 695  # splits the target into two pieces
+        crop[7:22, 32:37] = 8
+        crop[0:3, 43:45] = 4_000_000_000
+        target = crop == 457
+        overlay, touching = _neighbor_overlay(crop, target)
+        np.testing.assert_array_equal(overlay != 0, (crop != 0) & ~target)
+        np.testing.assert_array_equal(touching, [8, 695])
+        self.assertEqual(overlay[10, 19], 1)  # interior
+        self.assertEqual(overlay[10, 16], 2)  # shared edge
+        self.assertEqual(overlay[10, 15], 0)  # target side
+        self.assertGreater(overlay[1, 44], 0)  # separate saved ROI
 
     def test_queue_native_crop_and_replacement(self):
         self.assertTrue(self.review._next_field())

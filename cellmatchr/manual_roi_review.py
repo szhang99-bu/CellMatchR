@@ -3,7 +3,8 @@
 from pathlib import Path
 
 import numpy as np
-from scipy.ndimage import binary_erosion
+from scipy.ndimage import binary_dilation, binary_erosion
+from skimage.segmentation import find_boundaries
 
 if __package__:
     from .cell_mask_editor import merge_cell_crop
@@ -19,6 +20,26 @@ else:
                             _prediction_baseline_path, _preserve_prediction_baseline)
     from slide_tiff import TiffSlide
     from validation_state import save_edited_mask
+
+
+def _review_region(top, left, bottom, right, shape):
+    """Frame the complete ROI with at least 512 source pixels per axis if available."""
+    margin = max(bottom - top + 1, right - left + 1)
+    region = []
+    for first, last, limit in zip((top, left), (bottom, right), shape):
+        span = min(limit, max(512, last - first + 1 + 2 * margin))
+        start = min(max(0, (first + last + 1 - span) // 2), limit - span)
+        region.append(slice(start, start + span))
+    return tuple(region)
+
+
+def _neighbor_overlay(crop, target):
+    """Shade every protected pixel, including the shared borders of adjacent labels."""
+    occupied = (crop != 0) & ~target
+    overlay = occupied.astype(np.uint8)
+    overlay[occupied & find_boundaries(crop, mode="inner")] = 2
+    adjacent = binary_dilation(target, structure=np.ones((3, 3), bool)) & occupied
+    return overlay, np.unique(crop[adjacent])
 
 
 def addition_regions(mask, sample, channel):
@@ -54,9 +75,7 @@ def addition_regions(mask, sample, channel):
         np.maximum.at(right, group, x)
     result = []
     for i in np.flatnonzero(bottom >= 0):
-        margin = max(64, int(bottom[i] - top[i] + 1), int(right[i] - left[i] + 1))
-        region = np.s_[max(0, top[i]-margin):min(height, bottom[i]+margin+1),
-                       max(0, left[i]-margin):min(width, right[i]+margin+1)]
+        region = _review_region(top[i], left[i], bottom[i], right[i], mask.shape)
         result.append((int(ids[i]), region))
     return result
 
@@ -133,6 +152,12 @@ class AddedROIReview:
         _preserve_prediction_baseline(path, self.channel)
         save_edited_mask(path, self.channel, self.mask, updated)
         self.mask = updated
+        rows, cols = np.nonzero(replacement == roi_id)
+        y, x = region
+        self.entries[self.index] = (roi_id, _review_region(
+            y.start + rows.min(), x.start + cols.min(), y.start + rows.max(),
+            x.start + cols.max(), updated.shape,
+        ))
         self.stamp = RoiEditorApp._mask_stamp(path)
 
     def _show_object(self):
@@ -140,6 +165,8 @@ class AddedROIReview:
             from .native_brush import NativeBrushLabels
         else:
             from native_brush import NativeBrushLabels
+        from napari.utils.colormaps import DirectLabelColormap
+
         roi_id, region = self.entries[self.index]
         y, x = region
         rect = (x.start, y.start, x.stop - x.start, y.stop - y.start)
@@ -151,19 +178,30 @@ class AddedROIReview:
             raise ValueError("The image and mask crops have different dimensions.")
         outline = crop == roi_id
         boundary = (outline & ~binary_erosion(outline, border_value=0)).astype(np.uint8)
+        neighbors, touching = _neighbor_overlay(crop, outline)
         size = self.brush.brush_size if self.brush is not None else 3
         self.viewer.layers.clear()
         self.viewer.add_image(pixels, rgb=pixels.ndim == 3, name="Original image")
-        guide = self.viewer.add_labels(boundary, name="Previous outline", opacity=0.9)
-        guide.color = {1: "orange"}
+        self.neighbor_guide = self.viewer.add_labels(
+            neighbors, name="Other saved ROIs", opacity=1,
+            colormap=DirectLabelColormap(color_dict={
+                None: "transparent", 1: (0.68, 0.52, 1, 0.24), 2: (0.73, 0.59, 1, 0.90),
+            }),
+        )
+        self.neighbor_guide.editable = False
+        self.neighbor_guide.visible = self.show_neighbors.isChecked()
+        guide = self.viewer.add_labels(
+            boundary, name="Previous outline", opacity=0.95,
+            colormap=DirectLabelColormap(color_dict={None: "transparent", 1: "orange"}),
+        )
         guide.editable = False
         guide.visible = self.show_outline.isChecked()
         self.guide = guide
         self.brush = NativeBrushLabels(crop.shape, np.uint8, name="Replacement",
                                        autofill_enclosed=self.autofill.isChecked(), opacity=0.65)
-        self.brush.existing_labels = (crop != 0) & ~outline
+        self.brush.existing_labels = neighbors
         self.viewer.add_layer(self.brush)
-        self.brush.color = {1: "cyan"}
+        self.brush.colormap = DirectLabelColormap(color_dict={0: "transparent", None: "cyan", 1: "cyan"})
         self.brush.brush_size = size
         self.brush.selected_label = 1
         self.brush.mode = "paint"
@@ -176,7 +214,9 @@ class AddedROIReview:
         self.picker.setCurrentIndex(self.index)
         self.picker.blockSignals(False)
         self.progress.setText(f"{self.sample['name']}\nROI {roi_id} · {self.index+1} of {len(self.entries)} additions in this image")
-        self.status.setText("Trace a replacement on the image, or keep the original.")
+        self.touching.setText("Touching saved ROIs: " + ", ".join(map(str, touching)))
+        self.touching.setVisible(bool(touching.size))
+        self.status.setText("Draw the replacement in cyan, or keep the original.")
 
     def _jump(self, index):
         if index == self.index or self.finished:
@@ -220,6 +260,7 @@ class AddedROIReview:
         self._close_slide()
         self.viewer.layers.clear()
         self.progress.setText(message)
+        self.touching.clear()
         self.status.clear()
         self.replace_button.setEnabled(False)
         self.keep_button.setEnabled(False)
@@ -241,10 +282,18 @@ class AddedROIReview:
         self.picker.setAccessibleName("Go to added ROI")
         self.picker.activated.connect(self._jump)
         layout.addWidget(self.picker)
-        self.show_outline = QCheckBox("Show previous outline")
+        self.show_outline = QCheckBox("Show previous outline (orange)")
         self.show_outline.setChecked(True)
         self.show_outline.toggled.connect(lambda on: setattr(self.guide, "visible", on) if self.brush else None)
         layout.addWidget(self.show_outline)
+        self.show_neighbors = QCheckBox("Show other saved ROIs (violet)")
+        self.show_neighbors.setChecked(True)
+        self.show_neighbors.toggled.connect(lambda on: setattr(self.neighbor_guide, "visible", on) if self.brush else None)
+        self.show_neighbors.setToolTip("Painting and autofill always protect these saved objects.")
+        layout.addWidget(self.show_neighbors)
+        self.touching = QLabel()
+        self.touching.setWordWrap(True)
+        layout.addWidget(self.touching)
         self.autofill = QCheckBox("Autofill in enclosed shape")
         self.autofill.setChecked(True)
         self.autofill.toggled.connect(lambda on: setattr(self.brush, "autofill_enclosed", on) if self.brush else None)

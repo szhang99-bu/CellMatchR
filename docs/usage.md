@@ -717,8 +717,11 @@ before analysis or retraining.
 For older projects, open **Bulk Review → Show advanced settings → Review added ROIs…**.
 The same option is available under **Advanced settings** inside the normal Bulk Review window.
 The selected channel's surviving manual additions appear one at a time. An orange
-outline shows the old shape on the native-resolution image. Start drawing on the
-empty replacement layer. **Autofill in enclosed shape** fills a closed stroke.
+outline shows the old shape in a window of at least 512 × 512 native pixels when
+the source image allows. Violet shading and borders show the pixels belonging
+to other saved objects. The sidebar lists the IDs touching the selected ROI.
+The brush and autofill protect violet areas even if you hide that overlay.
+Draw the replacement in cyan on the empty layer. **Autofill in enclosed shape** fills a closed stroke.
 **Save replacement and next** replaces the complete old shape under the same ROI
 ID and protects neighboring cells. **Keep original and next** skips that object.
 Closing discards the current unsaved drawing. Previously saved replacements are

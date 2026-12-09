@@ -5064,12 +5064,15 @@ class CellMatchrLauncher:
 
         threading.Thread(target=_thread, daemon=True).start()
 
-    def _launch_roi_editor(self) -> None:
+    def _launch_roi_editor(self, *, redraw_added=False) -> None:
         """Open the whole-image editor for the selected channel."""
         if self._is_running("Review Segmented Images window"):
             if hasattr(self, "_review_status"):
                 self._review_status.config(
                     text="A Review window is already open.", fg=ACCENT)
+            return
+        if redraw_added and self._review_test_mode and self._review_test_mode.get():
+            self._review_status.config(text="Turn off Test mode to review and replace saved additions.", fg=ACCENT)
             return
         self._sync_vars_to_config()
         proj = self.config.get("project_output_folder", "").strip()
@@ -5123,7 +5126,9 @@ class CellMatchrLauncher:
                 "--seg-folder", seg_folder,
                 "--channel",    str(channel),
             ]
-            if self._review_test_mode and self._review_test_mode.get():
+            if redraw_added:
+                cmd.append("--redraw-added")
+            elif self._review_test_mode and self._review_test_mode.get():
                 cmd.append("--test-mode")
             self._track_proc(subprocess.Popen(cmd), "Review Segmented Images window")
             self.root.after(4000, _restore)
@@ -5295,6 +5300,22 @@ class CellMatchrLauncher:
             variable=self._review_test_mode,
             bg=CARD, fg=MUTED, selectcolor=CARD, activebackground=CARD, font=FONT,
         ).pack(anchor="w", pady=(6, 0))
+
+        advanced = tk.Frame(bulk_card, bg=CARD)
+
+        def toggle_bulk_settings():
+            if advanced.winfo_manager():
+                advanced.pack_forget()
+                toggle.config(text="Show advanced settings ▸")
+            else:
+                advanced.pack(anchor="w", pady=(4, 0))
+                toggle.config(text="Hide advanced settings ▾")
+
+        toggle = tk.Button(bulk_card, text="Show advanced settings ▸", command=toggle_bulk_settings,
+                           bg=ACTIVE, fg=FG, font=FONT, relief="flat")
+        toggle.pack(anchor="w", pady=(6, 0))
+        tk.Button(advanced, text="Review added ROIs…", command=lambda: self._launch_roi_editor(redraw_added=True),
+                  bg=ACTIVE, fg=FG, font=FONT_BOLD, relief="flat").pack(anchor="w")
 
         individual_card = self._card(parent, "Individual Object Review")
         tk.Label(

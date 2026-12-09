@@ -32,6 +32,7 @@ import csv
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -689,6 +690,17 @@ class RoiEditorApp:
             prev_btn.clicked.connect(self._prev)
             lay.addWidget(prev_btn)
 
+        if not self.test_mode:
+            advanced = QPushButton("Advanced settings ▸")
+            advanced.setCheckable(True)
+            review_added = QPushButton("Review added ROIs…")
+            review_added.setVisible(False)
+            advanced.toggled.connect(review_added.setVisible)
+            advanced.toggled.connect(lambda shown: advanced.setText("Advanced settings ▾" if shown else "Advanced settings ▸"))
+            review_added.clicked.connect(self._open_added_review)
+            lay.addWidget(advanced)
+            lay.addWidget(review_added)
+
         lay.addStretch()
 
         self._finish_btn = QPushButton("Finish  ✓")
@@ -853,6 +865,19 @@ class RoiEditorApp:
         self.viewer.reset_view()
 
     # ── Button callbacks ─────────────────────────────────────────────────────
+
+    def _open_added_review(self):
+        if self._add_lyr.native.any() or self._erase_ids:
+            self._set_status("Save your current edits before opening Review added ROIs.")
+            return
+        try:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+                              "--seg-folder", str(self.seg_folder), "--channel", str(self.channel),
+                              "--redraw-added"])
+        except OSError as error:
+            self._set_status(f"Could not open redraw review: {error}")
+            return
+        self.viewer.close()
 
     def _toggle_prediction_visibility(self, _viewer=None) -> None:
         if self._mask_lyr is not None:
@@ -1230,7 +1255,10 @@ def main() -> None:
                         help="Segmentation run folder")
     parser.add_argument("--channel", type=int, required=True,
                         help="Channel number (e.g. 2)")
-    parser.add_argument("--test-mode", action="store_true", default=False,
+    review_mode = parser.add_mutually_exclusive_group()
+    review_mode.add_argument("--redraw-added", action="store_true",
+                             help="Review and redraw existing manual additions one at a time")
+    review_mode.add_argument("--test-mode", action="store_true", default=False,
                         help="Test mode: save to DEBUG_ files only, "
                              "process one image, print comparison")
     args = parser.parse_args()
@@ -1248,7 +1276,14 @@ def main() -> None:
     mode_str = " [TEST MODE]" if args.test_mode else ""
     print(f"[roi_editor{mode_str}] {len(samples)} samples — channel {args.channel}")
 
-    RoiEditorApp(args.seg_folder, args.channel, test_mode=args.test_mode).run()
+    if args.redraw_added:
+        if __package__:
+            from .manual_roi_review import AddedROIReview
+        else:
+            from manual_roi_review import AddedROIReview
+        AddedROIReview(args.seg_folder, args.channel).run()
+    else:
+        RoiEditorApp(args.seg_folder, args.channel, test_mode=args.test_mode).run()
 
 
 if __name__ == "__main__":

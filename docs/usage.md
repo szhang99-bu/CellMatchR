@@ -714,6 +714,17 @@ edit preserves the mask as it exists then. Editing a mask after validation
 may flag only affected objects for revalidation; check the validation status
 before analysis or retraining.
 
+For older projects, open **Bulk Review → Show advanced settings → Review added ROIs…**.
+The same option is available under **Advanced settings** inside the normal Bulk Review window.
+The selected channel's surviving manual additions appear one at a time. An orange
+outline shows the old shape on the native-resolution image. Start drawing on the
+empty replacement layer. **Autofill in enclosed shape** fills a closed stroke.
+**Save replacement and next** replaces the complete old shape under the same ROI
+ID and protects neighboring cells. **Keep original and next** skips that object.
+Closing discards the current unsaved drawing. Previously saved replacements are
+retained. Changed objects in a validated image return to Individual Review.
+The additions log and preserved prediction mask identify older additions.
+
 ### Individual Object Review
 
 Complete **Bulk Review** and save your corrections first. Then click **Review

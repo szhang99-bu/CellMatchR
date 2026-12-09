@@ -101,3 +101,25 @@ class ValidatorLayoutTests(unittest.TestCase):
             np.testing.assert_array_equal(loop[0], loop[-1])
             inside ^= PlotPath(loop).contains_points(centers)
         np.testing.assert_array_equal(inside.reshape(mask.shape), mask)
+
+    def test_individual_edit_saves_one_source_pixel_in_large_field(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "scanner_predict_original_ch0.tif"
+            source = np.zeros((153, 8201), dtype=np.uint16)
+            source[71:77, 6998:7004] = 31
+            source[71:77, 7005] = 82
+            tifffile.imwrite(path, source)
+            app = RoiVerifierApp.__new__(RoiVerifierApp)
+            app.on_maybe_finished = None
+            app.filtered_mask_path = str(path)
+            app.filtered_mask = app._read_prediction()
+            app.props = [{"label": 31}]
+            app.val_channel = 0
+            app.update_roi_display = Mock()
+            region = np.s_[50:96, 6970:7040]
+            edited = source[region] == 31
+            edited[27, 33] = True
+            self.assertTrue(app._apply_mask_edit(0, region, edited))
+            expected = source.copy()
+            expected[77, 7003] = 31
+            np.testing.assert_array_equal(tifffile.imread(path), expected)

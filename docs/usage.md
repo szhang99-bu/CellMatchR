@@ -716,23 +716,22 @@ before analysis or retraining.
 
 To repair older additions, click **Review Segmented Images** to open Bulk Review.
 In its sidebar, expand **Advanced settings** and click **Review added ROIs…**.
-The selected channel's surviving manual additions appear one at a time. An orange
-outline shows the old shape in a window of at least 512 × 512 native pixels when
-the source image allows. Violet shading and borders show the pixels belonging
-to other saved objects. The sidebar lists the IDs touching the selected ROI.
-The brush and autofill protect violet areas even if you hide that overlay.
-Each ROI opens with the original image selected. Adjust contrast or gamma on the
-left. The reviewer carries these display settings into subsequent ROIs and fields.
-Click **Edit the current object** on the right to draw a cyan replacement.
-**Autofill in enclosed shape** fills a closed stroke. Open and unfinished strokes can be drawn in several passes. If two separately
-filled objects remain disconnected, undo the extra fill, join the pieces, or confirm
-**Save as one ROI** to keep them under the same ID.
-Press **Enter** or click **Save and next** to save the replacement and advance.
-An empty replacement keeps the original. **Keep original and next** also lets
-you skip a replacement you drew.
-Closing discards the current unsaved drawing. Previously saved replacements are
-retained. Changed objects in a validated image return to Individual Review.
-The additions log and preserved prediction mask identify older additions.
+The repair window shows one whole image. All identifiable original manual
+additions appear as orange guides. Click **Draw new objects** to paint over
+them on a native-resolution layer. The violet cells stay protected. Separate
+strokes that do not touch become separate cells. Use different brush colours
+for touching cells. **Erase new strokes** and undo work on the new drawings.
+
+Press **Enter** or **Save image** when the image is ready. **Archive originals**
+removes that image’s original additions from the active mask. A ZIP in the
+image folder’s `.roi_repair_archive` contains the original TIFF and a JSON
+list of the original IDs for manual recovery. **Keep originals active** keeps
+those labels alongside nonoverlapping new objects. Cancel returns to drawing.
+
+**Review new objects individually** opens the newly drawn objects with fresh
+IDs. Saved decisions are resumable. Older cells keep their own validation status.
+The normal Individual Object Review route also uses the repair queue for a
+repaired image.
 
 ### Individual Object Review
 

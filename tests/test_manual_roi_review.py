@@ -1,139 +1,134 @@
-"""Repair older manual additions without changing neighboring labels or deletions."""
+"""Whole-field repair, offline archives and scoped individual review."""
+from pathlib import Path
+import io
+import json
+import os
 import tempfile
 import unittest
-from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 import numpy as np
 import tifffile
-from cellmatchr.manual_roi_review import AddedROIReview, _neighbor_overlay, _review_region
-from cellmatchr.roi_editor import _prediction_baseline_path
-from cellmatchr.validation_state import get_change_state
+from cellmatchr.manual_roi_review import AddedROIReview, original_additions
+from cellmatchr.roi_editor import _find_mask, _previous_editor_ids, _prediction_baseline_path
+from cellmatchr.validation_state import get_change_state, save_review_decision, sidecar_path
 
 
-class ManualRedrawTests(unittest.TestCase):
+class WholeImageRepairTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.run = Path(self.temp.name) / "Segmentation"
-        self.field = self.run / "sample"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.run = Path(tmp.name)/"Segmentation"
+        self.field = self.run/"one"
         self.field.mkdir(parents=True)
-        self.path = self.field / "a_predict_original_ch0.tif"
-        self.mask = np.zeros((211, 301), np.uint32)
-        self.mask[90:106, 100:124] = 7
-        self.mask[91:99, 124:128] = 19
-        self.mask[1:3, 299:] = 4_000_000_000
+        self.path = self.field/"one_predict_original_ch0.tif"
+        self.mask = np.zeros((130, 150), np.uint16)
+        self.mask[30:48, 40:57] = 7
+        self.mask[70:88, 90:100] = 8
+        self.mask[50:54, 60:65] = 1  # untouched model prediction
         tifffile.imwrite(self.path, self.mask)
-        tifffile.imwrite(self.field / "a_split_ch0.tif", np.arange(self.mask.size, dtype=np.uint16).reshape(self.mask.shape))
-        self.additions = self.field / "_manual_additions_ch0.tsv"
-        self.additions.write_text("label_id\n7\n7\n8\n")
-        self.deletions = self.field / "_manual_deletions_ch0.tsv"
-        self.deletions.write_text("label_id\treason\n8\tARTIFACT\n")
-        self.baseline = Path(_prediction_baseline_path(str(self.path), 0))
-        base = self.mask.copy()
-        base[(base == 7) | (base == 4_000_000_000)] = 0
-        base[1, 1] = 8
-        tifffile.imwrite(self.baseline, base)
-        self.review = AddedROIReview(str(self.run), 0)
-        self.addCleanup(self.review._close_slide)
+        tifffile.imwrite(self.field/"one_split_ch0.tif", self.mask)
+        (self.field/"_manual_additions_ch0.tsv").write_text("label_id\n7\n8\n")
+        (self.field/"_manual_deletions_ch0.tsv").write_text("label_id\treason\n9\tARTIFACT\n")
+        self.app = AddedROIReview(str(self.run), 0)
+        self.app._active_mask = self.mask.copy()
+        self.app._guide_ids = original_additions(self.app.samples[0], 0, self.mask)
+        self.app._loaded_mask_stamp = self.app._mask_stamp(self.path)
+        self.drawing = np.zeros_like(self.mask)
+        self.app._add_lyr = Mock(native=self.drawing)
 
-    def test_native_region_centers_shifts_at_edges_and_contains_large_rois(self):
-        shape = (8988, 8356)
-        self.assertEqual(_review_region(4368, 1832, 4391, 1871, shape),
-                         (slice(4124, 4636), slice(1596, 2108)))
-        self.assertEqual(_review_region(0, 8350, 2, 8355, shape),
-                         (slice(0, 512), slice(7844, 8356)))
-        self.assertEqual(_review_region(1000, 905, 1399, 1099, shape),
-                         (slice(600, 1800), slice(505, 1500)))
-        self.assertEqual(_review_region(0, 4, 0, 4, (1, 11)),
-                         (slice(0, 1), slice(0, 11)))
+    def test_archive_creates_fresh_ids_and_review_only_new(self):
+        self.drawing[32:37,42:49] = 1
+        self.drawing[34:37,49:52] = 2  # touching but a different labelled cell
+        self.drawing[72:79,92:98] = 1
+        ids, archive = self.app._save_batch(True)
+        self.assertEqual(ids, {10, 11, 12})
+        with ZipFile(archive) as z:
+            self.assertIsNone(z.testzip())
+            self.assertEqual(z.read("manual-additions-before-repair.tsv"), b"label_id\n7\n8\n")
+            np.testing.assert_array_equal(tifffile.imread(io.BytesIO(z.read("mask-before-repair.tif"))), self.mask)
+            self.assertEqual(json.loads(z.read("original-ids.json"))["archived_roi_ids"], [7,8])
+        self.assertEqual(Path(_find_mask(str(self.field), 0)), self.path)
+        baseline = tifffile.imread(_prediction_baseline_path(str(self.path), 0))
+        np.testing.assert_array_equal(baseline, np.where(self.mask==1, self.mask, 0))
+        log = (self.field/"_manual_additions_ch0.tsv").read_text().splitlines()[1:]
+        self.assertEqual({int(row.split("\t")[0]) for row in log}, ids)
+        active = tifffile.imread(self.path)
+        self.assertEqual(set(np.unique(active)), {0,1,*ids})
+        np.testing.assert_array_equal(active==1, self.mask==1)
+        np.testing.assert_array_equal(np.isin(active,list(ids)), self.drawing!=0)
+        self.assertEqual(original_additions(self.app.samples[0],0,active),set())
+        self.assertEqual(_previous_editor_ids(str(self.field),0), {7,8,9,*ids})
+        state = get_change_state(str(self.field),0,str(self.path))
+        self.assertEqual(set(state["repair_review_ids"]), ids)
+        self.assertEqual(set(state["pending_ids"]), {1,*ids})
+        for key in ids:
+            state = save_review_decision(str(self.field),0,str(self.path),key,"YES","")
+        self.assertEqual(state["pending_ids"], [1])
+        self.assertFalse(set(state["repair_review_ids"]) & set(state["pending_ids"]))
+        self.assertFalse((self.field/"ROI Validation Results/_validation_complete_ch0").exists())
 
-    def test_all_protected_pixels_visible_including_adjacent_manual_addition(self):
-        crop = np.zeros((32, 48), np.uint32)
-        crop[5:25, 6:32] = 457
-        crop[3:30, 16:23] = 695  # splits the target into two pieces
-        crop[7:22, 32:37] = 8
-        crop[0:3, 43:45] = 4_000_000_000
-        target = crop == 457
-        overlay, touching = _neighbor_overlay(crop, target)
-        np.testing.assert_array_equal(overlay != 0, (crop != 0) & ~target)
-        np.testing.assert_array_equal(touching, [8, 695])
-        self.assertEqual(overlay[10, 19], 1)  # interior
-        self.assertEqual(overlay[10, 16], 2)  # shared edge
-        self.assertEqual(overlay[10, 15], 0)  # target side
-        self.assertGreater(overlay[1, 44], 0)  # separate saved ROI
+    def test_keep_and_overlap_and_stale_save(self):
+        self.drawing[30:35,40:46] = 1
+        with self.assertRaisesRegex(ValueError,"overlap"):
+            self.app._save_batch(False)
+        np.testing.assert_array_equal(tifffile.imread(self.path),self.mask)
+        self.drawing.fill(0)
+        self.drawing[3:8, 8:11] = 1
+        ids, archive = self.app._save_batch(False)
+        self.assertIsNone(archive)
+        self.assertTrue(np.all(tifffile.imread(self.path)[self.mask!=0]==self.mask[self.mask!=0]))
+        self.assertEqual(ids, {10})
+        self.assertFalse((self.field/".roi_repair_archive").exists())
+        tifffile.imwrite(self.path,self.mask,description="externally replaced")
+        with self.assertRaisesRegex(RuntimeError,"changed"):
+            self.app._save_batch(True)
 
-    def test_queue_native_crop_and_replacement(self):
-        self.assertTrue(self.review._next_field())
-        self.assertEqual([key for key, _ in self.review.entries], [7, 4_000_000_000])
-        roi, region = self.review.entries[0]
-        local = self.mask[region]
-        edited = np.zeros_like(local, dtype=bool)
-        y,x = (s.start for s in region)
-        edited[92-y, 120-x:127-x] = True
-        original_baseline = self.baseline.read_bytes()
-        log = self.deletions.read_bytes()
-        review_dir = self.field / "ROI Validation Results"
-        review_dir.mkdir()
-        (review_dir/"roi_verification_results_ch0.tsv").write_text(
-            "ROI_ID\tDecision\tNote\n7\tYES\told\n19\tYES\tneighbor\n4000000000\tYES\tother\n")
-        (review_dir/"_validation_complete_ch0").touch()
-        self.review._save(edited)
-        expected = self.mask.copy()
-        expected[expected == 7] = 0
-        expected[92, 120:124] = 7
-        np.testing.assert_array_equal(tifffile.imread(self.path), expected)
-        self.assertEqual(self.deletions.read_bytes(), log)
-        self.assertEqual(self.baseline.read_bytes(), original_baseline)
-        self.assertEqual(get_change_state(str(self.field),0,str(self.path))["pending_ids"],[7])
+    def test_second_batch_resumes_unreviewed_new_cells_only(self):
+        self.drawing[2:5,2:6] = 1
+        self.drawing[12:14,3:5] = 1
+        ids, _ = self.app._save_batch(False)
+        self.assertEqual(ids, {10,11})
+        save_review_decision(str(self.field),0,str(self.path),10,"YES","first batch")
+        self.drawing.fill(0)
+        self.drawing[77:82,92:98] = 1
+        next_ids, _ = self.app._save_batch(True)
+        self.assertEqual(next_ids, {12})
+        state = get_change_state(str(self.field),0,str(self.path))
+        self.assertEqual(state["repair_review_ids"], [11,12])
+        self.assertEqual(state["pending_ids"], [1,11,12])
 
-    def test_save_and_next_keeps_empty_and_confirms_separate_native_pieces(self):
-        review = self.review
-        review._next_field()
-        roi_id, region = review.entries[0]
-        native = np.zeros(self.mask[region].shape, dtype=np.uint8)
-        review.brush = Mock(native=native)
-        review.brush.separate_filled_objects.return_value = 0
-        review.piece_warning = Mock()
-        review._display_next = Mock()
-        review._confirm_pieces = Mock(return_value=False)
+    def test_archive_only_never_marks_unseen_predictions_as_reviewed(self):
+        ids, archive = self.app._save_batch(True)
+        self.assertFalse(ids)
+        self.assertTrue(archive.is_file())
+        state = get_change_state(str(self.field),0,str(self.path))
+        self.assertEqual(state["repair_review_ids"], [])
+        self.assertEqual(state["pending_ids"], [1])
 
-        initial = self.path.read_bytes()
-        review._save_and_next()
-        self.assertEqual(review.index, 1)
-        self.assertEqual(self.path.read_bytes(), initial)
-        review.index = 0
-        native[51, 51] = native[52, 52] = 1
-        self.assertEqual(review._update_piece_warning(), 0)  # unfinished strokes
-        review.piece_warning.setVisible.assert_called_with(False)
-        native[70, 61] = 1
-        review.brush.separate_filled_objects.return_value = 2
-        review._save_and_next()
-        review.piece_warning.setVisible.assert_called_with(True)
-        review._confirm_pieces.assert_called_once_with(2)
-        self.assertEqual(review.index, 0)
-        self.assertEqual(self.path.read_bytes(), initial)
+    def test_mask_write_failure_rolls_back_active_log_and_queue(self):
+        self.drawing[30:35,40:46] = 1
+        log = self.field/"_manual_additions_ch0.tsv"
+        prior = log.read_bytes()
+        replace = os.replace
+        def fail_mask(src, dest):
+            if Path(src).name.startswith(".edited_mask_") and Path(dest)==self.path:
+                raise OSError("simulated TIFF write failure")
+            return replace(src, dest)
+        with patch("cellmatchr.validation_state.os.replace", side_effect=fail_mask):
+            with self.assertRaisesRegex(OSError, "simulated"):
+                self.app._save_batch(True)
+        self.assertEqual(log.read_bytes(), prior)
+        np.testing.assert_array_equal(tifffile.imread(self.path), self.mask)
+        self.assertTrue(self.drawing.any())
+        self.assertFalse(Path(sidecar_path(str(self.field),0)).exists())
 
-        review._confirm_pieces.return_value = True
-        review._save_and_next()
-        self.assertEqual(review.index, 1)
-        expected = self.mask.copy()
-        expected[expected == roi_id] = 0
-        expected[region][native != 0] = roi_id
-        np.testing.assert_array_equal(tifffile.imread(self.path), expected)
-
-    def test_skip_empty_drawing_and_external_change(self):
-        self.assertTrue(self.review._next_field())
-        old = self.path.read_bytes()
-        _, region = self.review.entries[0]
-        with self.assertRaisesRegex(ValueError, "Draw a replacement"):
-            self.review._save(np.zeros(self.mask[region].shape, dtype=bool))
-        self.assertEqual(self.path.read_bytes(), old)
-        tifffile.imwrite(self.path, self.mask, description="Changed elsewhere")
-        with self.assertRaisesRegex(RuntimeError, "another window"):
-            self.review._save(self.mask[region] == 7)
-
-    def test_without_provenance_never_selects_an_object_by_shape(self):
-        self.baseline.unlink()
-        self.additions.unlink()
-        self.assertFalse(self.review._next_field())
+    def test_failed_archive_preserves_live_work(self):
+        self.drawing[32:37,42:49] = 1
+        with patch("cellmatchr.manual_roi_review.archive_originals",side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError,"disk full"):
+                self.app._save_batch(True)
+        np.testing.assert_array_equal(tifffile.imread(self.path),self.mask)
+        self.assertTrue(self.drawing.any())
+        self.assertFalse(Path(sidecar_path(str(self.field),0)).exists())

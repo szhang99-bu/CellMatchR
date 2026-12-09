@@ -11,7 +11,7 @@ import numpy as np
 import tifffile
 from napari.layers import Labels
 
-from cellmatchr.native_brush import NativeBrushLabels, ReviewBrushLabels, left_draw
+from cellmatchr.native_brush import NativeBrushLabels, left_draw
 from cellmatchr.roi_editor import RoiEditorApp, _display_scale, _merge_additions
 
 
@@ -42,35 +42,6 @@ class NativeBrushTests(unittest.TestCase):
         layer.brush_size = width
         layer.mode = "paint"
         return layer
-
-    def test_review_warning_waits_for_two_fills_and_tracks_edits(self):
-        layer = ReviewBrushLabels((90, 90), np.uint8, autofill_enclosed=True)
-        layer.brush_size = 1
-        layer.mode = "paint"
-        occupied = np.zeros_like(layer.native)
-        occupied[10:30, 20] = 1  # split a single loop into two painted pieces
-        layer.existing_labels = occupied
-        self.stroke(layer, [(12, 12), (12, 28), (26, 28), (26, 12), (12, 12)])
-        self.assertEqual(layer.separate_filled_objects(), 1)
-        self.stroke(layer, [(42, 44), (42, 54), (55, 54)])
-        self.stroke(layer, [(70, 73), (70, 77)])
-        self.assertEqual(layer.separate_filled_objects(), 1)  # two unfinished strokes
-        self.stroke(layer, [(55, 54), (55, 44), (42, 44)])
-        self.assertEqual(layer.separate_filled_objects(), 2)
-        layer.undo()
-        self.assertEqual(layer.separate_filled_objects(), 1)
-        layer.redo()
-        self.assertEqual(layer.separate_filled_objects(), 2)
-        self.stroke(layer, [(26, 28), (42, 44)])  # diagonal bridge
-        self.assertEqual(layer.separate_filled_objects(), 1)
-        layer.undo()
-        self.assertEqual(layer.separate_filled_objects(), 2)
-        layer.brush_size = 30
-        layer.mode = "erase"
-        self.stroke(layer, [(48, 49)])
-        self.assertEqual(layer.separate_filled_objects(), 1)
-        layer.undo()
-        self.assertEqual(layer.separate_filled_objects(), 2)
 
     def test_closed_loop_undo_redo_and_protected_cells(self):
         layer = self.make_brush()

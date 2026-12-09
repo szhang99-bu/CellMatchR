@@ -7,35 +7,86 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from typing import NamedTuple
 from zipfile import ZipFile
 
 import numpy as np
 
 if __package__:
     from .file_paths import read_tiff
-    from .roi_editor import (BRUSH_COLOURS, RoiEditorApp, _downsample, _logged_editor_ids,
+    from .roi_editor import (BRUSH_COLOURS, RoiEditorApp, _logged_editor_ids,
                              _merge_additions, _prediction_baseline_path, _preserve_prediction_baseline,
                              _previous_editor_ids)
     from .validation_state import finalize_if_ready, repair_id_history, save_edited_mask
 else:
     from file_paths import read_tiff
-    from roi_editor import (BRUSH_COLOURS, RoiEditorApp, _downsample, _logged_editor_ids,
+    from roi_editor import (BRUSH_COLOURS, RoiEditorApp, _logged_editor_ids,
                             _merge_additions, _prediction_baseline_path, _preserve_prediction_baseline,
                             _previous_editor_ids)
     from validation_state import finalize_if_ready, repair_id_history, save_edited_mask
 
 
-def original_additions(sample, channel, mask):
+GUIDE_COLOR = "#326bff"
+PREDICTION_COLOR = "#00893c"
+REPAIR_COLOR = "#ef892f"
+UNKNOWN_COLOR = "#bdc4ce"
+
+
+class _SavedObjects(NamedTuple):
+    guides: set[int]
+    predictions: set[int] | None
+    repairs: set[int]
+    other: set[int]
+
+
+def _saved_objects(sample, channel, mask):
     present = set(map(int, np.unique(mask))) - {0}
-    ids = _logged_editor_ids(sample["path"], channel, "additions")
+    manual = _logged_editor_ids(sample["path"], channel, "additions")
+    deleted = _logged_editor_ids(sample["path"], channel, "deletions")
+    repaired, retired = repair_id_history(sample["path"], channel)
+    live = present - deleted - retired
+    repairs = live & repaired
+    guides = (live & manual) - repairs
+    predictions = None
     baseline = Path(_prediction_baseline_path(sample["mask"], channel))
     if baseline.is_file():
         prediction = read_tiff(baseline)
         if prediction.shape != mask.shape:
             raise ValueError("The preserved prediction and active mask have different dimensions.")
-        ids |= present.difference(np.unique(prediction))
-    repaired, retired = repair_id_history(sample["path"], channel)
-    return (present & ids) - repaired - retired - _logged_editor_ids(sample["path"], channel, "deletions")
+        baseline_ids = set(map(int, np.unique(prediction)))
+        guides |= live - baseline_ids - repairs
+        predictions = (live & baseline_ids) - guides - repairs
+    other = present - guides - repairs - (predictions or set())
+    return _SavedObjects(guides, predictions, repairs, other)
+
+
+def original_additions(sample, channel, mask):
+    return _saved_objects(sample, channel, mask).guides
+
+
+def _guide_outline(mask, guide):
+    """One-pixel inner edges, including contacts between distinct manual labels."""
+    edge = guide.copy()
+    center = mask[1:-1, 1:-1]
+    interior = ((center == mask[:-2, 1:-1]) & (center == mask[2:, 1:-1]) &
+                (center == mask[1:-1, :-2]) & (center == mask[1:-1, 2:]))
+    edge[1:-1, 1:-1] &= ~interior
+    return edge
+
+
+def _overlay_preview(values, stride):
+    """Pool instead of sampling so small objects and single-pixel edges survive."""
+    if stride == 1:
+        return values
+    result = values[::stride, ::stride].copy()
+    for y in range(stride):
+        for x in range(stride):
+            if y == x == 0:
+                continue
+            part = values[y::stride, x::stride]
+            dest = result[:part.shape[0], :part.shape[1]]
+            np.maximum(dest, part, out=dest)
+    return result
 
 
 def archive_originals(sample, channel, ids):
@@ -62,6 +113,8 @@ def archive_originals(sample, channel, ids):
 
 
 class AddedROIReview(RoiEditorApp):
+    REGION_OUTLINE_RGBA = (116, 121, 134, 235)
+
     def __init__(self, run, channel, start_field=None):
         super().__init__(run, channel)
         self.idx = next((i for i, s in enumerate(self.samples) if s["name"] == start_field), 0)
@@ -75,31 +128,41 @@ class AddedROIReview(RoiEditorApp):
         super()._load_sample(idx)
         if limits is not None:
             self._raw_lyr.contrast_limits_range, self._raw_lyr.contrast_limits, self._raw_lyr.gamma = limits
-        self._guide_ids = original_additions(self.samples[idx], self.channel, self._active_mask)
         self._show_guides()
         self.viewer.layers.selection.active = self._raw_lyr
 
     def _show_guides(self):
         from napari.utils.colormaps import DirectLabelColormap
-        guide = np.isin(self._active_mask, list(self._guide_ids))
-        self._add_lyr.existing_labels = (self._active_mask != 0) & ~guide
-        preview = _downsample(guide, self._scale)
-        other = (_downsample(self._active_mask, self._scale) != 0) & ~preview
-        self._mask_lyr.name = "Protected objects"
-        self._mask_lyr.data = other.astype(np.uint8)
-        self._mask_lyr.colormap = DirectLabelColormap(color_dict={None: "transparent", 1: "violet"})
+        mask = self._active_mask
+        groups = _saved_objects(self.samples[self.idx], self.channel, mask)
+        self._groups = groups
+        self._guide_ids = groups.guides
+        guide = np.isin(mask, list(groups.guides))
+        protected = (mask != 0) & ~guide
+        self._add_lyr.existing_labels = protected
+        # Priority 3 preserves tiny predictions even in a mixed overview pixel.
+        classes = protected.astype(np.uint8)
+        if groups.repairs:
+            classes[np.isin(mask, list(groups.repairs))] = 2
+        if groups.predictions:
+            classes[np.isin(mask, list(groups.predictions))] = 3
+        self._mask_lyr.name = "Protected saved objects"
+        self._mask_lyr.data = _overlay_preview(classes, self._scale)
+        self._mask_lyr.colormap = DirectLabelColormap(color_dict={
+            None: "transparent", 1: UNKNOWN_COLOR, 2: REPAIR_COLOR, 3: PREDICTION_COLOR})
+        preview = _overlay_preview(_guide_outline(mask, guide), self._scale).astype(np.uint8)
         if self._guide_layer is None:
             self._guide_layer = self.viewer.add_labels(
-                preview.astype(np.uint8), name="Original additions (guides)", opacity=0.42,
-                colormap=DirectLabelColormap(color_dict={None: "transparent", 1: "orange"}))
+                preview, name="Manual additions (outlines)", opacity=0.90,
+                colormap=DirectLabelColormap(color_dict={None: "transparent", 1: GUIDE_COLOR}))
             self._guide_layer.editable = False
             self.viewer.layers.move(self.viewer.layers.index(self._guide_layer), self.viewer.layers.index(self._add_lyr))
         else:
-            self._guide_layer.data = preview.astype(np.uint8)
+            self._guide_layer.data = preview
         self._guide_layer.scale = (self._scale,) * 2
         self._add_lyr.name = "New objects"
         self._add_lyr.colormap = DirectLabelColormap(color_dict={
-            None: "cyan", 0: "transparent", **{key: colour for key, colour, _, _ in BRUSH_COLOURS}})
+            None: "yellow", 0: "transparent", **{key: colour for key, colour, _, _ in BRUSH_COLOURS}})
         if self._erase_lyr in self.viewer.layers:
             self.viewer.layers.remove(self._erase_lyr)
 
@@ -210,7 +273,21 @@ class AddedROIReview(RoiEditorApp):
 
     def _update_navigation(self):
         self._sample_lbl.setText(self.samples[self.idx]["name"].replace("_", "_\u200b"))
-        self._prog_lbl.setText(f"Image {self.idx + 1} of {len(self.samples)} · {len(self._guide_ids)} original additions")
+        self._prog_lbl.setText(f"Image {self.idx + 1} of {len(self.samples)}")
+        groups = self._groups
+        rows = [(GUIDE_COLOR, "□", "Blue outlines", f"Earlier manual additions ({len(groups.guides)})")]
+        if groups.predictions is not None:
+            rows.append((PREDICTION_COLOR, "■", "Green", f"Retained model predictions ({len(groups.predictions)})"))
+        if groups.repairs:
+            rows.append((REPAIR_COLOR, "■", "Orange", f"Previously saved redraws ({len(groups.repairs)})"))
+        if groups.other:
+            rows.append((UNKNOWN_COLOR, "■", "Gray", f"Other saved objects, origin unverified ({len(groups.other)})"))
+        if self._region_lyr is not None:
+            region_color = "#%02x%02x%02x" % self.REGION_OUTLINE_RGBA[:3]
+            rows.append((region_color, "━", "Gray line", "Slide-region boundary"))
+        self._legend.setText("<br>".join(
+            f'<span style="color:{colour}">{symbol} <b>{name}</b></span> · {meaning}'
+            for colour, symbol, name, meaning in rows))
         self.previous.setEnabled(self.idx > 0)
         self._skip_btn.setEnabled(self.idx + 1 < len(self.samples))
         self._save_btn.setText("Save image and next (Enter)" if self._skip_btn.isEnabled() else "Save image (Enter)")
@@ -236,7 +313,11 @@ class AddedROIReview(RoiEditorApp):
         self._sample_lbl.setWordWrap(True)
         layout.addWidget(self._sample_lbl)
         layout.addWidget(self._prog_lbl)
-        note = QLabel("Orange shapes are guides. Paint over them to create new cells. Violet objects are protected.")
+        self._legend = QLabel()
+        self._legend.setAccessibleName("Object color legend")
+        self._legend.setWordWrap(True)
+        layout.addWidget(self._legend)
+        note = QLabel("Draw over the blue outlines. Filled saved objects are protected.")
         note.setWordWrap(True)
         layout.addWidget(note)
         self._add_btn = QPushButton("Draw new objects")
@@ -245,6 +326,7 @@ class AddedROIReview(RoiEditorApp):
         self._add_btn.clicked.connect(lambda: self._set_brush_colour(self._add_lyr.selected_label or 1))
         layout.addWidget(self._add_btn)
         colours = QHBoxLayout()
+        layout.addWidget(QLabel("New drawings · brush colors"))
         for key, _, hex_colour, name in BRUSH_COLOURS:
             button = QPushButton(name)
             button.setStyleSheet(f"color: {hex_colour}")
@@ -259,7 +341,7 @@ class AddedROIReview(RoiEditorApp):
             self._add_lyr.mode = "erase"
         erase.clicked.connect(erase_draft)
         layout.addWidget(erase)
-        for text, action in (("Show original guides", lambda on: setattr(self._guide_layer, "visible", on)),
+        for text, action in (("Show manual outlines", lambda on: setattr(self._guide_layer, "visible", on)),
                              ("Autofill in enclosed shape", self._set_autofill_enclosed)):
             check = QCheckBox(text)
             check.setChecked(True)

@@ -407,6 +407,7 @@ class RoiEditorApp:
     """
 
     DEFAULT_BRUSH_SIZE = 7
+    REGION_OUTLINE_RGBA = (56, 228, 237, 255)
 
     def __init__(self, seg_folder: str, channel: int, test_mode: bool = False):
         self.seg_folder = seg_folder
@@ -816,7 +817,7 @@ class RoiEditorApp:
         if region is not None:
             # RGBA keeps the selected region visible without obscuring the image.
             overlay = np.zeros((*region.shape, 4), dtype=np.uint8)
-            overlay[region] = (56, 228, 237, 255)
+            overlay[region] = self.REGION_OUTLINE_RGBA
         self._active_mask = msk
         self._base_display_mask = msk_d.copy()
         self._erase_ids = set()

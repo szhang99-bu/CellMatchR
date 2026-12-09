@@ -10,7 +10,8 @@ from zipfile import ZipFile
 
 import numpy as np
 import tifffile
-from cellmatchr.manual_roi_review import AddedROIReview, original_additions
+from cellmatchr.manual_roi_review import (AddedROIReview, _guide_outline, _overlay_preview,
+                                         _saved_objects, original_additions)
 from cellmatchr.roi_editor import _find_mask, _previous_editor_ids, _prediction_baseline_path
 from cellmatchr.validation_state import get_change_state, save_review_decision, sidecar_path
 
@@ -37,6 +38,42 @@ class WholeImageRepairTests(unittest.TestCase):
         self.app._loaded_mask_stamp = self.app._mask_stamp(self.path)
         self.drawing = np.zeros_like(self.mask)
         self.app._add_lyr = Mock(native=self.drawing)
+
+    def test_legend_identifies_only_surviving_predictions(self):
+        sample = self.app.samples[0]
+        unknown = _saved_objects(sample, 0, self.mask)
+        self.assertIsNone(unknown.predictions)
+        self.assertEqual(unknown.other, {1})
+        baseline = self.mask.copy()
+        baseline[baseline == 8] = 0
+        baseline[1, 1] = 9  # deleted prediction; absent in active mask
+        tifffile.imwrite(_prediction_baseline_path(str(self.path), 0), baseline)
+        with patch("cellmatchr.manual_roi_review.repair_id_history", return_value=({8}, set())):
+            groups = _saved_objects(sample, 0, self.mask)
+        self.assertEqual(groups.guides, {7})  # an explicit manual record wins
+        self.assertEqual(groups.predictions, {1})
+        self.assertEqual(groups.repairs, {8})
+        self.assertFalse(groups.other)
+
+    def test_guides_have_clear_interiors_and_keep_shared_and_subpixel_edges(self):
+        mask = np.zeros((17, 23), np.uint32)
+        mask[:10, :10] = 7
+        mask[:10, 10:20] = 8
+        mask[13, 21] = 7   # single native pixel on an unsampled row and column
+        mask[16, 22] = 2   # odd-sized image, protected object at the far edge
+        guide = np.isin(mask, [7, 8])
+        edge = _guide_outline(mask, guide)
+        self.assertFalse(edge[2:8, 2:8].any())
+        self.assertTrue(edge[0, :20].all())
+        self.assertTrue(edge[:10, 9:11].all())
+        self.assertTrue(edge[13, 21])
+        self.assertFalse(edge[16, 22])
+        preview = _overlay_preview(edge, 2)
+        self.assertFalse(preview[2, 2])
+        self.assertTrue(preview[6, 10])
+        self.assertEqual(preview.shape, (9, 12))
+        classes = np.array([[1, 0, 0], [2, 3, 0], [0, 0, 3]], np.uint8)
+        np.testing.assert_array_equal(_overlay_preview(classes, 2), [[3, 0], [0, 3]])
 
     def test_archive_creates_fresh_ids_and_review_only_new(self):
         self.drawing[32:37,42:49] = 1

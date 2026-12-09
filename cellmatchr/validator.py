@@ -369,6 +369,20 @@ def _build_review_axes(figure, channels):
             figure.add_subplot(grid[middle:, 3]))
 
 
+def _roi_contour_xy(mask, top, left):
+    """All boundaries of one label, in the coordinate system of imshow(extent=...)."""
+    # Padding closes contours at image edges. A padded pixel at index 1 has
+    # its displayed center at 0.5 in the original crop.
+    boundaries = find_contours(np.pad(mask, 1), 0.5, fully_connected="high")
+    paths = []
+    for boundary in boundaries:
+        if paths:
+            paths.append(np.full((1, 2), np.nan))  # Lift the pen between loops.
+        paths.append(boundary[:, ::-1] + (left - 0.5, top - 0.5))
+    return np.concatenate(paths) if paths else np.empty((0, 2))
+
+
+
 class RoiVerifierApp:
     def __init__(self, root, project_path, filtered_mask_path, channel_file_paths, output_file_path,
                  channel_configs=None, on_close_callback=None, val_channel=None, *,
@@ -1187,11 +1201,8 @@ class RoiVerifierApp:
 
         # Contour
         mask_z = self.filtered_mask[slice_zoom] == roi_label
-        contours = find_contours(np.pad(mask_z, 1), 0.5)
-        # NaNs separate disjoint outlines so every part of an edited mask is visible.
-        contour_z = np.concatenate([np.vstack((contour - 1, [np.nan, np.nan]))
-                                    for contour in contours]) if contours else np.empty((0, 2))
-        
+        contour_x, contour_y = _roi_contour_xy(mask_z, r1_z, c1_z).T
+
         # Additive Buffers
         h_z, w_z = (r2_z - r1_z), (c2_z - c1_z)
         h_c, w_c = (r2_c - r1_c), (c2_c - c1_c)
@@ -1224,21 +1235,21 @@ class RoiVerifierApp:
                 
                 # Plot 1x Colored
                 ax_col.imshow(img_z, cmap=cmap, norm=norm, extent=extent_zoom)
-                ax_col.plot(contour_z[:, 1] + c1_z, contour_z[:, 0] + r1_z, c='white', linewidth=1, linestyle=':')
+                ax_col.plot(contour_x, contour_y, c='white', linewidth=1, linestyle=':')
                 
                 ax_col.set_title(cfg['name'])
                 ax_col.axis('off')
                 
                 # Plot 1x Gray
                 ax_gray.imshow(img_z, cmap='gray', norm=norm, extent=extent_zoom)
-                ax_gray.plot(contour_z[:, 1] + c1_z, contour_z[:, 0] + r1_z, c='yellow', linewidth=1, linestyle=':')
+                ax_gray.plot(contour_x, contour_y, c='yellow', linewidth=1, linestyle=':')
                 
                 ax_gray.set_title(f"{cfg['name']} (Gray)")
                 ax_gray.axis('off')
                 
                 # Plot 2x Gray
                 ax_mid.imshow(img_m, cmap='gray', norm=norm, extent=extent_mid)
-                ax_mid.plot(contour_z[:, 1] + c1_z, contour_z[:, 0] + r1_z, c='yellow', linewidth=1.5)
+                ax_mid.plot(contour_x, contour_y, c='yellow', linewidth=1.5)
                 
                 ax_mid.set_title(f"{cfg['name']} (2x)")
                 ax_mid.axis('off')
@@ -1264,13 +1275,13 @@ class RoiVerifierApp:
 
         self.ax_merge.set_title("Merged View (Additive)")
         self.ax_merge.imshow(merged_zoom_rgb, extent=extent_zoom)
-        self.ax_merge.plot(contour_z[:, 1] + c1_z, contour_z[:, 0] + r1_z, c='yellow', linewidth=1.5)
+        self.ax_merge.plot(contour_x, contour_y, c='yellow', linewidth=1.5)
         self.ax_merge.set_xlim(c1_z, c2_z); self.ax_merge.set_ylim(r2_z, r1_z)
         self.ax_merge.axis('off')
 
         self.ax_context.set_title("Context View")
         self.ax_context.imshow(merged_ctx_rgb, extent=extent_ctx)
-        self.ax_context.plot(contour_z[:, 1] + c1_z, contour_z[:, 0] + r1_z, c='yellow', linewidth=2)
+        self.ax_context.plot(contour_x, contour_y, c='yellow', linewidth=2)
         self.ax_context.set_xlim(c1_c, c2_c); self.ax_context.set_ylim(r2_c, r1_c)
         self.ax_context.axis('off')
 

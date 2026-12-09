@@ -38,6 +38,7 @@ from pathlib import Path
 
 import numpy as np
 import tifffile
+from scipy.ndimage import find_objects
 from skimage.measure import label as connected_components
 
 if __package__:
@@ -59,26 +60,13 @@ else:
                                   prediction_baseline_path as _prediction_baseline_path)
     from sidecar_input import install_sidecar_controls
 
-# ── Display resolution cap ───────────────────────────────────────────────────
-# Large TIFFs freeze napari on the first brush stroke because it must upload
-# the entire array as a GPU texture.  We downsample the *display* layers to
-# at most DISPLAY_MAX pixels on the longest side.  The original mask is never
-# touched — additions are scaled back up before saving.
-DISPLAY_MAX = 2048
+# Keep confocal fields and mosaics up to this longest side at native resolution.
+# Larger fields use a fixed 2x overview. The brush always uses source pixels.
+DISPLAY_MAX = 4096
 
 
 def _display_scale(h: int, w: int) -> int:
-    """
-    Return the integer stride (1 = no downsampling, 2 = half, 4 = quarter…)
-    so that max(h/s, w/s) <= DISPLAY_MAX.
-    """
-    factor = max(h, w) / DISPLAY_MAX
-    if factor <= 1.0:
-        return 1
-    s = 1
-    while max(h // s, w // s) > DISPLAY_MAX:
-        s *= 2
-    return s
+    return 1 if max(h, w) <= DISPLAY_MAX else 2
 
 
 def _downsample(arr: np.ndarray, s: int) -> np.ndarray:
@@ -86,18 +74,6 @@ def _downsample(arr: np.ndarray, s: int) -> np.ndarray:
     if s == 1:
         return arr
     return arr[::s, ::s]
-
-
-def _upsample_additions(additions: np.ndarray, s: int,
-                        orig_h: int, orig_w: int) -> np.ndarray:
-    """
-    Scale additions back to full resolution using integer repeat, then trim
-    to the exact original size (in case orig dimensions aren't divisible by s).
-    """
-    if s == 1:
-        return additions
-    up = np.repeat(np.repeat(additions, s, axis=0), s, axis=1)
-    return up[:orig_h, :orig_w]
 
 
 # ── File-finding helpers ─────────────────────────────────────────────────────
@@ -214,7 +190,8 @@ def _read_color_background(path, shape, stride):
 # ── Core merge logic ─────────────────────────────────────────────────────────
 
 def _merge_additions(existing: np.ndarray, additions: np.ndarray,
-                     reserved_ids: set[int] | None = None
+                     reserved_ids: set[int] | None = None,
+                     removed_ids: set[int] | None = None,
                      ) -> tuple[np.ndarray, int, set[int]]:
     """
     Separate every disconnected painted blob into its own ROI.
@@ -227,38 +204,42 @@ def _merge_additions(existing: np.ndarray, additions: np.ndarray,
     Two cells painted in the SAME colour that are touching will be
     merged into one ROI (user should use a different colour in that case).
 
-    Each painted blob claims its FULL extent — including any pixels that
-    overlap an existing predicted ROI.  The manual ROI is therefore exactly
-    what the user drew (not "manual ROI minus predicted ROI").  Overlapped
-    predicted pixels are reassigned to the new manual ROI.
+    Remove explicitly erased objects first. Clip each colour to available
+    pixels before finding components, so a crossing stroke cannot join
+    two cells through an occupied region.
 
     Returns (new_mask, n_added, new_ids).
     """
-    label_values = np.unique(additions)
-    label_values = label_values[label_values > 0]   # ignore background
-    if len(label_values) == 0:
-        return existing, 0, set()
-
-    max_id   = max(int(existing.max()), max(reserved_ids or {0}))
-    new_mask = existing.copy()
-    new_ids  = set()
-    added    = 0
-
-    for lv in label_values:
-        # Binary mask for just this colour
-        single = (additions == lv).astype(np.uint8)
-        labeled, n = connected_components(single, return_num=True, connectivity=2)
-        for i in range(1, n + 1):
-            # Claim the entire painted blob, even where it overlaps an
-            # existing predicted ROI — the manual ROI takes precedence.
-            region = (labeled == i)
-            if region.sum() == 0:
-                continue
+    if additions.shape != existing.shape:
+        raise ValueError("Brush and existing mask must share one native pixel grid")
+    new_mask = existing
+    if removed_ids:
+        new_mask = existing.copy()
+        new_mask[np.isin(existing, list(removed_ids))] = 0
+    rows = np.flatnonzero(additions.any(axis=1))
+    if not len(rows):
+        return new_mask, 0, set()
+    cols = np.flatnonzero(additions[rows[0]:rows[-1]+1].any(axis=0))
+    box = np.s_[rows[0]:rows[-1]+1, cols[0]:cols[-1]+1]
+    painted = np.where(new_mask[box] == 0, additions[box], 0)
+    if not painted.any():
+        return new_mask, 0, set()
+    max_id = max(int(existing.max()), max(reserved_ids or {0}))
+    new_mask = new_mask.astype(np.uint32, copy=new_mask is existing)
+    destination = new_mask[box]
+    new_ids = set()
+    added = 0
+    for value in np.unique(painted):
+        if value == 0:
+            continue
+        components = connected_components(painted == value, connectivity=2)
+        for number, bounds in enumerate(find_objects(components), 1):
             nid = max_id + added + 1
-            new_mask[region] = nid
+            if nid > np.iinfo(np.uint32).max:
+                raise OverflowError("No unused object IDs remain in this TIFF")
+            destination[bounds][components[bounds] == number] = nid
             new_ids.add(nid)
             added += 1
-
     return new_mask, added, new_ids
 
 
@@ -443,9 +424,6 @@ class RoiEditorApp:
         self._orig_h    = 0           # full-res height
         self._orig_w    = 0           # full-res width
 
-        self._first_paint = True    # used to print one-time debug on first stroke
-        self._prewarmed   = False   # True once the Metal shader has been compiled
-
         # napari layer handles
         self.viewer    = None
         self._raw_lyr  = None
@@ -453,7 +431,7 @@ class RoiEditorApp:
         self._add_lyr  = None
         self._erase_lyr = None
         self._base_display_mask = None
-        self._prediction_display_mask = None
+        self._erase_ids = set()
 
         # Qt widgets (set in _build_dock)
         self._prog_lbl   = None
@@ -464,6 +442,8 @@ class RoiEditorApp:
         self._finish_btn = None
         self._colour_btns: dict = {}  # label_value → QPushButton
         self._add_btn = None
+        self._autofill_enclosed = True
+        self._autofill_box = None
         self._erase_btn = None
         self._sidecar_controls = None
 
@@ -471,7 +451,6 @@ class RoiEditorApp:
 
     def run(self) -> None:
         import napari
-        from qtpy.QtCore import QTimer
         title = "CellMatchR — ROI Editor  [TEST MODE]" if self.test_mode \
                 else "CellMatchR — ROI Editor"
         print("[roi_editor] Creating napari viewer...")
@@ -483,10 +462,6 @@ class RoiEditorApp:
         self.viewer.window.add_dock_widget(
             self._build_dock(), name="Navigation", area="right"
         )
-        # Pre-warm the Metal/OpenGL renderer so the first brush stroke
-        # doesn't trigger a ~30s shader compilation freeze.
-        # We paint one pixel, force a render, then clear it — this
-        # runs 800 ms after the window opens so it's fully visible first.
         self._setup_right_click_pan()
         try:
             self._sidecar_controls = install_sidecar_controls(
@@ -494,93 +469,7 @@ class RoiEditorApp:
             )
         except (ImportError, AttributeError, TypeError, RuntimeError) as exc:
             print(f"[roi_editor] Sidecar controls unavailable: {exc}")
-        print("[roi_editor] Window ready — pre-warming renderer in background...")
-        QTimer.singleShot(800, self._prewarm_renderer)
         napari.run()
-
-    def _prewarm_renderer(self) -> None:
-        """
-        Paint a single invisible pixel and force a Qt render cycle so that
-        macOS/Metal compiles the Labels-layer shader NOW (at load time) rather
-        than on the first real brush stroke, which would freeze the UI for ~30s.
-        """
-        from qtpy.QtWidgets import QApplication
-        if self._add_lyr is None:
-            return
-        if self._add_lyr.data.max() != 0:
-            # User has already painted — shader is warm and we must not clobber
-            # their ROIs.  Just mark as warmed.
-            self._prewarmed = True
-            return
-        print("[roi_editor] Pre-warming renderer (Metal shader compile)...")
-        self.viewer.status = "Initializing renderer — please wait a moment…"
-        h, w = self._add_lyr.data.shape[:2]
-        # Paint one pixel at the centre
-        tmp = np.zeros((h, w), dtype=np.int32)
-        tmp[h // 2, w // 2] = 1
-        self._add_lyr.data = tmp
-        # Process all pending Qt events — this triggers the actual GPU draw call
-        QApplication.processEvents()
-        # Clear immediately
-        self._add_lyr.data = np.zeros((h, w), dtype=np.int32)
-        QApplication.processEvents()
-        self.viewer.status = "Ready — select 'Add ROIs here' layer and press P to paint"
-        self._prewarmed = True
-        print("[roi_editor] Renderer ready. You can now paint without delay.")
-
-    def _on_first_paint(self, event=None) -> None:
-        """Fires on the first data change to the additions layer (i.e. first stroke)."""
-        if self._first_paint:
-            self._first_paint = False
-            print("[roi_editor] First brush stroke received — rendering...")
-
-    def _on_layer_selection_changed(self, event=None) -> None:
-        """
-        Re-prewarm when the user switches back to the add layer — but only if
-        the renderer was never warmed this session AND the layer is still empty.
-
-        The previous version re-warmed on EVERY selection change, which (a) wiped
-        any ROIs the user had already painted whenever they clicked the Raw Image
-        layer to adjust gamma/contrast and clicked back, and (b) flooded the Qt
-        event loop with full-frame redraws, making the brush cursor lag after a
-        dozen slices.  The Metal shader only needs compiling once per session, so
-        a single warm is sufficient.
-        """
-        self._sync_tool_buttons()
-        if self._add_lyr is None:
-            return
-        if getattr(self, "_prewarmed", False):
-            return
-        if self._add_lyr.data.max() != 0:
-            return  # already has painted content → shader warm, never clobber
-        if self._add_lyr in self.viewer.layers.selection:
-            from qtpy.QtCore import QTimer
-            # Short delay so the layer-switch animation completes first
-            QTimer.singleShot(200, self._prewarm_renderer_silent)
-
-    def _prewarm_renderer_silent(self) -> None:
-        """
-        Same as _prewarm_renderer but without status-bar noise — for re-selections.
-
-        Guards against clobbering painted ROIs and against repeated churn: it is
-        a no-op once the renderer has been warmed or if the user has painted.
-        """
-        from qtpy.QtWidgets import QApplication
-        if self._add_lyr is None:
-            return
-        if getattr(self, "_prewarmed", False):
-            return
-        if self._add_lyr.data.max() != 0:
-            return  # never clobber the user's painted ROIs
-        h, w = self._add_lyr.data.shape[:2]
-        tmp = np.zeros((h, w), dtype=np.int32)
-        tmp[h // 2, w // 2] = 1
-        self._add_lyr.data = tmp
-        QApplication.processEvents()
-        self._add_lyr.data = np.zeros((h, w), dtype=np.int32)
-        QApplication.processEvents()
-        self._prewarmed = True
-        print("[roi_editor] Renderer re-warmed.")
 
     def _setup_right_click_pan(self) -> None:
         """
@@ -614,7 +503,7 @@ class RoiEditorApp:
 
     def _build_dock(self):
         from qtpy.QtWidgets import (
-            QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFrame,
+            QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFrame, QCheckBox,
         )
         from qtpy.QtCore import Qt
         from qtpy.QtGui import QFont
@@ -665,13 +554,22 @@ class RoiEditorApp:
         self._add_btn.clicked.connect(self._select_add_brush)
         lay.addWidget(self._add_btn)
 
+        self._autofill_box = QCheckBox("Autofill in enclosed shape")
+        self._autofill_box.setChecked(self._autofill_enclosed)
+        self._autofill_box.setToolTip(
+            "Release the brush after closing an outline to fill it. Open gaps stay open. "
+            "Ctrl+Z undoes the stroke and its fill together."
+        )
+        self._autofill_box.toggled.connect(self._set_autofill_enclosed)
+        lay.addWidget(self._autofill_box)
+
         self._erase_btn = QPushButton(
-            "−  REMOVE PREDICTED OBJECTS\nClick here, then brush any part of one")
+            "−  REMOVE SAVED OBJECTS\nClick here, then brush any part of one")
         self._erase_btn.setCheckable(True)
         self._erase_btn.setMinimumHeight(68)
         self._erase_btn.setToolTip(
-            "Switches to the separate removal layer. A touched prediction is "
-            "recorded as ARTIFACT and the whole object is removed on Save.")
+            "Touch an existing manual or predicted ROI to remove the whole object. "
+            "You can redraw in its place before saving.")
         self._erase_btn.setStyleSheet(
             "QPushButton { background:#9b3546; color:white; font-size:12px; "
             "font-weight:bold; padding:10px; border-radius:5px; }"
@@ -681,29 +579,11 @@ class RoiEditorApp:
         lay.addWidget(self._erase_btn)
 
         tool_hint = QLabel(
-            "The red removal brush targets predictions, even if you touch "
+            "The removal brush hides a whole saved ROI as soon as you touch "
             "one pixel. Napari's eraser on the Add layer only edits your new drawing.")
         tool_hint.setWordWrap(True)
         tool_hint.setStyleSheet("font-size:10px; color:#aaaaaa;")
         lay.addWidget(tool_hint)
-
-        # ── First-stroke warning ──
-        freeze_warn = QLabel(
-            "⏳  FIRST STROKE MAY FREEZE\n"
-            "      FOR UP TO 30 SECONDS\n"
-            "macOS compiles the GPU renderer\n"
-            "on first use and after switching\n"
-            "layers. Auto re-warms on switch-back.\n"
-            "Just wait — it will unfreeze."
-        )
-        freeze_warn.setAlignment(Qt.AlignCenter)
-        freeze_warn.setWordWrap(True)
-        freeze_warn.setStyleSheet(
-            "background:#3a3000; color:#f9e2af; font-size:11px;"
-            " font-weight:bold; padding:8px; border-radius:5px;"
-            " border: 1px solid #f9e2af;"
-        )
-        lay.addWidget(freeze_warn)
 
         lay.addWidget(self._hr())
 
@@ -721,7 +601,7 @@ class RoiEditorApp:
             "   • Same colour + not touching → separate ROIs ✓<br>"
             "   • <b>Touching cells → use different colours</b><br>"
             "4. <b>Right-click drag</b> to pan the view<br>"
-            "5. To reject a prediction, click <b>REMOVE PREDICTED OBJECTS</b> "
+            "5. To remove a saved ROI, click <b>REMOVE SAVED OBJECTS</b> "
             "and paint any part of it<br>"
             "6. Press <b>Ctrl+Z</b> to undo a brush stroke before saving<br>"
             "7. Press Save when done<br><br>"
@@ -846,7 +726,13 @@ class RoiEditorApp:
                 except (OSError, ValueError, TypeError, ImportError, RuntimeError) as exc:
                     print(f"[roi_editor] Could not read original brightfield color: {exc}")
             print("[roi_editor] Using the grayscale channel for display.")
-        gray = _downsample(read_tiff(sample["raw"]), self._scale)
+        try:
+            raw = tifffile.memmap(filesystem_path(sample["raw"]), mode="r")
+        except ValueError:
+            raw = read_tiff(sample["raw"])
+        if raw.shape != shape:
+            raise ValueError("Image and mask dimensions differ; cannot align this brush")
+        gray = _downsample(raw, self._scale)
         return np.ascontiguousarray(gray, dtype=np.float32), False
 
     def _show_background(self, image, rgb):
@@ -879,9 +765,12 @@ class RoiEditorApp:
         print(f"[roi_editor] Loading sample {idx + 1}/{len(self.samples)}: {s['name']}")
 
         print(f"[roi_editor]   Reading mask...")
-        msk = read_tiff(s["mask"]).astype(np.int32, copy=False)
-        n_rois = len(np.unique(msk)) - 1
-        print(f"[roi_editor]   Mask has {n_rois} existing ROIs")
+        mask_stamp = self._mask_stamp(s["mask"])
+        msk = read_tiff(s["mask"])
+        if msk.ndim != 2 or msk.dtype.kind not in "uib" or (
+            msk.dtype.kind == "i" and msk.min() < 0
+        ) or (msk.itemsize > 4 and msk.max() > np.iinfo(np.uint32).max):
+            raise ValueError("Bulk Review requires a 2-D nonnegative integer instance mask fitting uint32")
 
         # ── Compute display scale for this sample ────────────────────
         h, w = msk.shape[:2]
@@ -910,9 +799,10 @@ class RoiEditorApp:
             # RGBA keeps the selected region visible without obscuring the image.
             overlay = np.zeros((*region.shape, 4), dtype=np.uint8)
             overlay[region] = (56, 228, 237, 255)
+        self._active_mask = msk
         self._base_display_mask = msk_d.copy()
-        predicted = _model_prediction_mask(s["mask"], self.channel, msk)
-        self._prediction_display_mask = _downsample(predicted, self._scale)
+        self._erase_ids = set()
+        self._loaded_mask_stamp = mask_stamp
 
         if self._scale > 1:
             print(f"[roi_editor]   {w}×{h} → display at "
@@ -921,57 +811,44 @@ class RoiEditorApp:
             print(f"[roi_editor]   Full resolution ({w}×{h}), no downsampling needed")
 
         self._show_background(raw_d, is_rgb)
-
+        self._raw_lyr.scale = (self._scale,) * 2
         if self._mask_lyr is None:
-            self._mask_lyr = self.viewer.add_labels(
-                msk_d, name="Existing ROIs", opacity=0.45,
-            )
+            if __package__:
+                from .native_brush import NativeBrushLabels
+            else:
+                from native_brush import NativeBrushLabels
+            self._mask_lyr = self.viewer.add_labels(msk_d, name="Existing ROIs", opacity=0.45)
             self._mask_lyr.editable = False
-            self._add_lyr = self.viewer.add_labels(
-                np.zeros_like(msk_d, dtype=np.int32),
+            self._add_lyr = NativeBrushLabels(
+                (h, w), np.int32, autofill_enclosed=self._autofill_enclosed,
                 name="Add ROIs here", opacity=0.75,
             )
-            # Pre-assign all three brush colours so napari never needs to
-            # recompute the LUT on a stroke (the main cause of freezes).
-            # Must be set as a property after creation, not as a kwarg.
+            self._erase_lyr = NativeBrushLabels((h,w), np.uint8, name="Erase whole objects", opacity=0)
+            for layer in (self._add_lyr, self._erase_lyr):
+                self.viewer.add_layer(layer)
+                layer.brush_size = self.DEFAULT_BRUSH_SIZE
+                layer.mode = "paint"
             self._add_lyr.color = {lv: name for lv, name, _, _ in BRUSH_COLOURS}
-            self._add_lyr.brush_size     = self.DEFAULT_BRUSH_SIZE
-            self._add_lyr.selected_label = 1
-            self._add_lyr.mode           = "paint"
-            self._erase_lyr = self.viewer.add_labels(
-                np.zeros_like(msk_d, dtype=np.uint8),
-                # Keep the editing layer and its undo history active. The
-                # disappearing cell itself is the preview of the removal.
-                name="Erase whole objects", opacity=0.0,
-            )
-            self._erase_lyr.color = {1: "red"}
-            self._erase_lyr.brush_size = self.DEFAULT_BRUSH_SIZE
-            self._erase_lyr.selected_label = 1
-            self._erase_lyr.mode = "paint"
-            self._erase_lyr.events.paint.connect(self._update_erasure_preview)
-            self._erase_lyr.events.data.connect(self._update_erasure_preview)
+            self._erase_lyr.color = {1:"red"}
+            self._erase_lyr.on_edit = self._update_erasure_preview
+            self._erase_lyr.events.history_replayed.connect(lambda event: self._update_erasure_preview())
             self._erase_lyr.bind_key("Control-Z", self._undo_eraser, overwrite=True)
+            self._erase_lyr.bind_key("Control-Y", self._redo_eraser, overwrite=True)
+            self._erase_lyr.bind_key("Control-Shift-Z", self._redo_eraser, overwrite=True)
             self._add_lyr.bind_key("Control-Z", self._undo_addition, overwrite=True)
-            self.viewer.layers.selection.active = self._add_lyr
-            # Hook for first-stroke debug output
-            self._add_lyr.events.data.connect(self._on_first_paint)
-            # Re-prewarm whenever the user switches back to this layer
-            # (switching away and back deactivates the Metal paint pipeline)
-            self.viewer.layers.selection.events.changed.connect(
-                self._on_layer_selection_changed
-            )
-            print("[roi_editor] Layers created — waiting for renderer pre-warm...")
+            self.viewer.layers.selection.events.changed.connect(self._sync_tool_buttons)
         else:
-            self._mask_lyr.data           = msk_d
-            self._add_lyr.data            = np.zeros_like(msk_d, dtype=np.int32)
-            self._erase_lyr.data          = np.zeros_like(msk_d, dtype=np.uint8)
-            self._add_lyr.selected_label  = 1
-            self._add_lyr.mode            = "paint"
-            self.viewer.layers.selection.active = self._add_lyr
-            self._sync_tool_buttons()
+            self._mask_lyr.data = msk_d
+            for layer in (self._add_lyr, self._erase_lyr):
+                layer.reset_canvas((h,w))
+        self._mask_lyr.scale = (self._scale,) * 2
+        self._add_lyr.existing_labels = msk
+        self._add_lyr.selected_label = 1
+        self._add_lyr.mode = "paint"
+        self.viewer.layers.selection.active = self._add_lyr
 
         if region is not None:
-            self._region_lyr = self.viewer.add_image(overlay, name="Drawn slide region", rgb=True)
+            self._region_lyr = self.viewer.add_image(overlay, name="Drawn slide region", rgb=True, scale=(self._scale,)*2)
             self.viewer.layers.selection.active = self._add_lyr
         self.viewer.reset_view()
 
@@ -981,7 +858,7 @@ class RoiEditorApp:
         if self._mask_lyr is not None:
             self._mask_lyr.visible = not self._mask_lyr.visible
 
-    def _sync_tool_buttons(self) -> None:
+    def _sync_tool_buttons(self, event=None) -> None:
         """Reflect the actual selected napari layer in the correction controls."""
         active = self.viewer.layers.selection.active if self.viewer is not None else None
         if self._add_btn is not None:
@@ -989,10 +866,15 @@ class RoiEditorApp:
         if self._erase_btn is not None:
             self._erase_btn.setChecked(active is self._erase_lyr)
 
+    def _set_autofill_enclosed(self, enabled: bool) -> None:
+        self._autofill_enclosed = enabled
+        if self._add_lyr is not None:
+            self._add_lyr.autofill_enclosed = enabled
+
     def _select_add_brush(self) -> None:
         label = self._add_lyr.selected_label if self._add_lyr is not None else 1
         self._set_brush_colour(label)
-        self._set_status("Paint missed cells in the Add layer. Choose a colour for touching cells.")
+        self._set_status("Paint on empty pixels. Use a different colour for each touching cell.")
 
     def _set_brush_colour(self, label: int) -> None:
         """Switch the active brush label and update button checked states."""
@@ -1013,8 +895,8 @@ class RoiEditorApp:
         for btn in self._colour_btns.values():
             btn.setChecked(False)
         self._sync_tool_buttons()
-        self._set_status("Paint any part of a prediction: the whole object will be removed "
-                         "and recorded as ARTIFACT on Save. Ctrl+Z undoes a stroke.")
+        self._set_status("Touch a saved ROI to remove it. You can redraw in the freed area. "
+                         "Ctrl+Z restores the last removal.")
 
     def _toggle_sidecar_tool(self) -> None:
         """Switch correction brushes only for a Sidecar Pencil double-tap."""
@@ -1025,27 +907,34 @@ class RoiEditorApp:
         else:
             self._select_eraser()
 
-    def _update_erasure_preview(self, event=None) -> None:
-        if self._erase_lyr is None or self._base_display_mask is None:
-            return
-        prediction_display = getattr(self, "_prediction_display_mask", None)
-        predicted = (prediction_display if prediction_display is not None
-                     else self._base_display_mask)
-        touched = {int(v) for v in np.unique(
-            predicted[self._erase_lyr.data > 0]) if v > 0}
-        preview = self._base_display_mask.copy()
-        if touched:
-            preview[np.isin(preview, list(touched))] = 0
-        self._mask_lyr.data = preview
-        if touched:
-            self._set_status(f"{len(touched)} whole predicted object(s) marked for removal. Ctrl+Z to undo.")
-        elif np.any(self._erase_lyr.data):
-            self._set_status("No model prediction touched. Use the Add layer eraser "
-                             "to reshape an unsaved new cell.")
+    @staticmethod
+    def _mask_stamp(path):
+        info = os.stat(filesystem_path(path))
+        return (info.st_size, info.st_mtime_ns, info.st_ino)
 
-    def _undo_eraser(self, layer=None) -> None:
+    def _update_erasure_preview(self, indices=None, value=None):
+        # Hit-test the exact saved label under the brush, including manual ROIs.
+        if indices is not None and np.isscalar(value) and value:
+            touched = self._active_mask[indices]
+            ids = self._erase_ids | {int(v) for v in np.unique(touched) if v}
+        else:
+            touched = self._active_mask[self._erase_lyr.native != 0]
+            ids = {int(v) for v in np.unique(touched) if v}
+        if ids == self._erase_ids:
+            return
+        self._erase_ids = ids
+        self._add_lyr.set_removed_ids(ids)
+        preview = self._base_display_mask
+        if ids:
+            preview = np.where(np.isin(preview, list(ids)), 0, preview)
+        self._mask_lyr.data = preview
+        self._set_status(f"{len(ids)} saved object(s) marked for removal. Ctrl+Z restores the last stroke.")
+
+    def _undo_eraser(self, layer=None):
         self._erase_lyr.undo()
-        self._update_erasure_preview()
+
+    def _redo_eraser(self, layer=None):
+        self._erase_lyr.redo()
 
     def _undo_addition(self, layer=None) -> None:
         self._add_lyr.undo()
@@ -1097,7 +986,7 @@ class RoiEditorApp:
         """
         if self.test_mode or self._add_lyr is None:
             return True
-        if self._add_lyr.data.max() == 0 and self._erase_lyr.data.max() == 0:
+        if not self._add_lyr.native.any() and not self._erase_lyr.native.any():
             return True   # nothing painted
         return self._save_current()
 
@@ -1158,6 +1047,17 @@ class RoiEditorApp:
         """Keep an ARTIFACT decision for each erased original prediction."""
         if not deleted_ids:
             return
+        # Removing an earlier manual annotation is a correction, not a model error.
+        manual_ids = _logged_editor_ids(os.path.dirname(s["mask"]), self.channel, "additions")
+        deleted_ids = deleted_ids - manual_ids
+        if not deleted_ids:
+            return
+        baseline = _prediction_baseline_path(s["mask"], self.channel)
+        if os.path.isfile(baseline):
+            original = read_tiff(baseline)
+            deleted_ids &= {int(v) for v in np.unique(original[np.isin(old_mask, list(deleted_ids))])}
+        if not deleted_ids:
+            return
         import datetime
         path = os.path.join(os.path.dirname(s["mask"]),
                             f"_manual_deletions_ch{self.channel}.tsv")
@@ -1172,31 +1072,24 @@ class RoiEditorApp:
                                  f"ARTIFACT\t{timestamp}\n")
 
     def _save_current(self) -> bool:
-        additions_display = self._add_lyr.data
-        erasures_display = self._erase_lyr.data
-        if additions_display.max() == 0 and erasures_display.max() == 0:
+        additions = self._add_lyr.native
+        if not additions.any() and not self._erase_ids:
             self._set_status("Nothing drawn — skipped.", colour="#aaaaaa")
             return True
-
         s = self.samples[self.idx]
-
-        # Scale additions back to full resolution before merging
-        additions = _upsample_additions(
-            additions_display, self._scale, self._orig_h, self._orig_w
-        )
-        erasures = _upsample_additions(
-            erasures_display, self._scale, self._orig_h, self._orig_w
-        )
-
-        # Edit the full-resolution active mask; a separate baseline keeps
-        # the model's prediction unchanged across correction rounds.
-        existing = read_tiff(s["mask"]).astype(np.int32)
-        predicted = _model_prediction_mask(s["mask"], self.channel, existing)
+        if self._mask_stamp(s["mask"]) != self._loaded_mask_stamp:
+            self._set_status("Mask changed on disk. Edits are still open; reload before merging.", colour="#f38ba8")
+            return False
+        existing = self._active_mask
+        if additions.shape != existing.shape or self._erase_lyr.native.shape != existing.shape:
+            raise ValueError("Brush and active mask must have identical native dimensions")
         reserved_ids = _previous_editor_ids(os.path.dirname(s["mask"]), self.channel)
-        new_mask, n_added, new_ids = _merge_additions(
-            existing, additions, reserved_ids)
-        new_mask, deleted_ids = _remove_touched_objects(
-            new_mask, predicted, erasures)
+        deleted_ids = self._erase_ids.copy()
+        try:
+            new_mask, n_added, new_ids = _merge_additions(existing, additions, reserved_ids, deleted_ids)
+        except (ValueError, OverflowError) as exc:
+            self._set_status(f"Could not merge brush strokes: {exc}", colour="#f38ba8")
+            return False
 
         if n_added == 0 and not deleted_ids:
             self._set_status(
@@ -1232,15 +1125,21 @@ class RoiEditorApp:
         if state["status"] == "pending" and not state["pending_ids"]:
             state = finalize_if_ready(os.path.dirname(s["mask"]), self.channel,
                                       s["mask"])
-        # Refresh display layers at display resolution
-        self._base_display_mask = _downsample(new_mask, self._scale).copy()
-        self._mask_lyr.data = self._base_display_mask
-        self._add_lyr.data  = np.zeros_like(self._mask_lyr.data, dtype=np.int32)
-        self._erase_lyr.data = np.zeros_like(self._mask_lyr.data, dtype=np.uint8)
+        self._loaded_mask_stamp = self._mask_stamp(s["mask"])
+        self._reset_after_save(new_mask)
         pending = len(state["pending_ids"])
         note = f" {pending} cell(s) need validation." if pending else ""
-        self._set_status(f"✓  {n_added} added, {n_deleted} false prediction(s) removed.{note}",
+        self._set_status(f"✓  {n_added} added, {n_deleted} saved object(s) removed.{note}",
                          colour="#a6e3a1")
+
+    def _reset_after_save(self, mask):
+        self._active_mask = mask
+        self._add_lyr.existing_labels = mask
+        self._erase_ids = set()
+        self._base_display_mask = _downsample(mask, self._scale).copy()
+        self._mask_lyr.data = self._base_display_mask
+        for layer in (self._add_lyr, self._erase_lyr):
+            layer.reset_canvas(mask.shape)
 
     def _test_save(self, s: dict, existing: np.ndarray,
                    new_mask: np.ndarray, new_ids: set[int], n_added: int,
@@ -1285,10 +1184,7 @@ class RoiEditorApp:
         print()
 
         # 4. Update viewer for visual confirmation (display res), disable save
-        self._base_display_mask = _downsample(new_mask, self._scale).copy()
-        self._mask_lyr.data = self._base_display_mask
-        self._add_lyr.data  = np.zeros_like(self._mask_lyr.data, dtype=np.int32)
-        self._erase_lyr.data = np.zeros_like(self._mask_lyr.data, dtype=np.uint8)
+        self._reset_after_save(new_mask)
 
         self._set_status(
             f"🧪 Test done: +{n_added}, -{n_deleted} ROI(s)\n"

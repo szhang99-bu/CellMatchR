@@ -681,12 +681,15 @@ errors can remain after a whole-image pass.
 For brightfield slides, the editor shows the original stain colors from the
 matching TIFF. The prediction masks and drawn ROI stay aligned with that
 image. If the color TIFF is unavailable or the source is grayscale, the
-editor uses the saved grayscale channel.
+editor uses the saved grayscale channel. Images up to 4,096 pixels on the
+longest side display at full resolution. Larger images use a 2× downsampled
+overview. Brush edits are always saved on the original image's pixel grid.
 
 | Task | Action |
 |---|---|
 | Add a missed cell | Click the large **ADD MISSED CELLS** button on the right and paint it. Each disconnected painted area becomes a separate object. For touching cells, use different label colors. |
-| Remove a false prediction | Click the large red **REMOVE PREDICTED OBJECTS** button on the right, then brush over any part of the prediction. The whole object disappears from the preview and is removed from the active mask when saved. |
+| Fill a closed outline | **Autofill in enclosed shape** is on by default. Close the loop and release to fill it. Open strokes stay open. Both the outline and the fill preserve occupied pixels. |
+| Remove or replace a saved cell | Click **REMOVE SAVED OBJECTS** and touch the ROI. The entire manual or predicted object immediately disappears. Switch back to **ADD MISSED CELLS** to redraw in the freed space before saving. |
 | Hide or show predicted ROIs | Press **H** to toggle the **Existing ROIs** layer. Your current brush marks stay visible. |
 | Undo a stroke | Press **Ctrl+Z** before saving. |
 | Paint or navigate | Press **P** for paint mode; right-drag to pan; use `[` and `]` to change brush size. |
@@ -699,13 +702,13 @@ only for Sidecar; normal Napari mouse controls remain available. **Test mode**
 in Step 4 processes one image and saves to a `DEBUG_` file so you can inspect
 the result before changing production masks. Napari's ordinary eraser on the
 **Add ROIs here** layer reshapes an unsaved addition; use the red removal
-button to reject an original model prediction. On the first normal save, the
+button for a saved ROI. On the first normal save, the
 editor keeps an untouched copy of the prediction beside the active mask.
 The active mask is updated so existing analysis and older app versions still
 read the corrected cells. Added objects are listed in
 `_manual_additions_chN.tsv`; removed model predictions are listed with reason
-`ARTIFACT` in `_manual_deletions_chN.tsv`. Those records let retraining tell
-missed cells from incorrect predictions. A project edited before this feature
+`ARTIFACT` in `_manual_deletions_chN.tsv`. Removing a manually added ROI does
+not count as an erased model prediction during retraining. A project edited before this feature
 cannot recover an original prediction that was already overwritten; its next
 edit preserves the mask as it exists then. Editing a mask after validation
 may flag only affected objects for revalidation; check the validation status

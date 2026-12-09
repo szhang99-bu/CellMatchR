@@ -90,6 +90,7 @@ class AddedROIReview:
         self.sample = None
         self.mask = None
         self.slide = None
+        self.image = None
         self.brush = None
         self.finished = False
 
@@ -160,11 +161,68 @@ class AddedROIReview:
         ))
         self.stamp = RoiEditorApp._mask_stamp(path)
 
+    def _show_image(self, pixels):
+        # Keeping the layer also keeps its contrast slider range, gamma and
+        # auto-contrast setting as the reviewer moves between native crops.
+        previous = self.image
+        for layer in tuple(self.viewer.layers):
+            if layer is not previous:
+                self.viewer.layers.remove(layer)
+        rgb = pixels.ndim == 3
+        if previous is not None and previous.rgb == rgb:
+            previous.data = pixels
+            return
+        # Some brightfield fields only have the split grayscale channel.
+        # Napari fixes RGB mode at construction, so transfer the display here.
+        settings = {}
+        if previous is not None:
+            settings = {key: getattr(previous, key) for key in (
+                "contrast_limits", "gamma", "opacity", "colormap", "blending", "interpolation2d",
+            )}
+            self.viewer.layers.remove(previous)
+        self.image = self.viewer.add_image(pixels, rgb=rgb, name="Original image", **settings)
+        if previous is not None:
+            self.image.contrast_limits_range = previous.contrast_limits_range
+
+    def _edit_current(self):
+        self.viewer.layers.selection.active = self.brush
+        self.brush.selected_label = 1
+        self.brush.mode = "paint"
+        self.viewer.window._qt_viewer.canvas.native.setFocus()
+        self.status.setText("Draw the replacement in cyan. Enter saves and goes to the next ROI.")
+
+    def _update_piece_warning(self, event=None):
+        count = self.brush.separate_filled_objects()
+        self.piece_warning.setVisible(count > 1)
+        return count
+
+    def _confirm_pieces(self, count):
+        from qtpy.QtWidgets import QMessageBox
+        roi_id, _ = self.entries[self.index]
+        dialog = QMessageBox(self.edit_button)
+        dialog.setIcon(QMessageBox.Warning)
+        dialog.setWindowTitle("Disconnected replacement")
+        dialog.setText(f"Save the {count} separately filled objects together as ROI {roi_id} and go to the next object?")
+        stay = dialog.addButton("Continue editing", QMessageBox.RejectRole)
+        save = dialog.addButton("Save as one ROI", QMessageBox.AcceptRole)
+        dialog.setDefaultButton(stay)
+        dialog.setEscapeButton(stay)
+        dialog.exec_()
+        return dialog.clickedButton() is save
+
+    def _save_and_next(self):
+        if self.finished:
+            return
+        count = self._update_piece_warning()
+        if count > 1 and not self._confirm_pieces(count):
+            return
+        self._advance(replace=self.brush.native.any())
+
     def _show_object(self):
         if __package__:
-            from .native_brush import NativeBrushLabels
+            from .native_brush import ReviewBrushLabels
         else:
-            from native_brush import NativeBrushLabels
+            from native_brush import ReviewBrushLabels
         from napari.utils.colormaps import DirectLabelColormap
 
         roi_id, region = self.entries[self.index]
@@ -180,8 +238,7 @@ class AddedROIReview:
         boundary = (outline & ~binary_erosion(outline, border_value=0)).astype(np.uint8)
         neighbors, touching = _neighbor_overlay(crop, outline)
         size = self.brush.brush_size if self.brush is not None else 3
-        self.viewer.layers.clear()
-        self.viewer.add_image(pixels, rgb=pixels.ndim == 3, name="Original image")
+        self._show_image(pixels)
         self.neighbor_guide = self.viewer.add_labels(
             neighbors, name="Other saved ROIs", opacity=1,
             colormap=DirectLabelColormap(color_dict={
@@ -197,14 +254,17 @@ class AddedROIReview:
         guide.editable = False
         guide.visible = self.show_outline.isChecked()
         self.guide = guide
-        self.brush = NativeBrushLabels(crop.shape, np.uint8, name="Replacement",
+        self.brush = ReviewBrushLabels(crop.shape, np.uint8, name="Replacement",
                                        autofill_enclosed=self.autofill.isChecked(), opacity=0.65)
         self.brush.existing_labels = neighbors
         self.viewer.add_layer(self.brush)
         self.brush.colormap = DirectLabelColormap(color_dict={0: "transparent", None: "cyan", 1: "cyan"})
         self.brush.brush_size = size
         self.brush.selected_label = 1
-        self.brush.mode = "paint"
+        self.brush.events.paint.connect(self._update_piece_warning)
+        self.brush.events.history_replayed.connect(self._update_piece_warning)
+        self.viewer.layers.selection.active = self.image
+        self.piece_warning.hide()
         self.viewer.reset_view()
         self.picker.blockSignals(True)
         if self.picker.property("sample") != self.sample["path"]:
@@ -216,7 +276,7 @@ class AddedROIReview:
         self.progress.setText(f"{self.sample['name']}\nROI {roi_id} · {self.index+1} of {len(self.entries)} additions in this image")
         self.touching.setText("Touching saved ROIs: " + ", ".join(map(str, touching)))
         self.touching.setVisible(bool(touching.size))
-        self.status.setText("Draw the replacement in cyan, or keep the original.")
+        self.status.setText("Adjust the image on the left. Enter keeps the original if the replacement is empty.")
 
     def _jump(self, index):
         if index == self.index or self.finished:
@@ -262,12 +322,16 @@ class AddedROIReview:
         self.progress.setText(message)
         self.touching.clear()
         self.status.clear()
+        self.piece_warning.hide()
+        self.edit_button.setEnabled(False)
         self.replace_button.setEnabled(False)
         self.keep_button.setEnabled(False)
         self.picker.setEnabled(False)
 
     def run(self):
         import napari
+        from qtpy.QtCore import Qt
+        from qtpy.QtGui import QKeySequence, QShortcut
         from qtpy.QtWidgets import QCheckBox, QComboBox, QLabel, QPushButton, QVBoxLayout, QWidget
         self.viewer = napari.Viewer(title="Bulk Review — Redraw manually added ROIs")
         self.source.viewer = self.viewer
@@ -282,6 +346,11 @@ class AddedROIReview:
         self.picker.setAccessibleName("Go to added ROI")
         self.picker.activated.connect(self._jump)
         layout.addWidget(self.picker)
+        self.edit_button = QPushButton("Edit the current object")
+        self.edit_button.setMinimumHeight(44)
+        self.edit_button.setStyleSheet("QPushButton { font-weight: bold; font-size: 14px; }")
+        self.edit_button.clicked.connect(self._edit_current)
+        layout.addWidget(self.edit_button)
         self.show_outline = QCheckBox("Show previous outline (orange)")
         self.show_outline.setChecked(True)
         self.show_outline.toggled.connect(lambda on: setattr(self.guide, "visible", on) if self.brush else None)
@@ -301,8 +370,16 @@ class AddedROIReview:
         self.status = QLabel()
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        self.replace_button = QPushButton("Save replacement and next")
-        self.replace_button.clicked.connect(lambda: self._advance(True))
+        self.piece_warning = QLabel(
+            "You have filled a separate second object. Have you finished reviewing the current object? "
+            "Undo the extra fill, or join the pieces if they belong to the same object."
+        )
+        self.piece_warning.setWordWrap(True)
+        self.piece_warning.setStyleSheet("color: #ffca65; font-weight: bold;")
+        self.piece_warning.hide()
+        layout.addWidget(self.piece_warning)
+        self.replace_button = QPushButton("Save and next (Enter)")
+        self.replace_button.clicked.connect(self._save_and_next)
         layout.addWidget(self.replace_button)
         self.keep_button = QPushButton("Keep original and next")
         self.keep_button.clicked.connect(lambda: self._advance(False))
@@ -312,6 +389,10 @@ class AddedROIReview:
         layout.addWidget(close)
         layout.addStretch()
         self.viewer.window.add_dock_widget(panel, name="Review added ROIs", area="right")
+        for key in (Qt.Key_Return, Qt.Key_Enter):
+            shortcut = QShortcut(QKeySequence(key), self.viewer.window._qt_window)
+            shortcut.setAutoRepeat(False)
+            shortcut.activated.connect(self._save_and_next)
         try:
             self._display_next()
             napari.run()

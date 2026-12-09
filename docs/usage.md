@@ -721,9 +721,15 @@ outline shows the old shape in a window of at least 512 × 512 native pixels whe
 the source image allows. Violet shading and borders show the pixels belonging
 to other saved objects. The sidebar lists the IDs touching the selected ROI.
 The brush and autofill protect violet areas even if you hide that overlay.
-Draw the replacement in cyan on the empty layer. **Autofill in enclosed shape** fills a closed stroke.
-**Save replacement and next** replaces the complete old shape under the same ROI
-ID and protects neighboring cells. **Keep original and next** skips that object.
+Each ROI opens with the original image selected. Adjust contrast or gamma on the
+left. The reviewer carries these display settings into subsequent ROIs and fields.
+Click **Edit the current object** on the right to draw a cyan replacement.
+**Autofill in enclosed shape** fills a closed stroke. Open and unfinished strokes can be drawn in several passes. If two separately
+filled objects remain disconnected, undo the extra fill, join the pieces, or confirm
+**Save as one ROI** to keep them under the same ID.
+Press **Enter** or click **Save and next** to save the replacement and advance.
+An empty replacement keeps the original. **Keep original and next** also lets
+you skip a replacement you drew.
 Closing discards the current unsaved drawing. Previously saved replacements are
 retained. Changed objects in a validated image return to Individual Review.
 The additions log and preserved prediction mask identify older additions.

@@ -330,3 +330,71 @@ class NativeBrushLabels(Labels):
         self.corner_pixels = np.array([[0, 0], np.subtract(pyramid[-1].shape, 1)])
         self.data = pyramid
         self.refresh()
+
+
+class _FillHistoryAtom(tuple):
+    """A normal napari paint atom plus the fill provenance changed by this edit."""
+
+
+class ReviewBrushLabels(NativeBrushLabels):
+    """Track completed fills in a redraw draft, independently of its saved paint."""
+
+    def __init__(self, shape, dtype, **kwargs):
+        super().__init__(shape, dtype, **kwargs)
+        self._fill_ids = np.zeros(shape, dtype=np.uint32)
+        self._fill_sequence = 0
+        self._current_fill = 0
+
+    def _record_fill(self, action, *args):
+        self._fill_sequence += 1
+        self._current_fill = self._fill_sequence
+        try:
+            return action(*args)
+        finally:
+            self._current_fill = 0
+
+    def _fill_enclosed(self, label):
+        # Only the actual interior write gets an ID. An unfinished arc never does.
+        self._record_fill(super()._fill_enclosed, label)
+
+    def fill(self, coord, new_label, refresh=True):
+        self._record_fill(super().fill, coord, new_label, refresh)
+
+    def _save_history(self, atom):
+        indices, _, value = atom
+        new_fill = self._current_fill if np.any(value) else 0
+        old_fills = self._fill_ids[indices]
+        if new_fill or old_fills.any():
+            atom = _FillHistoryAtom(atom)
+            atom.old_fills = old_fills
+            atom.new_fill = new_fill
+            self._fill_ids[indices] = new_fill
+        super()._save_history(atom)
+
+    def _load_history(self, before, after, undoing=True):
+        if before:
+            for atom in reversed(before[-1]):
+                if isinstance(atom, _FillHistoryAtom):
+                    self._fill_ids[atom[0]] = atom.old_fills if undoing else atom.new_fill
+        super()._load_history(before, after, undoing)
+
+    def separate_filled_objects(self):
+        """Count filled objects, joining pieces of one fill split by a protected ROI."""
+        from scipy.ndimage import label
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+
+        marked = self._fill_ids != 0
+        fills, fill_index = np.unique(self._fill_ids[marked], return_inverse=True)
+        if fills.size < 2:
+            return fills.size
+        islands, _ = label(self.native, structure=np.ones((3, 3), dtype=bool))
+        pieces, piece_index = np.unique(islands[marked], return_inverse=True)
+        if pieces.size == 1:
+            return 1
+        # A fill can span a protected cell, and a drawn bridge can join fills.
+        # Both express one intended object. Open strokes alone have no fill ID.
+        n = fills.size + pieces.size
+        graph = coo_matrix((np.ones(fill_index.size, dtype=bool),
+                            (fill_index.ravel(), fills.size + piece_index.ravel())), shape=(n, n))
+        return connected_components(graph, directed=False, return_labels=False)

@@ -2,6 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import tifffile
@@ -85,6 +86,41 @@ class ManualRedrawTests(unittest.TestCase):
         self.assertEqual(self.deletions.read_bytes(), log)
         self.assertEqual(self.baseline.read_bytes(), original_baseline)
         self.assertEqual(get_change_state(str(self.field),0,str(self.path))["pending_ids"],[7])
+
+    def test_save_and_next_keeps_empty_and_confirms_separate_native_pieces(self):
+        review = self.review
+        review._next_field()
+        roi_id, region = review.entries[0]
+        native = np.zeros(self.mask[region].shape, dtype=np.uint8)
+        review.brush = Mock(native=native)
+        review.brush.separate_filled_objects.return_value = 0
+        review.piece_warning = Mock()
+        review._display_next = Mock()
+        review._confirm_pieces = Mock(return_value=False)
+
+        initial = self.path.read_bytes()
+        review._save_and_next()
+        self.assertEqual(review.index, 1)
+        self.assertEqual(self.path.read_bytes(), initial)
+        review.index = 0
+        native[51, 51] = native[52, 52] = 1
+        self.assertEqual(review._update_piece_warning(), 0)  # unfinished strokes
+        review.piece_warning.setVisible.assert_called_with(False)
+        native[70, 61] = 1
+        review.brush.separate_filled_objects.return_value = 2
+        review._save_and_next()
+        review.piece_warning.setVisible.assert_called_with(True)
+        review._confirm_pieces.assert_called_once_with(2)
+        self.assertEqual(review.index, 0)
+        self.assertEqual(self.path.read_bytes(), initial)
+
+        review._confirm_pieces.return_value = True
+        review._save_and_next()
+        self.assertEqual(review.index, 1)
+        expected = self.mask.copy()
+        expected[expected == roi_id] = 0
+        expected[region][native != 0] = roi_id
+        np.testing.assert_array_equal(tifffile.imread(self.path), expected)
 
     def test_skip_empty_drawing_and_external_change(self):
         self.assertTrue(self.review._next_field())

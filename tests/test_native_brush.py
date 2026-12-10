@@ -16,6 +16,40 @@ from cellmatchr.roi_editor import RoiEditorApp, _display_scale, _merge_additions
 
 
 class NativeBrushTests(unittest.TestCase):
+    def test_review_pan_consumes_right_and_shift_left_gestures_only(self):
+        from qtpy.QtCore import QEvent, QObject, QPointF, Qt
+        from qtpy.QtGui import QMouseEvent
+
+        canvas = QObject()
+        viewer = SimpleNamespace(
+            window=SimpleNamespace(_qt_viewer=SimpleNamespace(canvas=SimpleNamespace(native=canvas))),
+            camera=SimpleNamespace(center=(0, 100, 200), zoom=2),
+        )
+        editor = RoiEditorApp.__new__(RoiEditorApp)
+        editor.viewer = viewer
+        editor._setup_canvas_pan()
+
+        def send(kind, x, y, button, buttons, mods):
+            event = QMouseEvent(kind, QPointF(x, y), button, buttons, mods)
+            return editor._canvas_pan_filter.eventFilter(canvas, event)
+
+        for button, mods in ((Qt.RightButton, Qt.NoModifier), (Qt.LeftButton, Qt.ShiftModifier)):
+            viewer.camera.center = (0, 100, 200)
+            self.assertTrue(send(QEvent.MouseButtonPress, 10, 15, button, button, mods))
+            self.assertTrue(send(QEvent.MouseMove, 22, 7, Qt.NoButton, button, mods))
+            self.assertEqual(viewer.camera.center, (0, 104, 194))
+            self.assertTrue(send(QEvent.MouseMove, 30, 11, Qt.NoButton, button, Qt.NoModifier))
+            self.assertTrue(send(QEvent.MouseButtonRelease, 30, 11, button, Qt.NoButton, Qt.NoModifier))
+            self.assertEqual(viewer.camera.center, (0, 102, 190))
+            self.assertEqual(viewer.camera.zoom, 2)
+            self.assertFalse(send(QEvent.MouseButtonPress, 2, 4, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+            self.assertFalse(send(QEvent.MouseMove, 5, 9, Qt.NoButton, Qt.LeftButton, Qt.ShiftModifier))
+            self.assertFalse(send(QEvent.MouseButtonRelease, 5, 9, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+
+        send(QEvent.MouseButtonPress, 10, 15, Qt.RightButton, Qt.RightButton, Qt.NoModifier)
+        editor._canvas_pan_filter.eventFilter(canvas, QEvent(QEvent.FocusOut))
+        self.assertFalse(send(QEvent.MouseButtonPress, 2, 4, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+
     def test_preview_downsamples_only_above_4096_on_either_axis(self):
         for h, w, stride in [
             (1024, 1024, 1), (1024, 4096, 1), (4096, 4096, 1),

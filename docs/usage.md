@@ -692,7 +692,7 @@ overview. Brush edits are always saved on the original image's pixel grid.
 | Remove or replace a saved cell | Click **REMOVE SAVED OBJECTS** and touch the ROI. The entire manual or predicted object immediately disappears. Switch back to **ADD MISSED CELLS** to redraw in the freed space before saving. |
 | Hide or show predicted ROIs | Press **H** to toggle the **Existing ROIs** layer. Your current brush marks stay visible. |
 | Undo a stroke | Press **Ctrl+Z** before saving. |
-| Paint or navigate | Press **P** for paint mode; right-drag to pan; use `[` and `]` to change brush size. |
+| Paint or navigate | Right-drag, or hold **Shift** and left-drag, to pan. Your next plain left-drag uses the same tool. Press **P** for paint mode and use `[` and `]` to change brush size. |
 | Save changes | Click **Save & Next** to move forward, **Skip** to leave the current image untouched, or **Previous** to go back. **Finish** becomes available on the last image. |
 
 On a Mac using an iPad as a Sidecar display, Apple Pencil draws or erases, one

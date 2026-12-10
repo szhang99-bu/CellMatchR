@@ -353,7 +353,7 @@ class AddedROIReview(RoiEditorApp):
         self._legend.setAccessibleName("Object color legend")
         self._legend.setWordWrap(True)
         layout.addWidget(self._legend)
-        note = QLabel("Draw over the blue outlines. Filled saved objects are protected.")
+        note = QLabel(f"Draw over the blue outlines. Filled saved objects are protected.\n{self.PAN_HINT}")
         note.setWordWrap(True)
         layout.addWidget(note)
         self._add_btn = QPushButton("Draw new objects")
@@ -409,7 +409,7 @@ class AddedROIReview(RoiEditorApp):
         self._load_sample(self.idx)
         dock = self.viewer.window.add_dock_widget(self._build_dock(), name="Rebuild added ROIs", area="right")
         self.viewer.window._qt_window.resizeDocks([dock], [285], Qt.Horizontal)
-        self._setup_right_click_pan()
+        self._setup_canvas_pan()
         for key in (Qt.Key_Return, Qt.Key_Enter):
             shortcut = QShortcut(QKeySequence(key), self.viewer.window._qt_window)
             shortcut.setAutoRepeat(False)

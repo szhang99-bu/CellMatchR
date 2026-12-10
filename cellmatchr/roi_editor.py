@@ -50,7 +50,7 @@ if __package__:
     from .slide_tiff import TiffSlide
     from .validation_state import (finalize_if_ready, repair_id_history, save_edited_mask,
                                    prediction_baseline_path as _prediction_baseline_path)
-    from .sidecar_input import install_sidecar_controls
+    from .sidecar_input import install_sidecar_controls, pan_viewer_camera
 else:
     from channel_checks import blocked_samples
     from config import load_project_config
@@ -59,7 +59,7 @@ else:
     from slide_tiff import TiffSlide
     from validation_state import (finalize_if_ready, repair_id_history, save_edited_mask,
                                   prediction_baseline_path as _prediction_baseline_path)
-    from sidecar_input import install_sidecar_controls
+    from sidecar_input import install_sidecar_controls, pan_viewer_camera
 
 # Keep confocal fields and mosaics up to this longest side at native resolution.
 # Larger fields use a fixed 2x overview. The brush always uses source pixels.
@@ -470,7 +470,7 @@ class RoiEditorApp:
         self.viewer.window.add_dock_widget(
             self._build_dock(), name="Navigation", area="right"
         )
-        self._setup_right_click_pan()
+        self._setup_canvas_pan()
         try:
             self._sidecar_controls = install_sidecar_controls(
                 self.viewer, self._toggle_sidecar_tool
@@ -479,33 +479,47 @@ class RoiEditorApp:
             print(f"[roi_editor] Sidecar controls unavailable: {exc}")
         napari.run()
 
-    def _setup_right_click_pan(self) -> None:
-        """
-        Bind right-click drag to pan the camera so users never need to leave
-        paint mode to navigate — left-click paints, right-click pans.
-        """
-        def _right_pan(viewer_arg, event):
-            if event.button != 2:   # 2 = right mouse button
-                return
-            prev = np.array(event.pos, dtype=float)
-            yield
-            while event.type == "mouse_move":
-                curr = np.array(event.pos, dtype=float)
-                # event.pos is (x_canvas, y_canvas): x right→positive, y down→positive
-                dx = float(curr[0] - prev[0])   # positive = dragged right
-                dy = float(curr[1] - prev[1])   # positive = dragged down
-                zoom = viewer_arg.camera.zoom
-                if zoom > 0:
-                    center = list(viewer_arg.camera.center)
-                    # Grab-and-drag: image follows mouse → camera center moves opposite
-                    center[-1] -= dx / zoom   # horizontal (col)
-                    center[-2] -= dy / zoom   # vertical   (row)
-                    viewer_arg.camera.center = tuple(center)
-                prev = curr
-                yield
+    PAN_HINT = "Right-drag to pan, or hold Shift and left-drag."
 
-        self.viewer.mouse_drag_callbacks.append(_right_pan)
-        print("[roi_editor] Right-click pan enabled.")
+    def _setup_canvas_pan(self) -> None:
+        from qtpy.QtCore import QEvent, QObject, Qt
+
+        viewer = self.viewer
+        canvas = viewer.window._qt_viewer.canvas.native
+
+        class CanvasPanFilter(QObject):
+            # Consume the whole gesture before napari's brush or camera receives
+            # its press. Releasing Shift early must never paint the tail of a pan.
+            button = Qt.NoButton
+
+            def eventFilter(self, watched, event):
+                kind = event.type()
+                if kind in (QEvent.FocusOut, QEvent.Hide, QEvent.UngrabMouse):
+                    self.button = Qt.NoButton
+                elif kind in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
+                    if self.button != Qt.NoButton:
+                        return True
+                    shift_drag = event.button() == Qt.LeftButton and event.modifiers() == Qt.ShiftModifier
+                    if event.button() == Qt.RightButton or shift_drag:
+                        self.button = event.button()
+                        self.previous = event.pos()
+                        return True
+                elif kind == QEvent.MouseMove and self.button != Qt.NoButton:
+                    if event.buttons() & self.button:
+                        current = event.pos()
+                        delta = current - self.previous
+                        self.previous = current
+                        pan_viewer_camera(viewer, delta.x(), delta.y(), flipped=True)
+                        return True
+                    self.button = Qt.NoButton
+                elif kind == QEvent.MouseButtonRelease and self.button != Qt.NoButton:
+                    if event.button() == self.button:
+                        self.button = Qt.NoButton
+                    return True
+                return False
+
+        self._canvas_pan_filter = CanvasPanFilter(canvas)
+        canvas.installEventFilter(self._canvas_pan_filter)
 
     # ── Dock widget ──────────────────────────────────────────────────────────
 
@@ -608,7 +622,7 @@ class RoiEditorApp:
             "3. <b>Left-click</b> to paint missed cells<br>"
             "   • Same colour + not touching → separate ROIs ✓<br>"
             "   • <b>Touching cells → use different colours</b><br>"
-            "4. <b>Right-click drag</b> to pan the view<br>"
+            f"4. <b>{self.PAN_HINT}</b><br>"
             "5. To remove a saved ROI, click <b>REMOVE SAVED OBJECTS</b> "
             "and paint any part of it<br>"
             "6. Press <b>Ctrl+Z</b> to undo a brush stroke before saving<br>"

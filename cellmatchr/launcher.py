@@ -798,6 +798,7 @@ class CellMatchrLauncher:
         self._val_ch_index: int = 0
         self._val_run_btn: tk.Button | None = None
         self._val_spin_job: str | None = None
+        self._repair_review_btn: tk.Button | None = None
         self._review_btn: tk.Button | None = None
         self._review_status: tk.Label | None = None
         self._review_test_mode: tk.BooleanVar | None = None
@@ -5064,7 +5065,7 @@ class CellMatchrLauncher:
 
         threading.Thread(target=_thread, daemon=True).start()
 
-    def _launch_roi_editor(self) -> None:
+    def _launch_roi_editor(self, *, redraw_added=False) -> None:
         """Open the whole-image editor for the selected channel."""
         if self._is_running("Review Segmented Images window"):
             if hasattr(self, "_review_status"):
@@ -5087,34 +5088,46 @@ class CellMatchrLauncher:
         seg_folder = os.path.join(proj, seg_sub)
 
         if not os.path.isdir(seg_folder):
+            if redraw_added:
+                messagebox.showinfo("No added objects to review",
+                                    "No segmentation output was found for this run. "
+                                    "Please complete Bulk Review and save your added objects first.",
+                                    parent=self.root)
             if hasattr(self, "_review_status"):
                 self._review_status.config(
                     text=f"⚠  Segmentation output not found: {seg_sub}", fg=RED)
+            return
+        if redraw_added and self._review_test_mode.get():
+            messagebox.showinfo("Bulk Review test mode",
+                                "Turn off test mode to review saved additions.", parent=self.root)
             return
         if not self._resolve_channel_inclusions(seg_folder):
             return
 
         channel = self._selected_validation_channel()
         if channel is None:
+            if redraw_added:
+                channel_options = self._detect_predicted_channels(fallback_to_config=False)
+                if channel_options:
+                    messagebox.showinfo("Choose a channel", "Choose the channel to review first.",
+                                        parent=self.root)
+                else:
+                    messagebox.showinfo("No added objects to review",
+                                        "No segmented channels were found in this run. "
+                                        "Please complete Bulk Review and save your added objects first.",
+                                        parent=self.root)
             return
 
-        if hasattr(self, "_review_btn"):
-            self._review_btn.config(state="disabled", text="  Opening…")
-        if hasattr(self, "_review_status"):
-            self._review_status.config(text="Launching napari…", fg=ACCENT)
+        button = self._repair_review_btn if redraw_added else self._review_btn
+        title = "Review added ROIs…" if redraw_added else "▶  Review Segmented Images"
+        button.config(state="disabled", text="Opening…")
+        self._review_status.config(
+            text="Checking saved additions…" if redraw_added else "Launching napari…", fg=ACCENT)
 
         def _restore():
-            if hasattr(self, "_review_btn"):
-                try:
-                    self._review_btn.config(state="normal",
-                                            text="▶  Review Segmented Images")
-                except tk.TclError:
-                    pass
-            if hasattr(self, "_review_status"):
-                try:
-                    self._review_status.config(text="✔  Editor opened.", fg=GREEN)
-                except tk.TclError:
-                    pass
+            if button.winfo_exists():
+                button.config(state="normal", text=title)
+                self._review_status.config(text="" if redraw_added else "✔  Editor opened.", fg=GREEN)
 
         try:
             cmd = [
@@ -5123,7 +5136,9 @@ class CellMatchrLauncher:
                 "--seg-folder", seg_folder,
                 "--channel",    str(channel),
             ]
-            if self._review_test_mode and self._review_test_mode.get():
+            if redraw_added:
+                cmd.append("--redraw-added")
+            elif self._review_test_mode and self._review_test_mode.get():
                 cmd.append("--test-mode")
             self._track_proc(subprocess.Popen(cmd), "Review Segmented Images window")
             self.root.after(4000, _restore)
@@ -5295,6 +5310,24 @@ class CellMatchrLauncher:
             variable=self._review_test_mode,
             bg=CARD, fg=MUTED, selectcolor=CARD, activebackground=CARD, font=FONT,
         ).pack(anchor="w", pady=(6, 0))
+
+        self._repair_review_btn = tk.Button(
+            bulk_card, text="Review added ROIs…", command=lambda: self._launch_roi_editor(redraw_added=True),
+            bg=ACTIVE, fg=FG, relief="flat", font=FONT, padx=10, pady=4,
+        )
+
+        def toggle_bulk_advanced():
+            if self._repair_review_btn.winfo_manager():
+                self._repair_review_btn.pack_forget()
+                advanced.config(text="Advanced settings ▸")
+            else:
+                self._repair_review_btn.pack(anchor="w", padx=12, pady=(4, 0))
+                advanced.config(text="Advanced settings ▾")
+
+        advanced = tk.Button(bulk_card, text="Advanced settings ▸", command=toggle_bulk_advanced,
+                             bg=CARD, fg=SECONDARY_FG, activebackground=ACTIVE,
+                             activeforeground=FG, relief="flat", font=FONT, padx=3)
+        advanced.pack(anchor="w", pady=(8, 0))
 
         individual_card = self._card(parent, "Individual Object Review")
         tk.Label(

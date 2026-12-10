@@ -32,7 +32,6 @@ import csv
 import os
 import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -285,7 +284,7 @@ def _logged_editor_ids(sample_dir: str, channel: int, kind: str) -> set[int]:
     path = os.path.join(sample_dir, f"_manual_{kind}_ch{channel}.tsv")
     if not os.path.isfile(path):
         return seen
-    with open(path, newline="", encoding="utf-8") as source:
+    with open(path, newline="", encoding="utf-8-sig") as source:
         for row in csv.DictReader(source, delimiter="\t"):
             try:
                 seen.add(int(row["label_id"]))
@@ -711,17 +710,6 @@ class RoiEditorApp:
             prev_btn.clicked.connect(self._prev)
             lay.addWidget(prev_btn)
 
-        if not self.test_mode:
-            advanced = QPushButton("Advanced settings ▸")
-            advanced.setCheckable(True)
-            review_added = QPushButton("Review added ROIs…")
-            review_added.setVisible(False)
-            advanced.toggled.connect(review_added.setVisible)
-            advanced.toggled.connect(lambda shown: advanced.setText("Advanced settings ▾" if shown else "Advanced settings ▸"))
-            review_added.clicked.connect(self._open_added_review)
-            lay.addWidget(advanced)
-            lay.addWidget(review_added)
-
         lay.addStretch()
 
         self._finish_btn = QPushButton("Finish  ✓")
@@ -886,19 +874,6 @@ class RoiEditorApp:
         self.viewer.reset_view()
 
     # ── Button callbacks ─────────────────────────────────────────────────────
-
-    def _open_added_review(self):
-        if self._add_lyr.native.any() or self._erase_ids:
-            self._set_status("Save your current edits before opening Review added ROIs.")
-            return
-        try:
-            subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
-                              "--seg-folder", str(self.seg_folder), "--channel", str(self.channel),
-                              "--redraw-added", "--start-field", self.samples[self.idx]["name"]])
-        except OSError as error:
-            self._set_status(f"Could not open redraw review: {error}")
-            return
-        self.viewer.close()
 
     def _toggle_prediction_visibility(self, _viewer=None) -> None:
         if self._mask_lyr is not None:
@@ -1293,24 +1268,23 @@ def main() -> None:
     if not os.path.isdir(args.seg_folder):
         sys.exit(f"ERROR: folder not found: {args.seg_folder}")
 
-    samples = _find_samples(args.seg_folder, args.channel)
-    if not samples:
-        sys.exit(
-            f"ERROR: no samples with raw + mask found in:\n"
-            f"  {args.seg_folder}  (channel {args.channel})"
-        )
-
-    mode_str = " [TEST MODE]" if args.test_mode else ""
-    print(f"[roi_editor{mode_str}] {len(samples)} samples — channel {args.channel}")
-
     if args.redraw_added:
         if __package__:
             from .manual_roi_review import AddedROIReview
         else:
             from manual_roi_review import AddedROIReview
         AddedROIReview(args.seg_folder, args.channel, args.start_field).run()
-    else:
-        RoiEditorApp(args.seg_folder, args.channel, test_mode=args.test_mode).run()
+        return
+
+    editor = RoiEditorApp(args.seg_folder, args.channel, test_mode=args.test_mode)
+    if not editor.samples:
+        sys.exit(
+            f"ERROR: no samples with raw + mask found in:\n"
+            f"  {args.seg_folder}  (channel {args.channel})"
+        )
+    mode_str = " [TEST MODE]" if args.test_mode else ""
+    print(f"[roi_editor{mode_str}] {len(editor.samples)} samples — channel {args.channel}")
+    editor.run()
 
 
 if __name__ == "__main__":

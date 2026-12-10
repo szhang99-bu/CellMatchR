@@ -64,6 +64,19 @@ def original_additions(sample, channel, mask):
     return _saved_objects(sample, channel, mask).guides
 
 
+def _has_original_additions(sample, channel):
+    # Untouched fields have neither source of provenance. Avoid opening their
+    # scanner TIFFs. For edited fields, verify IDs against the active mask.
+    log = Path(sample["path"], f"_manual_additions_ch{channel}.tsv")
+    baseline = Path(_prediction_baseline_path(sample["mask"], channel))
+    if not log.is_file() and not baseline.is_file():
+        return False
+    try:
+        return bool(original_additions(sample, channel, read_tiff(sample["mask"])))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Could not check saved additions in {sample['name']}: {exc}") from exc
+
+
 def _guide_outline(mask, guide):
     """One-pixel inner edges, including contacts between distinct manual labels."""
     edge = guide.copy()
@@ -140,7 +153,7 @@ class AddedROIReview(RoiEditorApp):
 
     def __init__(self, run, channel, start_field=None):
         super().__init__(run, channel)
-        self.idx = next((i for i, s in enumerate(self.samples) if s["name"] == start_field), 0)
+        self._start_field = start_field
         self._guide_layer = None
 
     def _load_sample(self, idx):
@@ -402,6 +415,25 @@ class AddedROIReview(RoiEditorApp):
         return panel
 
     def run(self):
+        from napari.qt import get_qapp
+        from qtpy.QtWidgets import QMessageBox
+        # This scan runs in the separate review process, before creating a canvas.
+        get_qapp()
+        try:
+            self.samples = [sample for sample in self.samples
+                            if _has_original_additions(sample, self.channel)]
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(None, "Could not check added objects", str(exc))
+            return
+        if not self.samples:
+            QMessageBox.information(
+                None, "No added objects to review",
+                f"No saved Bulk Review additions were found to redraw in this project "
+                f"({Path(self.seg_folder).name}, channel {self.channel}).\n\n"
+                "Please complete Bulk Review and save your added objects first.")
+            return
+        self.idx = next((i for i, s in enumerate(self.samples) if s["name"] == self._start_field), 0)
+
         import napari
         from qtpy.QtCore import Qt
         from qtpy.QtGui import QKeySequence, QShortcut

@@ -714,8 +714,10 @@ edit preserves the mask as it exists then. Editing a mask after validation
 may flag only affected objects for revalidation; check the validation status
 before analysis or retraining.
 
-To repair older additions, click **Review Segmented Images** to open Bulk Review.
-In its sidebar, expand **Advanced settings** and click **Review added ROIs…**.
+To repair older additions, go to **Step 4 → Review Segmentation** in the main launcher.
+In the **Bulk Review** section, expand **Advanced settings** and click **Review added ROIs…**.
+The repair window includes only images with saved original additions in the selected run and channel.
+If none are found, a message asks you to complete Bulk Review and save your added objects first.
 The repair window shows one whole image. All identifiable original manual
 additions have hollow blue outlines. A black-and-white line follows the shared edge
 where two original additions with different ROI IDs touch. Zoom in to see the

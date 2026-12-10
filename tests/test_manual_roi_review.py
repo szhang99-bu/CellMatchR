@@ -11,7 +11,7 @@ from zipfile import ZipFile
 import numpy as np
 import tifffile
 from cellmatchr.manual_roi_review import (AddedROIReview, _guide_outline, _manual_guide_levels, _overlay_preview,
-                                         _saved_objects, original_additions)
+                                         _saved_objects, _has_original_additions, original_additions)
 from cellmatchr.roi_editor import _find_mask, _previous_editor_ids, _prediction_baseline_path
 from cellmatchr.validation_state import get_change_state, save_review_decision, sidecar_path
 
@@ -38,6 +38,78 @@ class WholeImageRepairTests(unittest.TestCase):
         self.app._loaded_mask_stamp = self.app._mask_stamp(self.path)
         self.drawing = np.zeros_like(self.mask)
         self.app._add_lyr = Mock(native=self.drawing)
+
+    def test_launcher_routes_normal_test_and_repair_without_crossing_modes(self):
+        from cellmatchr.launcher import CellMatchrLauncher
+        launcher = Mock()
+        launcher._is_running.return_value = False
+        launcher.config = {"project_output_folder": str(self.run.parent)}
+        launcher._val_input_var.get.return_value = self.run.name
+        launcher._selected_validation_channel.return_value = 0
+        launcher._resolve_channel_inclusions.return_value = True
+        launcher._script.return_value = "roi_editor.py"
+        with patch("cellmatchr.launcher.subprocess.Popen") as spawn, \
+                patch("cellmatchr.launcher.messagebox.showinfo") as popup:
+            launcher._review_test_mode.get.return_value = False
+            CellMatchrLauncher._launch_roi_editor(launcher, redraw_added=True)
+            self.assertEqual(spawn.call_args.args[0][2:],
+                             ["--seg-folder", str(self.run), "--channel", "0", "--redraw-added"])
+            launcher._review_test_mode.get.return_value = True
+            CellMatchrLauncher._launch_roi_editor(launcher, redraw_added=True)
+            self.assertEqual(spawn.call_count, 1)
+            self.assertIn("test mode", popup.call_args.args[1])
+            CellMatchrLauncher._launch_roi_editor(launcher)
+            self.assertEqual(spawn.call_args.args[0][-1], "--test-mode")
+            launcher._is_running.return_value = True
+            CellMatchrLauncher._launch_roi_editor(launcher, redraw_added=True)
+            self.assertEqual(spawn.call_count, 2)
+
+    def test_repair_entry_requires_a_live_original_addition_in_this_channel(self):
+        sample = self.app.samples[0]
+        log = self.field / "_manual_additions_ch0.tsv"
+        log.unlink()
+        with patch("cellmatchr.manual_roi_review.read_tiff", side_effect=AssertionError("untouched field")):
+            self.assertFalse(_has_original_additions(sample, 0))
+        (self.field / "_manual_additions_ch1.tsv").write_text("label_id\n7\n")
+        self.assertFalse(_has_original_additions(sample, 0))
+        log.write_text("label_id\n99\n")  # stale log entry
+        self.assertFalse(_has_original_additions(sample, 0))
+        log.write_text("label_id\n7\n", encoding="utf-8-sig")
+        self.assertTrue(_has_original_additions(sample, 0))
+        with patch("cellmatchr.manual_roi_review.repair_id_history", return_value=({7}, set())):
+            self.assertFalse(_has_original_additions(sample, 0))
+        with patch("cellmatchr.manual_roi_review.repair_id_history", return_value=(set(), {7})):
+            self.assertFalse(_has_original_additions(sample, 0))
+        log.unlink()
+        baseline = _prediction_baseline_path(str(self.path), 0)
+        tifffile.imwrite(baseline, self.mask)
+        self.assertFalse(_has_original_additions(sample, 0))
+        older = self.mask.copy()
+        older[older == 7] = 0
+        tifffile.imwrite(baseline, older)
+        self.assertTrue(_has_original_additions(sample, 0))
+        (self.field / "_manual_deletions_ch0.tsv").write_text("label_id\n7\n")
+        self.assertFalse(_has_original_additions(sample, 0))
+
+    def test_no_additions_popup_without_opening_or_writing_a_mask(self):
+        (self.field / "_manual_additions_ch0.tsv").unlink()
+        before = self.path.read_bytes()
+        with patch("napari.qt.get_qapp"), patch("qtpy.QtWidgets.QMessageBox.information") as popup, \
+                patch("napari.Viewer") as viewer:
+            self.app.run()
+        viewer.assert_not_called()
+        self.assertIn("Please complete Bulk Review", popup.call_args.args[2])
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_unreadable_candidate_shows_error_instead_of_empty_project_popup(self):
+        with patch("napari.qt.get_qapp"), patch("napari.Viewer") as viewer, \
+                patch("qtpy.QtWidgets.QMessageBox.critical") as error, \
+                patch("qtpy.QtWidgets.QMessageBox.information") as empty, \
+                patch("cellmatchr.manual_roi_review.read_tiff", side_effect=OSError("bad TIFF")):
+            self.app.run()
+        self.assertIn(self.field.name, error.call_args.args[2])
+        empty.assert_not_called()
+        viewer.assert_not_called()
 
     def test_legend_identifies_only_surviving_predictions(self):
         sample = self.app.samples[0]

@@ -76,6 +76,44 @@ class LifConverterRoutingTests(unittest.TestCase):
                 self.assertEqual(file.series[0].axes, "YXS")
                 np.testing.assert_array_equal(file.asarray(), app.overview)
 
+    def test_ndpi_routes_the_tissue_scene_to_brightfield_roi_export(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        source = root / "brightfield.NDPI"
+        tissue = np.random.default_rng(1).integers(0, 256, (48, 64, 3), dtype=np.uint8)
+        # Use a BigTIFF header so this fixture can carry NDPI tags without
+        # encoding Hamamatsu's nonstandard classic TIFF offsets.
+        with tifffile.TiffWriter(source, bigtiff=True) as writer:
+            for pixels, magnification in (
+                (tissue, 40.0),
+                (tissue[:16, :20], -1.0),
+                (tissue[:8, :10, 0], -2.0),
+            ):
+                writer.write(pixels, metadata=None, extratags=[(65421, "d", 1, magnification, False)])
+
+        app = self.converter.VSINapariROIApp(str(source), str(root / "output"), brightfield=True)
+        with patch.object(tifffile.TiffFile, "is_ndpi", True, create=True):
+            app.open_slide()
+        self.addCleanup(app.slide.close)
+        self.assertEqual(app.total_scenes, 1)
+        app.load_scene(0)
+        np.testing.assert_array_equal(app.overview, tissue)
+        app.shapes = SimpleNamespace(data=[np.array([[8, 4], [8, 14], [17, 14], [17, 4]])])
+        app.roi_names = ["tissue"]
+        masks = app.save_all_roi_masks_to_disk()
+        self.assertTrue(Path(masks[0]["mask_path"]).is_file())
+        crops = app.export_all_rois_fullres()
+        np.testing.assert_array_equal(tifffile.imread(crops[0]["tiff_path"]), tissue[8:18, 4:15])
+
+    def test_slide_picker_lists_ndpi_in_default_and_dedicated_filters(self):
+        with patch.object(self.converter, "QFileDialog") as dialog:
+            dialog.return_value.exec_.return_value = False
+            self.converter.pick_vsi_file(".")
+        filters, = dialog.return_value.setNameFilter.call_args.args
+        self.assertIn("*.ndpi *.NDPI", filters.split(";;")[0])
+        self.assertIn("Hamamatsu NDPI (*.ndpi *.NDPI)", filters)
+
     def test_same_stem_scanner_sources_keep_earlier_exports_and_pair_new_masks(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

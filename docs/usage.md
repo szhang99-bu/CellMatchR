@@ -294,6 +294,7 @@ acquisition. CellMatchR checks its contents and skips a LIF in the wrong mode.
 | Olympus slide-scanner `.vsi` | **Slide scanner** | Draw and export named, full-resolution regions. Keep its companion folder beside the VSI. |
 | Stitched Leica slide-scanner `.lif` | **Slide scanner** | Draw and export regions; confocal LIFs are skipped here. |
 | Tiled Zeiss `.czi` | **Slide scanner** | Draw and export regions on the mosaic. Each scanned area opens as a scene. |
+| Hamamatsu `.ndpi` | **Slide scanner** | Draw and export regions on the whole-slide scan. |
 | Large TIFF or BigTIFF slide | **Slide scanner** | Draw and export regions, including from an already converted scan. |
 | Olympus `.oir` | Neither | Convert to TIFF in Fiji/ImageJ or another reader before using CellMatchR. |
 
@@ -356,15 +357,19 @@ You can also use TIFF files as direct input.
 1. Select **Slide scanner**, then **Laser fluorescence** or **Brightfield
    stain**.
 2. Click **Launch Slide Scanner Converter** and choose the VSI, stitched LIF,
-   tiled CZI, or TIFF slide. For CZI stacks, fluorescence uses a maximum-intensity
-   projection across Z and brightfield uses the first focal plane. Both use the
-   first time point.
+   tiled CZI, NDPI, or TIFF slide. For CZI stacks, fluorescence uses a
+   maximum-intensity projection across Z and brightfield uses the first focal
+   plane. Both use the first time point.
 3. Draw and name the regions you need. Save and export them as full-resolution
    TIFF crops and matching region masks.
 4. After closing the ROI editor, review the saved ROIs in the converter
    window. Choose **Select another image** to process another slide, or
    **Done — return to CellMatchR** to continue to Step 3. The exported TIFF
    folder is selected automatically.
+
+For a brightfield NDPI, select **Brightfield stain** to keep the original
+colour in the preview and exports. You can draw separate ROIs around multiple
+tissue sections on the same slide.
 
 The normal export location is `VSI_Converted_TIFF/` inside the project. If you
 convert the same or another scan later, inspect the output choice: existing
@@ -1290,7 +1295,8 @@ companion folder is beside the `.vsi` and has not been renamed or separated.
 
 **Do I need to crop a large scan first?** Use the Slide Scanner Converter to
 draw named regions. It exports full-resolution TIFFs and matching ROI masks.
-An existing TIFF/BigTIFF slide can go through the same region workflow.
+An existing TIFF/BigTIFF or Hamamatsu NDPI slide can go through the same region
+workflow.
 
 **Why are my Nissl cells treated as a single channel?** Brightfield RGB is
 combined into one cell signal, channel `0`, for prediction. The original

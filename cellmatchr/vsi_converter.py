@@ -23,12 +23,16 @@ try:
     from .file_paths import filesystem_path, is_appledouble_sidecar
     from .lif_classify import classify_lif_image
     from .sidecar_input import install_sidecar_controls
-    from .slide_tiff import TIFF_EXTENSIONS, TiffSlide, resize_overview as _resize_overview
+    from .slide_tiff import (
+        TIFF_EXTENSIONS, TIFF_SLIDE_EXTENSIONS, TiffSlide, resize_overview as _resize_overview,
+    )
 except ImportError:  # This file can also be launched directly as a script.
     from file_paths import filesystem_path, is_appledouble_sidecar
     from lif_classify import classify_lif_image
     from sidecar_input import install_sidecar_controls
-    from slide_tiff import TIFF_EXTENSIONS, TiffSlide, resize_overview as _resize_overview
+    from slide_tiff import (
+        TIFF_EXTENSIONS, TIFF_SLIDE_EXTENSIONS, TiffSlide, resize_overview as _resize_overview,
+    )
 
 from qtpy.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QPushButton, QMessageBox, QGroupBox,
@@ -649,7 +653,7 @@ class VSINapariROIApp:
         lower_path = self.vsi_path.lower()
         self.is_lif = lower_path.endswith(".lif")
         self.is_czi = lower_path.endswith(".czi")
-        self.is_tiff = lower_path.endswith(TIFF_EXTENSIONS)
+        self.is_tiff = lower_path.endswith(TIFF_SLIDE_EXTENSIONS)
         self.scene_id = START_SCENE_ID
         self.scene = None
         self.total_scenes = 0
@@ -715,7 +719,7 @@ class VSINapariROIApp:
             debug(f"Opening LIF with readlif: {self.vsi_path}")
             self.slide = _LifSlide(self.vsi_path)
         elif self.is_tiff:
-            debug(f"Opening TIFF: {self.vsi_path}")
+            debug(f"Opening TIFF-based slide: {self.vsi_path}")
             self.slide = TiffSlide(self.vsi_path)
         else:
             driver = "CZI" if self.is_czi else "VSI"
@@ -1807,7 +1811,7 @@ class SlidePickerDialog(QDialog):
                          else "Select a slide-scanner image for processing")
         heading.setStyleSheet("font-weight: bold; font-size: 17px;")
         layout.addWidget(heading)
-        layout.addWidget(QLabel("Choose a VSI, LIF, CZI, TIFF, or BigTIFF image."))
+        layout.addWidget(QLabel("Choose a VSI, LIF, CZI, NDPI, TIFF, or BigTIFF image."))
 
         saved = saved_roi_exports(output_dir)
         count = len(saved)
@@ -1840,12 +1844,13 @@ class SlidePickerDialog(QDialog):
 def pick_vsi_file(start_dir: str) -> str:
     debug(f"Opening slide-scanner image picker at: {start_dir}")
 
-    dlg = QFileDialog(None, "Select a slide-scanner image (VSI / LIF / TIFF)", start_dir)
+    dlg = QFileDialog(None, "Select a slide-scanner image", start_dir)
     dlg.setFileMode(QFileDialog.ExistingFile)
     tiffs = " ".join(f"*{ext} *{ext.upper()}" for ext in TIFF_EXTENSIONS)
-    dlg.setNameFilter(f"Slide-scanner images (*.vsi *.VSI *.lif *.LIF *.czi *.CZI {tiffs});;"
+    ndpi = "*.ndpi *.NDPI"
+    dlg.setNameFilter(f"Slide-scanner images (*.vsi *.VSI *.lif *.LIF *.czi *.CZI {ndpi} {tiffs});;"
                       "Olympus VSI (*.vsi *.VSI);;Leica LIF (*.lif *.LIF);;"
-                      f"Zeiss CZI (*.czi *.CZI);;TIFF / BigTIFF ({tiffs})")
+                      f"Zeiss CZI (*.czi *.CZI);;Hamamatsu NDPI ({ndpi});;TIFF / BigTIFF ({tiffs})")
     dlg.setOption(QFileDialog.DontUseNativeDialog, True)  # <- IMPORTANT on mac
     dlg.setModal(True)
 
@@ -2006,7 +2011,7 @@ def _apply_config(config_path: str) -> None:
 
 if __name__ == "__main__":
     import argparse
-    _parser = argparse.ArgumentParser(description="CellMatchR Slide Scanner Converter (VSI, LIF, TIFF)")
+    _parser = argparse.ArgumentParser(description="CellMatchR Slide Scanner Converter")
     _parser.add_argument(
         "--config",
         default=os.path.expanduser("~/.cellmatchr/config.json"),

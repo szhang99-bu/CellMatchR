@@ -14,6 +14,7 @@ else:
 
 
 TIFF_EXTENSIONS = (".tif", ".tiff", ".btf", ".bigtiff")
+TIFF_SLIDE_EXTENSIONS = (*TIFF_EXTENSIONS, ".ndpi")
 
 
 def resize_overview(image, height, width):
@@ -24,7 +25,7 @@ def resize_overview(image, height, width):
 
 
 class TiffSlide:
-    """Expose TIFF image series and unlabelled pages as slide scenes."""
+    """Expose TIFF and NDPI images as slide scenes."""
 
     def __init__(self, filename):
         self.path = Path(filesystem_path(filename))
@@ -32,6 +33,9 @@ class TiffSlide:
         try:
             self._scenes = []
             for index, series in enumerate(self._file.series):
+                # Hamamatsu SourceLens values -1 and -2 mark the macro and map.
+                if self._file.is_ndpi and series.keyframe.tags.valueof(65421) in (-1.0, -2.0):
+                    continue
                 axes = series.axes
                 if axes.count("Y") != 1 or axes.count("X") != 1:
                     continue

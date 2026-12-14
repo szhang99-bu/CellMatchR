@@ -2560,6 +2560,7 @@ class CellMatchrLauncher:
             (".lif", "Leica (slide scanner)", "tested",
              "a confocal .lif placed in this folder is detected automatically and skipped"),
             (".czi", "Zeiss tiled scan", "tested", None),
+            (".ndpi", "Hamamatsu slide scanner", "tested", None),
             (".tif / .tiff", "TIFF or BigTIFF slide", "tested",
              "draw regions on a large TIFF or a previously converted scan"),
         ]:
@@ -2588,7 +2589,7 @@ class CellMatchrLauncher:
                  bg=CARD, fg=MUTED, font=("Segoe UI", 9),
                  wraplength=700, justify="left").pack(anchor="w", pady=(4, 0))
 
-        vsi_card = self._card(self._vsi_section, "Slide Scanner Converter  (VSI · LIF · TIFF)")
+        vsi_card = self._card(self._vsi_section, "Slide Scanner Converter")
         tk.Label(vsi_card,
                  text="Draw one ROI per region on the slide scan and export each as a "
                       "full-resolution TIFF.\nOutput auto-saves to: Project folder / VSI_Converted_TIFF/",

@@ -9,6 +9,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # .../scripts
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"                     # project root
 cd "$ROOT_DIR"
 
+LAUNCH_TTY=""
+if [ "${1:-}" = "--close-launch-terminal" ] && [ "${TERM_PROGRAM:-}" = "Apple_Terminal" ]; then
+    LAUNCH_TTY="$(/usr/bin/tty 2>/dev/null)"
+    [[ "$LAUNCH_TTY" == /dev/tty* ]] || LAUNCH_TTY=""
+fi
+
 # ── Set CellMatchr icon on this file (runs silently every launch) ────────────
 ICON_PATH="$ROOT_DIR/CellMatchr_Logo.png"
 LAUNCHER_PATH="$SCRIPT_DIR/launch_cellmatchr.command"
@@ -79,4 +85,24 @@ if [ $EXIT_CODE -ne 0 ]; then
     echo ""
     echo "CellMatchr exited with error code $EXIT_CODE."
     read -p "Press Enter to close..."
+    exit "$EXIT_CODE"
+fi
+
+if [ -n "$LAUNCH_TTY" ]; then
+    MARKER="CellMatchR closed ($(/usr/bin/uuidgen))"
+    printf '\n%s\n' "$MARKER"
+    # Detach before asking Terminal to close the tab, so Terminal can see that
+    # its shell has finished and no cleanup process is using the tab.
+    "$PYTHON_BIN" - "$SCRIPT_DIR/close_launch_terminal.applescript" "$LAUNCH_TTY" "$MARKER" <<'PYTHON'
+import subprocess
+import sys
+
+subprocess.Popen(
+    ["/usr/bin/osascript", *sys.argv[1:]],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+PYTHON
 fi

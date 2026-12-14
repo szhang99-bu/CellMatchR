@@ -318,9 +318,11 @@ as RGB TIFFs, retaining the original colors for previews and compatible models.
 
 ## Step 1: Create or open a project
 
-1. Choose **New Project**, enter a name, and select a project output folder.
-2. Click **Create Project Folder**. CellMatchR creates
-   `cellmatchr_project.json` and output subfolders there.
+1. Choose **New Project**, enter a name, and select a folder path.
+2. Click **Create Project Folder**. By default, CellMatchR creates a folder
+   with the project name under that path. Uncheck **Create a new folder with
+   the project name** to use the selected path directly. The project file
+   and all output subfolders live there.
 3. For an existing project, choose **Open Existing Project** and select its
    `cellmatchr_project.json` file. Click **Load Project Settings** to enable
    **Next**. Confirm the restored input and selected run before processing.
@@ -767,10 +769,11 @@ an existing decision used Z, you can click the decision button or assign a new
 shortcut. Use notes and **Go Back** if you need to revise an earlier object.
 Decisions save as TSV files alongside the prediction files.
 
-To revisit uncertain cells, open **Review Individual Objects** and click
-**Review all MAYBE** in the sample chooser. It goes through previously saved
-MAYBE decisions across the selected segmentation run and channel. Use
-**Save & Next** to keep or change each label. The other decisions stay saved.
+To revisit uncertain cells, open **Review Individual Objects**. The sample
+chooser shows the saved MAYBE count by channel, with a dash for unreviewed
+images. Select an image and click **Review MAYBE** to review its uncertain
+cells, or choose **Review → Review all MAYBE across images…** to review a
+channel across the run. Use **Save & Next** to keep or change each label.
 
 For training, **YES**, **NO**, and **MAYBE** are cell labels and are targets by
 default. **ARTIFACT** marks an incorrect prediction. You can choose one or
@@ -784,75 +787,93 @@ and segmentation outputs are not changed by retraining.
 
 ## Step 5: Analyze results
 
-### Input
+### Images to analyze
 
-Choose the **Segmentation run**. Step 4 shares this selection, so check it
-after switching between models. For whole-image measurements on directly read
-images, leave the **ROI mask folder** blank. For measurements inside regions,
-use full-size `.tif` or `.tiff` masks or Fiji `.roi` files with matching image
-names. For converted slide scans, CellMatchR selects masks from the converter
-run that produced the crops by default.
+Choose a **Segmentation run**. This selection is shared with Step 4. The
+input card shows how many segmented images are available and how many have
+completed individual object review on every predicted channel. **All images**
+is the default. Choose **Fully reviewed images only** to exclude partial and
+unreviewed images. Analysis applies saved mask corrections and excludes
+objects marked **ARTIFACT** when using valid saved decisions.
 
-Open **ROI options** to set the **Cell inclusion rule**. `centroid` counts a
-cell whose center is inside the ROI. `any_pixel` counts a cell that touches
-the ROI. A TIFF with a matching name and pixel dimensions is used
-automatically. When dimensions differ or the filename match is ambiguous,
-CellMatchR shows the ROI over the image and explains the proposed alignment.
-Choose **Use this alignment**, **Use whole image**, or **Import another
-mask…**. **Review ROI mask alignment** lets you revisit a decision. Whole-image
-analysis leaves the ROI columns blank and keeps the whole-image measurements.
-An evaluated ROI records zero cells if none are present and zero matches if
-none meet the threshold in that region.
-Mean area and intensity are blank when there are no cells. With cells in the
-ROI and zero matches, colocalization is 0%. With no cells in the ROI, the
-percentage is blank.
+For a slide-scanner crop exported from a drawn ROI, measurements and IoU
+are restricted to that region by default. An object crossing the outline
+contributes only pixels inside the drawn region. CellMatchR uses the saved
+polygon when available and can align an older overview mask to the crop.
+If a drawn crop's ROI cannot be found, the report flags that image.
 
-A manual TIFF preview scales its entire canvas, including the background.
-A converter overview preview maps the ROI bounds onto its exported crop.
-Command-line analysis uses the whole image when a mismatched mask has no
-saved approval.
+**Import another CellMatchR project** lets you choose its project file and a
+segmentation run. The app copies the masks, original split channels, and
+review records into this project's `Analysis_Inputs` folder. The import is a
+snapshot and updates the image counts when it finishes.
 
-### Measurements
+**Import external Fiji or TIFF masks** opens a separate window for choosing
+original TIFF images, matching them by filename to object masks, and
+correcting those matches manually. Use a Fiji `.roi` or ROI ZIP, a labeled
+TIFF, or a binary TIFF. Binary foreground is split into connected objects.
+The mask and image must use the same pixel coordinates.
 
-Choose the **Channel to measure**. For colocalization, turn on **Compare with
-another channel (colocalization)**, choose a **Protein marker channel**, and
-set **Minimum overlap (IoU)** from `0` to `1`. The comparison uses two distinct
-segmented channels. Brightfield uses **Channel 0** and automatically runs as
-single-channel analysis.
+The same window has a **Tissue ROIs for the current run** tab. Tissue masks
+classify an existing object as inside the tissue region when its center lies
+inside the outline or when any pixel touches it. They also preserve the
+whole-image statistics. Use **Review filename matches** to resolve ambiguous
+names. If the filename match is ambiguous or the dimensions differ, review
+the overlay before using the alignment. You can use the whole image or
+choose a replacement mask. Older review decisions without channel
+assignments may also require confirmation before analysis.
 
-When a comparison finds no pairs at the selected threshold, Analysis shows
-**No IoU found** in the report and the Excel IoU result column. Match counts
-remain numeric, and the match CSV contains column headers with zero rows.
+### Selected outputs
 
-Open **Review status** to check progress for the channels you selected.
-Analysis reads the masks with any saved Bulk Review edits. It applies saved
-individual decisions from both complete and partial reviews, and skips
-decisions that need re-review. **ARTIFACT** removes a
-detection from the analysis. **YES** and **NO** are cell labels. An image with
-no individual decisions is measured from its active mask alone. Check the
-validation status in the output when comparing fully and partially reviewed
-images. An incomplete review from an older project may need confirmation if
-its decisions have no channel assignment and the image has multiple predicted
-channels.
+Choose an ROI source and the measurements. Intersections use pixels shared by
+all selected predicted channels. Unions use pixels present in any selected
+channel. Each connected region is measured separately. Single-channel ROIs
+retain their original object IDs.
 
-### Run Analysis
+The intensity channel can be any original split channel. For example,
+**Channel 1 ROI** with **Channel 4** measures Channel 4 values inside
+Channel 1 objects. **Add or update output** adds the selection to the
+full-width table. Double-click a row to edit it. **Use defaults** restores
+area and mean, minimum, and maximum intensity for each predicted channel
+measured on its own image.
 
-Open **Output options** to change the per-image analysis subfolder name or
-turn QC overlay images on or off. Click **Run Analysis** to write per-image
-object CSV tables and `combined_analysis_summary.xlsx`. The workbook includes
-counts, object size, intensity, and configured colocalization summaries. An
-image missing a selected channel is skipped and its summary row identifies the
-missing channel. The completion line reports how many images were analyzed,
-skipped for missing channels, and failed. The **Analysis log** stays visible
-below the run controls and shows progress and messages.
-`analysis_errors.log` in the analysis output folder has file-specific details.
+### IoU object-matching report
 
-Analysis measures the saved split channel TIFFs. New splits retain the source
-dtype and pixel values after any Z projection. Model and display adjustments
-leave the measurement pixels in their original units. RGB brightfield
-continues to use its derived grayscale brightness channel. If an older split
-lost negative, fractional, or high-range values, start a new segmentation run
-from the original TIFF and analyze that run.
+This section appears when at least two channels have predictions. Choose
+two predicted channels and a minimum IoU, then click **Add or update
+IoU pair**. Add other pairs to include them in the same run. IoU is shared
+pixels divided by union pixels. Within each pair of channels, objects match
+once, in order of highest qualifying IoU. Each pair reports total and matched
+ROI counts and the number of matched pairs. Select one or more original image
+channels and measurements such as mean, minimum, maximum, or area. Intensity
+is measured inside each matched object's own mask using the chosen channels.
+When no pairs meet a threshold, the report and workbook show **No IoU found**.
+
+### Reports and output locations
+
+Click **Run Analysis**. When the report is ready, follow the green arrow
+to **Open analysis report**. The report includes an overall summary first,
+followed by a composite of all available source
+channels in the first analyzed image and its statistics. The legend
+identifies the outlines of analyzed ROIs and the overlap outlines of
+accepted IoU pairs. When some
+outputs need channels an image lacks, the report records those outputs as
+unavailable and retains the outputs that can be calculated.
+
+- The Analysis folder includes `project_analysis_summary.xlsx` for project
+  totals and averages. The averages give each image equal weight.
+- `combined_analysis_summary.xlsx` has one row per image, with clickable
+  links to the sample folder, object table, and IoU matches where available.
+- **Individual-image analysis outputs are in the Segmentation folder** for
+  each input. Look inside the sample's analysis subfolder. Imported samples
+  have their own Segmentation folders inside `Analysis_Inputs`.
+- `analysis_report.html` shows the full workbook and output paths as text.
+  The Analysis log stays visible below the run controls. It and
+  `analysis_errors.log` describe skipped images and errors.
+
+Analysis measures original split pixel values after any Z projection. Model
+and display adjustments leave those values unchanged. RGB brightfield uses a
+derived grayscale brightness channel. If an older run truncated the source
+values, regenerate its splits by starting a new segmentation run.
 
 If results already exist for that run, CellMatchR asks **Replace analysis
 results?**. **No** cancels and preserves them. **Yes** backs up that run's
@@ -1012,7 +1033,7 @@ and are never relabeled ARTIFACT.
 | Preset | Epochs and learning rate | Training sample focus | Good first check |
 |---|---|---|---|
 | **High recall** | 20; `1e-5` | Repeat samples with human-added missed cells. | Fewer missed cells on the holdout. |
-| **Default training** | 20; `1e-5` | Use each ready corrected or verified sample once. | Compare with the starting model. |
+| **Default training** | 20; `1e-5` | Sample training tiles without extra weighting. | Compare with the starting model. |
 | **High precision** | 20; `1e-5` | Repeat samples with ARTIFACT or erased predictions. | Check that recall has not fallen. |
 | **Gentle follow-up** | 8; `3e-6` | No extra repetition. | Small, stable change from a saved model. |
 | **Recall follow-up** | 8; `3e-6` | Repeat missed-cell samples. | Better held-out recall. |
@@ -1039,14 +1060,27 @@ appropriate analysis filters.
 Open **Show advanced settings** only when you need to adjust the recipe.
 These values affect training, not the masks you have already reviewed.
 
+**Project training tiles** shows the active project's Step 3 tile height, width,
+and nominal overlap. A 256 px halo gives 512 px overlap between interior tiles.
+As in segmentation, the last tile aligns with the image edge and can overlap
+more. Training tiles the reviewed image exports after splitting off held-out data,
+including when you add images from other projects. Small exports or holdout regions
+keep their native pixels. StarDist pads tiles as needed for its network and
+Cellpose-SAM takes its fixed 256 × 256 network crops within the project tiles.
+The before/after report also uses the project tile geometry.
+
+**Limit training to the drawn slide ROI** is enabled by default. It blanks
+pixels outside the saved outline in training tiles and measures validation
+scores inside that outline. If a crop's ROI mask is missing, restore it or
+uncheck this option to train using the entire exported crop.
+
 | Setting | Meaning and practical effect |
 |---|---|
 | **Training epochs** | Number of passes through the training routine, from **1–500**. More epochs take longer and may help or overfit. The preset sets this first. A **Short trial** is a way to check the setup before committing to a longer run. |
 | **Preprocessing** | Image transformation used to prepare training inputs and recorded with the new model for later segmentation. Keep it consistent with the images and segmentation runs you intend to use. The initial value follows the current project's Step 3 preprocessing choice. See the mode table below. |
 | **Learning rate** | Size of each weight update. Larger values can change a model faster but may destabilize training; smaller values usually need more time. Enter a value greater than 0 and at most 1, such as `1e-5`. The preset fills this for Cellpose and Micro-SAM. A blank StarDist field uses that model's own default. |
-| **Batch size** | Number of image patches presented together for a training update. Leave blank for the backend default, or enter **1–64**. Larger batches may use more GPU or unified memory. Cellpose and Micro-SAM default to **1**; StarDist uses its pretrained configuration. |
-| **Patch size (px)** | Width and height of square training crops. Leave blank for the model default; otherwise enter **64–2048** in multiples of **16**. Smaller patches may fit in less memory but give less context. Cellpose uses a fixed **256-pixel** patch, so this control is hidden for Cellpose. Micro-SAM defaults to **256**; StarDist uses its pretrained configuration. This is a *training crop* and is different from the small patch reserved for validation. |
-| **Training sample focus** | `none` uses every training sample once. `missed_cells` repeats samples containing manually added target cells; `rejected_cells` repeats samples containing ARTIFACT or erased model predictions. Repetition applies only to training examples, never to held-out validation data. It can shift emphasis but does not guarantee a higher recall or precision. |
+| **Batch size** | Number of image patches presented together for a training update. Leave blank for **1**, or enter **1–64**. Larger batches may use more GPU or unified memory. |
+| **Training sample focus** | `none` samples tiles without extra weighting. `missed_cells` gives extra weight to tiles from samples containing manually added target cells. `rejected_cells` gives extra weight to tiles from samples with ARTIFACT or erased model predictions. This setting applies to training tiles. |
 | **Other starting model** / **Browse** | Select a compatible checkpoint outside the dropdown: a **file** for Cellpose or Micro-SAM, a **model folder** for StarDist. This becomes the starting weight source, not the output location. The dropdown is easier for built-in and previously saved models. |
 | **StarDist distance loss** | **Model default** keeps the selected model's distance loss. `mae` and `mse` are alternate losses for predicted object distances. This control appears only for StarDist; Cellpose and Micro-SAM use their built-in training losses. |
 | **Micro-SAM: keep image encoder frozen** | On by default. It trains the remaining trainable parts while keeping the image encoder weights fixed. Turning it off also updates the encoder, which can use more memory and may need more varied examples. This control appears only for Micro-SAM. |
@@ -1069,8 +1103,8 @@ before changing downstream object filters.
 
 Training is memory intensive. **At least 16 GB of GPU memory or unified Mac
 memory is recommended** for a practical retraining workflow; the exact need
-depends on model, image size, patch size, and batch size. Smaller machines may
-need smaller patches and batches, or a CPU run that takes much longer. Test a
+depends on the model, image size, project tile size, and batch size. Smaller machines may
+need smaller project tiles and batches, or a CPU run that takes much longer. Test a
 short run first rather than assuming a model will fit.
 
 | Backend | Native Windows training |
@@ -1361,7 +1395,7 @@ examples alone cannot establish generalization.
 | A folder failed during Large Batch Processing | Open `batch_report.json` to find the folder and check `batch.log` for the error. After correcting it, queue the affected folder for another batch. |
 | Analysis has blank or missing-channel rows | Verify both selected channels exist for each sample; see `analysis_errors.log`. |
 | Training cannot start | Include eligible corrected or verified masks, resolve outstanding decisions for any selected cell labels, choose a validation approach, and check that the starting model and backend dependencies are installed. A whole-image holdout needs two distinct image fields. The patch or in-sample choice can use one. |
-| Training runs out of memory | Reduce batch or patch size where supported, select a smaller model, or move training to a machine with more GPU/unified memory. |
+| Training runs out of memory | Reduce batch size or the tile size and halo in Step 3, select a smaller model, or move training to a machine with more GPU/unified memory. |
 
 For the macOS ZIP permission issue, run:
 

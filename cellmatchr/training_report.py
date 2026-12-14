@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .config import load_project_config, project_tile_geometry
 from .file_paths import read_tiff
 
 
@@ -68,7 +69,8 @@ def learning_curve(history: dict, destination: Path) -> None:
 
 
 def _predict_mask(raw: np.ndarray, backend: str, model_name: str,
-                  preprocess: str) -> np.ndarray:
+                  preprocess: str, *, tile_shape: tuple[int, int],
+                  halo: tuple[int, int]) -> np.ndarray:
     """Run the same backend preprocessing and tiled predictor as segmentation."""
     from . import segmentation as seg
     import torch
@@ -113,11 +115,9 @@ def _predict_mask(raw: np.ndarray, backend: str, model_name: str,
     try:
         for key, value in override.items():
             setattr(seg, key, value)
-        tile = (min(1024, raw.shape[0]), min(1024, raw.shape[1]))
-        halo = tuple(min(128, max(0, value // 4)) for value in tile)
         return seg.segment_by_tiling(
             predictor, segmenter, raw,
-            tile, halo, 2, cellpose_model=cellpose_model,
+            tile_shape, halo, 2, cellpose_model=cellpose_model,
             stardist_model=stardist_model, **kwargs)
     finally:
         for key, value in previous.items():
@@ -178,20 +178,35 @@ def build_report(project: Path, output: Path, result: dict,
                  validation_examples: list[dict], base_model: str,
                  preprocess: str) -> Path:
     """Write a project-local report and return its JSON path."""
+    from .retraining import training_roi_mask
+
     folder = project / "Training_Reports" / output.name
     folder.mkdir(parents=True, exist_ok=False)
     history = read_history(output, result["backend"])
     learning_curve(history, folder / "learning_curve.png")
+    tiling = result.get("training_tiling")
+    if tiling:
+        tile_shape, halo = tuple(tiling["tile_shape"]), tuple(tiling["halo"])
+    else:
+        tile_shape, halo = project_tile_geometry(load_project_config(str(project)) or {})
     records = []
     for index, example in enumerate(validation_examples):
         raw = read_tiff(example["raw"])
         labels = read_tiff(example["mask"])
+        roi, _ = training_roi_mask(example.get("training_roi_path"), labels.shape)
         if example.get("crop"):
             y0, y1, x0, x1 = example["crop"]
             raw, labels = raw[y0:y1, x0:x1], labels[y0:y1, x0:x1]
+            if roi is not None:
+                roi = roi[y0:y1, x0:x1]
         truth = np.where(np.isin(labels, example["accepted_ids"]), labels, 0)
-        original = _predict_mask(raw, result["backend"], base_model, preprocess)
-        trained = _predict_mask(raw, result["backend"], result["model_path"], preprocess)
+        original = _predict_mask(raw, result["backend"], base_model, preprocess,
+                                 tile_shape=tile_shape, halo=halo)
+        trained = _predict_mask(raw, result["backend"], result["model_path"], preprocess,
+                                tile_shape=tile_shape, halo=halo)
+        if roi is not None:
+            raw, truth, original, trained = (np.where(roi, image, 0)
+                                             for image in (raw, truth, original, trained))
         before = object_scores(original, truth)
         after = object_scores(trained, truth)
         validation_overlay(raw, truth, folder / f"image_{index+1}_reviewed.png")
@@ -199,13 +214,16 @@ def build_report(project: Path, output: Path, result: dict,
         validation_overlay(raw, trained, folder / f"image_{index+1}_after.png")
         records.append({"project": example["project"], "sample": example["sample"],
                         "review_level": example.get("review_level", "cell_labels"),
-                        "crop": example.get("crop"), "before": before, "after": after})
+                        "crop": example.get("crop"), "before": before, "after": after,
+                        "training_roi_alignment": example.get("training_roi_alignment", "")})
     report = {"model": result["name"], "backend": result["backend"],
               "model_path": result["model_path"], "validation_plan":
               result["validation_plan"], "history": history,
               "validation": records, "training_sources": result["training_sources"],
               "training_samples": result["training_samples"],
               "training_images": result.get("training_images", []),
+              "training_tiling": tiling,
+              "limit_training_to_roi": result.get("limit_training_to_roi"),
               "selected_cell_labels": result.get("selected_cell_labels", []),
               "excluded_keys": result["excluded_keys"], "epochs": result["epochs"],
               "unfinished_review": result.get("unfinished_review", []),

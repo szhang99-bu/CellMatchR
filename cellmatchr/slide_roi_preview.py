@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
@@ -15,6 +16,11 @@ else:
     from slide_signal import read_run_progress
 
 MASK_FOLDER = "DONOTDELETE-MASK_FOR_VSI"
+
+
+def is_drawn_slide_crop(sample):
+    """Identify a converter export that represents a named drawn region."""
+    return re.search(r"_slice\d+_roi\d+_FULLRES(?:_|$)", sample, re.IGNORECASE) is not None
 
 
 def slide_roi_for_sample(sample, *, run=None, source=None):
@@ -41,8 +47,8 @@ def slide_roi_for_sample(sample, *, run=None, source=None):
     return match
 
 
-def slide_outline(path, size):
-    """Rasterize the boundary in cropped-image coordinates for a preview."""
+def _crop_vertices(path, size):
+    """Map the saved polygon into the exact bounding crop used by the exporter."""
     import numpy as np
 
     mask_path = Path(path)
@@ -67,19 +73,51 @@ def slide_outline(path, size):
                         0, full_limit)
         end = np.clip(np.ceil(np.clip(np.ceil(vertices.max(axis=0)), 0, overview_limit) / scale),
                       0, full_limit)
-        display = (vertices / scale - start) * np.asarray(size) / (end - start + 1)
-        display = np.clip(display, 0, np.asarray(size) - 1)
-        outline = Image.new("1", size)
-        ImageDraw.Draw(outline).line([tuple(point) for point in display], fill=1, width=2)
-        return np.asarray(outline)
+        return (vertices / scale - start) * np.asarray(size) / (end - start + 1)
     except (OSError, ValueError, TypeError, IndexError, KeyError):
-        pass  # Early projects can have only the raster mask.
+        return None
+
+
+def slide_crop_mask(path, shape):
+    """Return the filled region in crop coordinates and its alignment method."""
+    import numpy as np
+    from skimage.draw import polygon
+
+    size = (shape[1], shape[0])
+    vertices = _crop_vertices(path, size)
+    if vertices is not None:
+        mask = np.zeros(shape, dtype=bool)
+        rr, cc = polygon(vertices[:, 1], vertices[:, 0], shape=shape)
+        mask[rr, cc] = True
+        return mask, "saved polygon"
+    mask = _cropped_overview_mask(path, size)
+    if mask is None:
+        raise ValueError("The saved slide ROI mask is empty.")
+    return np.asarray(mask) > 0, "overview-mask fallback"
+
+
+def _cropped_overview_mask(path, size):
+    import numpy as np
 
     mask = Image.fromarray((read_tiff(path) > 0).astype(np.uint8) * 255)
     bounds = mask.getbbox()
-    if not bounds:
+    return mask.crop(bounds).resize(size, Image.Resampling.NEAREST) if bounds else None
+
+
+def slide_outline(path, size):
+    """Rasterize the boundary in cropped-image coordinates for a preview."""
+    import numpy as np
+
+    vertices = _crop_vertices(path, size)
+    if vertices is not None:
+        display = np.clip(vertices, 0, np.asarray(size) - 1)
+        outline = Image.new("1", size)
+        ImageDraw.Draw(outline).line([tuple(point) for point in display], fill=1, width=2)
+        return np.asarray(outline)
+
+    mask = _cropped_overview_mask(path, size)
+    if mask is None:
         return None
-    mask = mask.crop(bounds).resize(size, Image.Resampling.NEAREST)
     padded = ImageOps.expand(mask, border=2, fill=0)
     eroded = padded.filter(ImageFilter.MinFilter(5)).crop((2, 2, size[0] + 2, size[1] + 2))
     outline = (np.asarray(mask) > 0) & (np.asarray(eroded) == 0)

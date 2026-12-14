@@ -175,7 +175,7 @@ available across upgrades. [Troubleshooting](docs/usage.md#troubleshooting-by-sy
 
 ## Run your first project
 
-1. **Create a project** and choose an output folder.
+1. **Create a project** and choose where its named output folder will go.
 2. **Select images.** Use **Confocal** to read images directly. Use **Slide scanner**
    to draw and name regions in a VSI, Leica slide-scanner LIF, tiled Zeiss CZI,
    TIFF, or BigTIFF.
@@ -188,8 +188,10 @@ available across upgrades. [Troubleshooting](docs/usage.md#troubleshooting-by-sy
    then **Individual Object Review** for per-cell decisions. Press **H** in
    the bulk editor to toggle predictions, or hold **Z** in the ROI Verifier
    to hide outlines until you release it. [Review guide](docs/usage.md#step-4-correct-and-validate-predictions)
-5. Run **Analysis** to create object tables and an Excel workbook. Follow
-   progress in the log below the run controls.
+5. In **Analysis**, choose which images and ROI measurements to include. For
+   multichannel segmentation, you can add more than one IoU comparison.
+   Click **Run Analysis** to generate per-object tables, Excel summaries, and
+   an HTML report. [Analysis guide](docs/usage.md#step-5-analyze-results)
 
 For detailed instructions on file formats, model choices, retraining, and
 troubleshooting, see the [user guide](docs/usage.md).
@@ -216,7 +218,8 @@ project’s settings. Each run saves separate results and a log under
    the model family, starting weights, a name for the new model, and a training
    preset. Leave cell labels unselected to use all kept cells, or check multiple
    labels from completed cell reviews for a specialized model. You can add images
-   from other projects and exclude images from this run.
+   from other projects and exclude images from this run. Training and validation
+   tile the reviewed images using the active project's Step 3 tile size and halo.
 3. Choose how to check the result. **Reserve one whole image** is recommended
    when you have at least two corrected images. Click **Start Retraining**, then
    compare the saved before/after report with the corrected masks.

@@ -99,7 +99,9 @@ class LifConverterRoutingTests(unittest.TestCase):
 
             self.assertEqual(saved[0][0].name, "abc_slice01_roi01_FULLRES_region.tif")
             self.assertNotEqual(saved[0][0].name.casefold(), saved[1][0].name.casefold())
+            (saved[0][1].parent / ("._" + saved[0][1].name)).touch()
             candidates = roi_mask_files(str(saved[0][1].parent))
+            self.assertEqual(len(candidates), 2)
             for index, (export, mask) in enumerate(saved):
                 selected, choices = roi_match_candidates(export.stem, candidates)
                 self.assertEqual(Path(selected), mask)
@@ -107,7 +109,7 @@ class LifConverterRoutingTests(unittest.TestCase):
                 self.assertEqual(int(tifffile.imread(export)[0, 0]), index + 1)
             self.assertEqual(len(list((root / "intermediate_files").glob("*_overview_meta.json"))), 2)
 
-    def test_return_picker_lists_saved_crops_and_ignores_debug_files(self):
+    def test_return_picker_lists_saved_crops_and_ignores_noncrop_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.assertEqual(self.converter.saved_roi_exports(root), [])
@@ -119,6 +121,7 @@ class LifConverterRoutingTests(unittest.TestCase):
                          "slide_slice01_roi01_mask_overview.tif"):
                 tifffile.imwrite(exports / name, np.ones((4, 4), np.uint8))
             (exports / "slide_slice03_roi01_FULLRES_interrupted.tif").touch()
+            (exports / "._slide_slice01_roi02_FULLRES_left V1.TIFF").write_bytes(b"\x00\x05\x16\x07")
             saved = self.converter.saved_roi_exports(root)
             self.assertEqual([(scene, name) for _, scene, _, name, _ in saved],
                              [(1, "left V1"), (2, "right V1")])

@@ -13,8 +13,8 @@ import tifffile
 
 from cellmatchr.launcher import _browse_microsam_checkpoint, _validate_microsam_checkpoint
 from cellmatchr.retraining import (collect_source_examples, plan_examples,
-                                  project_runs, _prepare_pair,
-                                  microsam_architecture, select_training_labels,
+                                  project_runs, _prepare_tiles,
+                                  microsam_architecture, select_training_labels, training_roi_mask,
                                   train_model)
 from cellmatchr.roi_editor import _preserve_prediction_baseline
 from cellmatchr.training_gallery import (composite_preview, project_preview_settings,
@@ -73,6 +73,54 @@ class TrainingWorkflowTests(unittest.TestCase):
         save_edited_mask(str(mask_path), channel, before, corrected)
         return folder, mask_path, baseline_path
 
+    def test_drawn_roi_blanks_only_exterior_in_staged_training_pairs(self):
+        project, run = self.project("current")
+        sample = "Slide_slice01_roi01_FULLRES_test"
+        folder, mask, _ = self.corrected_without_cell_review(run, sample)
+        edited = tifffile.imread(mask)
+        save_edited_mask(str(mask), 1, edited, np.where(edited == 3, 0, edited))
+        mask_original = mask.read_bytes()
+        raw = folder / f"{sample}_split_ch1.tif"
+        raw_original = raw.read_bytes()
+        masks = project / "VSI_Converted_TIFF" / "DONOTDELETE-MASK_FOR_VSI"
+        masks.mkdir(parents=True)
+        roi_path = masks / "Slide_slice01_roi01_test_mask_overview.tif"
+        y, x = np.ogrid[:32, :32]
+        tifffile.imwrite(roi_path, ((x + y) < 44).astype(np.uint8))
+        sources = [{"project": str(project), "seg_run": run.name, "channel": 1}]
+
+        scoped, skipped = collect_source_examples(sources)
+        self.assertEqual(skipped, [])
+        self.assertEqual(scoped[0]["erased_prediction_ids"], [2])
+        self.assertEqual(scoped[0]["original_count"], 2)
+        unrestricted, _ = collect_source_examples(sources, limit_training_to_roi=False)
+        self.assertEqual(unrestricted[0]["erased_prediction_ids"], [2, 3])
+        roi, _ = training_roi_mask(scoped[0]["training_roi_path"], edited.shape)
+        crop = (16, 720, 8, 752)
+        y0, y1, x0, x1 = crop
+        region = roi[y0:y1, x0:x1]
+        stage = self.root / "stage"
+        stage.mkdir()
+        shape = (y1 - y0, x1 - x0)
+        [scoped_pair] = _prepare_tiles(
+            dict(scoped[0], crop=crop), stage, 0, "brightfield_invert", shape, (0, 0), "microsam")
+        [unrestricted_pair] = _prepare_tiles(
+            dict(unrestricted[0], crop=crop), stage, 1, "brightfield_invert", shape, (0, 0), "microsam")
+        image, labels = map(tifffile.imread, scoped_pair)
+        full_image, full_labels = map(tifffile.imread, unrestricted_pair)
+        self.assertTrue((image[~region] == 0).all())
+        self.assertTrue((labels[~region] == 0).all())
+        self.assertTrue((full_image[~region] > 0).any())
+        np.testing.assert_array_equal(image[region], full_image[region])
+        np.testing.assert_array_equal(labels[region], full_labels[region])
+        self.assertEqual(raw.read_bytes(), raw_original)
+        self.assertEqual(mask.read_bytes(), mask_original)
+
+        roi_path.unlink()
+        no_examples, reasons = collect_source_examples(sources)
+        self.assertEqual(no_examples, [])
+        self.assertIn("drawn slide ROI missing or ambiguous", reasons[0])
+
     def test_saved_erase_and_draw_can_train_without_cell_review(self):
         project, run = self.project("current")
         folder, mask_path, baseline_path = self.corrected_without_cell_review(run, "edited")
@@ -88,8 +136,8 @@ class TrainingWorkflowTests(unittest.TestCase):
         self.assertEqual(example["erased_prediction_ids"], [2])
         self.assertEqual((example["original_count"], example["incorrect_count"]), (3, 1))
         with tempfile.TemporaryDirectory() as stage:
-            _raw, labels_path = _prepare_pair(example, Path(stage), 0,
-                                              "raw_percentile")
+            (_raw, labels_path), = _prepare_tiles(example, Path(stage), 0,
+                                                  "raw_percentile", (768, 768), (0, 0), "cellpose")
             self.assertEqual(set(np.unique(tifffile.imread(labels_path))), {0, 1, 3, 4})
         with patch("cellmatchr.retraining.secrets.randbits", return_value=123456):
             train, heldout, plan = plan_examples(examples, "patch", patch_target_incorrect=1)
@@ -161,8 +209,8 @@ class TrainingWorkflowTests(unittest.TestCase):
         yes_cells, _ = select_training_labels(examples, ["YES"])
         self.assertEqual(yes_cells[0]["manual_added_ids"], [])
         with tempfile.TemporaryDirectory() as stage:
-            _image, labels_path = _prepare_pair(no_cells[0], Path(stage), 0,
-                                                "raw_percentile")
+            (_image, labels_path), = _prepare_tiles(no_cells[0], Path(stage), 0,
+                                                    "raw_percentile", (768, 768), (0, 0), "cellpose")
             staged = tifffile.imread(labels_path)
             self.assertEqual(set(np.unique(staged)), {0, 3})
         both, omitted = select_training_labels(examples, ["YES", "NO"])
@@ -283,8 +331,8 @@ class TrainingWorkflowTests(unittest.TestCase):
             self.assertFalse(a < y1 and b > y0 and c < x1 and d > x0)
         self.assertEqual(val[0]["crop"], tuple(plan["crop"]))
         with tempfile.TemporaryDirectory() as stage:
-            image, labels = _prepare_pair(val[0], Path(stage), 0,
-                                          "raw_percentile")
+            (image, labels), = _prepare_tiles(val[0], Path(stage), 0,
+                                              "raw_percentile", (768, 768), (0, 0), "cellpose")
             self.assertEqual(tifffile.imread(image).shape, (y1-y0, x1-x0))
             self.assertEqual(tifffile.imread(labels).shape, (y1-y0, x1-x0))
 
@@ -412,6 +460,10 @@ class TrainingWorkflowTests(unittest.TestCase):
     def test_training_aggregates_projects_excludes_image_and_reports_to_current_project(self):
         current, current_run = self.project("current")
         imported, imported_run = self.project("imported")
+        (current / "cellmatchr_project.json").write_text(json.dumps({
+            "seg_tile_h": 480, "seg_tile_w": 400, "seg_halo_h": 64, "seg_halo_w": 48}))
+        (imported / "cellmatchr_project.json").write_text(json.dumps({
+            "seg_tile_h": 640, "seg_tile_w": 640, "seg_halo_h": 0, "seg_halo_w": 0}))
         self.sample(current_run, "a")
         self.sample(current_run, "b")
         self.sample(imported_run, "exclude_me")
@@ -427,7 +479,15 @@ class TrainingWorkflowTests(unittest.TestCase):
         holdout_mask = tifffile.imread(next(
             (imported_run / "holdout").glob("*_predict_original_ch1*.tif")))
 
-        def fake_trainer(_train, _val, output, _epochs, _base, _advanced):
+        def fake_trainer(train, val, output, _epochs, _base, advanced):
+            self.assertEqual(advanced["tile_shape"], (480, 400))
+            self.assertEqual((len(train), len(val)), (12, 6))
+            curated = np.where(holdout_mask == 2, 0, holdout_mask)
+            starts = [(y, x) for y in (0, 288) for x in (0, 304, 368)]
+            for (y, x), (image, labels) in zip(starts, val):
+                self.assertEqual(tifffile.imread(image).shape, (480, 400))
+                np.testing.assert_array_equal(tifffile.imread(labels),
+                                              curated[y:y+480, x:x+400])
             path = output / "model.pth"
             path.touch()
             save_history(output, {"train_loss": [1.0], "val_loss": [1.1]})
@@ -437,11 +497,12 @@ class TrainingWorkflowTests(unittest.TestCase):
                                   str(self.root / "library")}), \
              patch.dict("cellmatchr.retraining.TRAINERS", {"cellpose": fake_trainer}), \
              patch("cellmatchr.training_report._predict_mask",
-                   side_effect=[np.zeros_like(holdout_mask), holdout_mask]):
+                   side_effect=[np.zeros_like(holdout_mask), holdout_mask]) as predict:
             result = train_model(
                 str(current), current_run.name, 1, "cellpose", 1, "cpsam",
                 "raw_percentile", "Multiple projects", sources=sources,
                 excluded_keys={keys["exclude_me"]},
+                advanced={"patch_size": 256},
                 validation_mode="whole_image", validation_key=keys["holdout"],
                 generate_report=True)
 
@@ -449,6 +510,12 @@ class TrainingWorkflowTests(unittest.TestCase):
         self.assertEqual({item["project"] for item in result["training_images"]},
                          {str(current.resolve())})
         self.assertEqual(result["validation_samples"], ["holdout"])
+        self.assertEqual(result["training_tiling"], {
+            "tile_shape": [480, 400], "halo": [64, 48],
+            "training_tiles": 12, "validation_tiles": 6})
+        self.assertNotIn("patch_size", result["advanced"])
+        self.assertEqual([call.kwargs for call in predict.call_args_list],
+                         [{"tile_shape": (480, 400), "halo": (64, 48)}] * 2)
         self.assertEqual(result["excluded_keys"], [keys["exclude_me"]])
         self.assertTrue(Path(result["model_path"]).is_file())
         self.assertTrue(Path(result["report_path"]).resolve().is_relative_to(

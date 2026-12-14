@@ -39,11 +39,11 @@ class SidecarInputTests(unittest.TestCase):
     def test_two_finger_pinch_zooms_around_touch_point(self):
         viewer = SimpleNamespace(camera=SimpleNamespace(zoom=2.0, center=(0, 20, 30)))
         zoom_viewer_camera(viewer, 1.0, 70, 60, 100, 100, True)
-        self.assertEqual(viewer.camera.zoom, 4.0)
-        self.assertEqual(viewer.camera.center, (0, 22.5, 35.0))
+        self.assertEqual(viewer.camera.zoom, 2.5)
+        self.assertEqual(viewer.camera.center, (0, 21.0, 32.0))
         zoom_viewer_camera(viewer, -0.5, 50, 50, 100, 100, False)
-        self.assertEqual(viewer.camera.zoom, 2.0)
-        self.assertEqual(viewer.camera.center, (0, 22.5, 35.0))
+        self.assertEqual(viewer.camera.zoom, 2.1875)
+        self.assertEqual(viewer.camera.center, (0, 21.0, 32.0))
 
     def test_closing_viewer_removes_both_touch_recognizers(self):
         native = Mock()

@@ -52,7 +52,7 @@ on run
 	set AppleScript's text item delimiters to "/"
 	set projectRoot to (text items 1 thru -2 of appPath) as text
 	set AppleScript's text item delimiters to oldDelims
-	set cmdPath to projectRoot & "/scripts/launch_cellmatchr.command"
+	set cmdPath to projectRoot & "/scripts/launch_cellmatchr_from_app.command"
 	try
 		do shell script "/usr/bin/open -a Terminal " & quoted form of cmdPath
 	on error errMsg

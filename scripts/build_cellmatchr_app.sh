@@ -60,7 +60,7 @@ SELF="$0"
 [[ "$SELF" == /* ]] || SELF="$PWD/$SELF"
 BUNDLE="${SELF%/Contents/MacOS/*}"
 ROOT="${BUNDLE%/*}"
-CMD="$ROOT/scripts/launch_cellmatchr.command"
+CMD="$ROOT/scripts/launch_cellmatchr_from_app.command"
 
 # Hand off to Terminal, which IS allowed to read the Desktop. Terminal runs the
 # .command (and the Python GUI it starts) with its own file-access permission.
@@ -68,7 +68,7 @@ osascript - "$CMD" >/dev/null 2>&1 <<'OSA'
 on run argv
     tell application "Terminal"
         activate
-        do script (quoted form of (item 1 of argv))
+        do script ((quoted form of (item 1 of argv)) & "; exit")
     end tell
 end run
 OSA

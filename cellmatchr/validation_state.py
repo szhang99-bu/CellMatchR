@@ -363,12 +363,16 @@ def _maybe_review_tsv(project_folder: str, channel: int | None, state: dict) -> 
     return path
 
 
-def saved_maybe_rows(project_folder: str, channel: int | None,
-                     mask_path: str | None = None) -> dict[int, dict]:
+def saved_review_rows(project_folder: str, channel: int | None,
+                      mask_path: str | None = None) -> dict[int, dict]:
     state = get_change_state(project_folder, channel, mask_path,
                              verify_hash=mask_path is not None)
-    path = _maybe_review_tsv(project_folder, channel, state)
-    return {roi_id: row for roi_id, row in _read_rows(path).items()
+    return _read_rows(_maybe_review_tsv(project_folder, channel, state))
+
+
+def saved_maybe_rows(project_folder: str, channel: int | None,
+                     mask_path: str | None = None) -> dict[int, dict]:
+    return {roi_id: row for roi_id, row in saved_review_rows(project_folder, channel, mask_path).items()
             if row["Decision"].upper() == "MAYBE"}
 
 

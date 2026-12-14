@@ -85,6 +85,37 @@ class SegmentationResumeTests(unittest.TestCase):
         self.assertEqual(self.progress()["completed"], ["field"])
         self.assertEqual(set(self.progress()["completed_channels"]["field"]), {"0", "1"})
 
+    def test_metadata_files_are_ignored_and_real_tiff_errors_are_reported(self):
+        nested = self.inputs / "nested"
+        nested.mkdir()
+        (self.inputs / "._field.tif").write_bytes(b"\x00\x05\x16\x07")
+        (nested / "._copied.TIFF").write_bytes(b"\x00\x05\x16\x07")
+        (nested / "damaged.tif").write_bytes(b"damaged image")
+
+        self.assertEqual(self.segment(SKIP_SUBDIRS=False), 1)
+        progress = self.progress()
+        self.assertEqual(progress["total"], 2)
+        self.assertEqual(progress["completed"], ["field"])
+        self.assertEqual(progress["skipped"], ["damaged"])
+
+    def test_resume_reuses_predictions_from_a_run_that_counted_metadata(self):
+        sidecar = self.inputs / "._field.tif"
+        sidecar.write_bytes(b"\x00\x05\x16\x07")
+        old_input_list = [str(sidecar), str(self.inputs / "field.tif")]
+        with patch.object(segmentation, "find_input_files", return_value=old_input_list):
+            self.assertEqual(self.segment(), 1)
+        previous = self.progress()
+        self.assertEqual(previous["skipped"], ["._field"])
+        saved = {ch: self.mask(ch).read_bytes() for ch in (0, 1)}
+        self.load_model.reset_mock()
+
+        self.assertEqual(self.segment(RESUME=True), 0)
+        self.load_model.assert_not_called()
+        self.assertEqual(self.progress()["total"], 1)
+        self.assertEqual(self.progress()["completed"], ["field"])
+        self.assertTrue(self.progress()["finished"])
+        self.assertEqual({ch: self.mask(ch).read_bytes() for ch in (0, 1)}, saved)
+
     def test_legacy_resume_adopts_readable_reviewed_mask_and_repairs_empty_tiff(self):
         self.legacy_split_files()
         tifffile.imwrite(self.mask(0), np.full((8, 9), 27, np.uint32))

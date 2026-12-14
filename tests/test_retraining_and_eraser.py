@@ -19,7 +19,7 @@ from cellmatchr.roi_editor import (RoiEditorApp, _merge_additions,
 from cellmatchr.retraining import (available_channels, collect_examples,
                                   delete_managed_model, export_trained_model, list_trained_models,
                                   select_training_labels, train_model, validate_advanced,
-                                  _focus_training_pairs, _prepare_pair,
+                                  _focus_training_pairs, _prepare_tiles,
                                   _train_stardist)
 from cellmatchr.validation_state import (finalize_if_ready, get_change_state,
                                          revise_saved_decision, saved_maybe_rows,
@@ -122,14 +122,16 @@ class StarDistRoutingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             raw, mask = root / "raw.tif", root / "mask.tif"
-            tifffile.imwrite(raw, np.ones((128, 128), dtype=np.uint8))
-            tifffile.imwrite(mask, np.ones((128, 128), dtype=np.uint32))
+            tifffile.imwrite(raw, np.full((109, 128), 255, dtype=np.uint8))
+            tifffile.imwrite(mask, np.ones((109, 128), dtype=np.uint32))
             original = SimpleNamespace(train_learning_rate=0.0003,
                                        train_batch_size=4,
                                        train_patch_size=(256, 256),
+                                       train_shape_completion=False,
                                        train_dist_loss="mae")
             pretrained = SimpleNamespace(
-                config=original, keras_model=SimpleNamespace(get_weights=lambda: [1]))
+                config=original, keras_model=SimpleNamespace(get_weights=lambda: [1]),
+                _axes_div_by=lambda axes: (16, 16))
             trained = []
             class FakeStarDist:
                 def __init__(self, config, name, basedir):
@@ -149,15 +151,19 @@ class StarDistRoutingTests(unittest.TestCase):
                                          [(str(raw), str(mask))], root, 2,
                                          "2D_versatile_fluo",
                                          {"learning_rate": 0.0001,
-                                          "batch_size": 2, "patch_size": 128,
+                                          "batch_size": 2, "tile_shape": (109, 128),
                                           "loss": "mse"})
             self.assertEqual(result, str(root / "cellmatchr_stardist"))
             self.assertEqual(trained[0].config.train_dist_loss, "mse")
-            self.assertEqual(trained[0].config.train_patch_size, (128, 128))
+            self.assertEqual(trained[0].config.train_patch_size, (112, 128))
             self.assertEqual(trained[0].config.train_batch_size, 2)
             self.assertEqual(trained[0].config.train_learning_rate, 0.0001)
             self.assertEqual(original.train_dist_loss, "mae")
             trained[0].train.assert_called_once()
+            images, labels = trained[0].train.call_args.args
+            self.assertEqual(images[0].shape, (112, 128))
+            self.assertTrue(np.all(images[0][:109] == 1) and np.all(images[0][109:] == 0))
+            self.assertTrue(np.all(labels[0][:109] == 1) and np.all(labels[0][109:] == 0))
 
 
 class ReviewedTrainingDataTests(unittest.TestCase):
@@ -218,7 +224,8 @@ class ReviewedTrainingDataTests(unittest.TestCase):
                 self.assertEqual(omitted, [])
                 self.assertEqual(filtered[0]["accepted_ids"], expected)
                 with tempfile.TemporaryDirectory() as stage:
-                    _, label_path = _prepare_pair(filtered[0], Path(stage), 0, "raw_percentile")
+                    (_, label_path), = _prepare_tiles(filtered[0], Path(stage), 0,
+                                                     "raw_percentile", (64, 64), (0, 0), "cellpose")
                     staged = tifffile.imread(label_path)
                     self.assertEqual(bool(staged[1, 1]), 1 in expected)
                     self.assertEqual(bool(staged[5, 5]), 2 in expected)
@@ -279,8 +286,8 @@ class ReviewedTrainingDataTests(unittest.TestCase):
         original_path = sample / "reviewed_predict_original_ch1_method.tif"
         original = tifffile.imread(original_path).copy()
         with tempfile.TemporaryDirectory() as stage:
-            _, label_path = _prepare_pair(examples[0], Path(stage), 0,
-                                          "raw_percentile")
+            (_, label_path), = _prepare_tiles(examples[0], Path(stage), 0,
+                                             "raw_percentile", (64, 64), (0, 0), "cellpose")
             staged = tifffile.imread(label_path)
             self.assertEqual(set(np.unique(staged)), {0, 1})
             self.assertEqual(int(staged[1, 1]), 1)
@@ -328,8 +335,8 @@ class ReviewedTrainingDataTests(unittest.TestCase):
         examples, skipped = collect_examples(str(self.run), 1)
         self.assertEqual(skipped, [])
         with tempfile.TemporaryDirectory() as stage:
-            _, label_path = _prepare_pair(examples[0], Path(stage), 0,
-                                          "raw_percentile")
+            (_, label_path), = _prepare_tiles(examples[0], Path(stage), 0,
+                                             "raw_percentile", (64, 64), (0, 0), "cellpose")
             staged = tifffile.imread(label_path)
             self.assertEqual(int(staged[5, 5]), 0)
             self.assertEqual(int(staged[1, 1]), 1)
@@ -401,10 +408,8 @@ class ReviewedTrainingDataTests(unittest.TestCase):
                          {"loss": "mse", "learning_rate": 0.0003, "batch_size": 2})
         with self.assertRaisesRegex(ValueError, "Only StarDist"):
             validate_advanced("cellpose", {"loss": "mse"})
-        with self.assertRaisesRegex(ValueError, "multiple of 16"):
-            validate_advanced("microsam", {"patch_size": 100})
-        with self.assertRaisesRegex(ValueError, "fixed 256"):
-            validate_advanced("cellpose", {"patch_size": 64})
+        with self.assertRaisesRegex(ValueError, "Batch size must be"):
+            validate_advanced("microsam", {"batch_size": 0})
 
     def test_model_list_resolves_model_after_project_move(self):
         record = self.project / "Trained_Models" / "cellpose_ch1_old"
@@ -474,20 +479,13 @@ class ReviewedTrainingDataTests(unittest.TestCase):
         self.sample("a")
         raw = self.sample("b") / "b_split_ch1.tif"
         tifffile.imwrite(raw, tifffile.imread(raw) + 1)
-        def prepare(example, stage, index, mode):
-            image = stage / f"image_{index}.tif"
-            label = stage / f"label_{index}.tif"
-            tifffile.imwrite(image, np.zeros((8, 8), dtype=np.uint8))
-            tifffile.imwrite(label, np.ones((8, 8), dtype=np.uint32))
-            return str(image), str(label)
         def trainer(train, val, output, epochs, base, advanced):
             self.assertEqual((len(train), len(val), epochs), (1, 1, 2))
-            self.assertEqual(advanced, {"learning_rate": 0.0001})
+            self.assertEqual(advanced, {"learning_rate": 0.0001, "tile_shape": (2048, 2048)})
             model = output / "trained_model"
             model.touch()
             return str(model)
-        with patch("cellmatchr.retraining._prepare_pair", side_effect=prepare), \
-             patch.dict("cellmatchr.retraining.TRAINERS", {"cellpose": trainer}):
+        with patch.dict("cellmatchr.retraining.TRAINERS", {"cellpose": trainer}):
             result = train_model(str(self.project), "Segmentation", 1,
                                  "cellpose", 2, "cpsam", model_name="My cell model",
                                  advanced={"learning_rate": "0.0001"})
@@ -499,8 +497,7 @@ class ReviewedTrainingDataTests(unittest.TestCase):
         self.assertFalse(list(folder.glob(".training_data_*")))
         self.assertEqual(list_trained_models(str(self.project), "cellpose")[0]["name"],
                          "My cell model")
-        with patch("cellmatchr.retraining._prepare_pair", side_effect=prepare), \
-             patch.dict("cellmatchr.retraining.TRAINERS", {"cellpose": trainer}):
+        with patch.dict("cellmatchr.retraining.TRAINERS", {"cellpose": trainer}):
             second = train_model(str(self.project), "Segmentation", 1,
                                  "cellpose", 2, result["model_path"], model_name="Second model",
                                  advanced={"learning_rate": "0.0001"})

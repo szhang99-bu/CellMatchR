@@ -25,9 +25,11 @@ from pathlib import Path
 import numpy as np
 import tifffile
 
+from .analysis_inputs import DRAWN_MASK_MISSING, DRAWN_MASK_NAME
 from .config import PROJECT_CONFIG_FILE, load_project_config, project_tile_geometry
 from .file_paths import filesystem_path, read_tiff, write_json_atomically
 from .roi_editor import _find_mask, _find_raw, _prediction_baseline_path
+from .slide_roi_preview import is_drawn_slide_crop, slide_crop_mask, slide_roi_for_sample
 from .validation_state import get_change_state, get_validation_tsv_path, repair_id_history
 
 BACKENDS = ("microsam", "cellpose", "stardist")
@@ -323,7 +325,8 @@ def project_runs(project_file: str) -> list[dict]:
     return sorted(runs, key=lambda item: item["name"])
 
 
-def collect_source_examples(sources: list[dict], *, with_review_status: bool = False):
+def collect_source_examples(sources: list[dict], *, with_review_status: bool = False,
+                            limit_training_to_roi: bool = True):
     """Read corrected or verified images from projects without altering sources."""
     examples, skipped, unfinished, seen = [], [], [], set()
     for source in sources:
@@ -337,7 +340,8 @@ def collect_source_examples(sources: list[dict], *, with_review_status: bool = F
         if not folder.is_dir() or folder.is_symlink():
             raise FileNotFoundError(f"Segmentation run not found: {folder}")
         found, omitted, pending = collect_examples(
-            str(folder), channel, with_review_status=True)
+            str(folder), channel, with_review_status=True,
+            limit_training_to_roi=limit_training_to_roi)
         title = str(source.get("name") or project.name)
         skipped.extend(f"{title} / {run} / ch{channel}: {reason}" for reason in omitted)
         unfinished.extend(f"{title} / {run} / ch{channel}: {reason}" for reason in pending)
@@ -352,7 +356,31 @@ def collect_source_examples(sources: list[dict], *, with_review_status: bool = F
     return (examples, skipped, unfinished) if with_review_status else (examples, skipped)
 
 
-def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool = False):
+def _training_roi_path(sample: Path, run: Path):
+    imported = sample / DRAWN_MASK_NAME
+    if imported.is_file():
+        return str(imported)
+    path = slide_roi_for_sample(sample.name, run=run)
+    if not path and (is_drawn_slide_crop(sample.name) or (sample / DRAWN_MASK_MISSING).is_file()):
+        raise ValueError("drawn slide ROI missing or ambiguous; restore its matching ROI mask")
+    return path
+
+
+def training_roi_mask(path, shape):
+    """Load the saved slide region in the original training image coordinates."""
+    if not path:
+        return None, ""
+    if Path(path).name == DRAWN_MASK_NAME:
+        mask, alignment = read_tiff(path) > 0, "imported drawn ROI"
+    else:
+        mask, alignment = slide_crop_mask(path, shape)
+    if mask.shape != shape or not mask.any():
+        raise ValueError("the drawn slide ROI is empty or does not match this image")
+    return mask, alignment
+
+
+def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool = False,
+                     limit_training_to_roi: bool = True):
     """Find verified masks or masks saved after correction in the editor."""
     from .channel_checks import blocked_samples
 
@@ -375,7 +403,16 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
             unfinished.append(reason)
             continue
         labels = read_tiff(mask)
-        present = {int(v) for v in np.unique(labels) if v > 0}
+        try:
+            roi_path = _training_roi_path(sample, root) if limit_training_to_roi else None
+            roi, roi_alignment = training_roi_mask(roi_path, labels.shape)
+        except (OSError, ValueError) as exc:
+            reason = f"{sample.name}: {exc}"
+            skipped.append(reason)
+            unfinished.append(reason)
+            continue
+        reviewed_labels = labels[roi] if roi is not None else labels
+        present = {int(v) for v in np.unique(reviewed_labels) if v > 0}
         baseline_path = _prediction_baseline_path(mask, channel)
         baseline_exists = os.path.isfile(baseline_path)
         baseline_ids = set()
@@ -384,8 +421,9 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
             baseline = read_tiff(baseline_path)
             if baseline.shape != labels.shape:
                 raise ValueError(f"{sample.name}: prediction baseline shape differs from edited mask")
-            baseline_ids = {int(value) for value in np.unique(baseline) if value > 0}
-            corrected = not np.array_equal(baseline, labels)
+            reviewed_baseline = baseline[roi] if roi is not None else baseline
+            baseline_ids = {int(value) for value in np.unique(reviewed_baseline) if value > 0}
+            corrected = not np.array_equal(reviewed_baseline, reviewed_labels)
         verified = (state["status"] != "pending"
                     and _review_complete(sample, channel))
         if not verified and not corrected:
@@ -421,7 +459,8 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
             additions |= present - baseline_ids
         else:
             # Older edited projects may have no pre-edit mask to consult.
-            erased_ids = deletions - present
+            # A deletion ID without its original pixels cannot be placed inside a drawn ROI.
+            erased_ids = deletions - present if roi is None else set()
             original_count = len(present - additions) + len(erased_ids)
         accepted_additions = additions & accepted
         label_ids = ({word: sorted(v for v in accepted if decisions[v] == word)
@@ -440,6 +479,8 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
                          "incorrect_count": len(artifacts) + len(erased_ids),
                          "final_count": len(accepted),
                          "deletion_count": len(erased_ids),
+                         "training_roi_path": roi_path,
+                         "training_roi_alignment": roi_alignment,
                          "prediction_baseline": baseline_path if baseline_exists else ""})
     return (examples, skipped, unfinished) if with_review_status else (examples, skipped)
 
@@ -505,6 +546,11 @@ def _patch_validation_split(example: dict, target_incorrect: int,
     baseline = read_tiff(baseline_path) if baseline_path else None
     if baseline is not None and baseline.shape != labels.shape:
         raise ValueError(f"{example['sample']}: prediction baseline shape differs from edited mask")
+    roi, _ = training_roi_mask(example.get("training_roi_path"), labels.shape)
+    if roi is not None:
+        labels = np.where(roi, labels, 0)
+        if baseline is not None:
+            baseline = np.where(roi, baseline, 0)
     centers = {}
     for value in example.get("rejected_ids", []):
         y, x = np.where(labels == value)
@@ -701,9 +747,12 @@ def _prepare_tiles(example: dict, destination: Path, index: int,
     mask = _training_image(example["mask"])
     if raw.ndim != 2 or mask.ndim != 2 or raw.shape != mask.shape:
         raise ValueError(f"{example['sample']}: raw image and mask must be matching 2D arrays")
+    roi, _ = training_roi_mask(example.get("training_roi_path"), mask.shape)
     if example.get("crop"):
         y0, y1, x0, x1 = example["crop"]
         raw, mask = raw[y0:y1, x0:x1], mask[y0:y1, x0:x1]
+        if roi is not None:
+            roi = roi[y0:y1, x0:x1]
         if not raw.size:
             raise ValueError(f"{example['sample']}: empty training crop")
     coords = make_tile_coordinates(raw.shape, tile_shape, halo, verbose=False)
@@ -712,12 +761,19 @@ def _prepare_tiles(example: dict, destination: Path, index: int,
         box = (slice(y, y + tile_shape[0]), slice(x, x + tile_shape[1]))
         labels = mask[box]
         curated = np.where(np.isin(labels, example["accepted_ids"]), labels, 0)
+        if roi is not None:
+            tile_roi = roi[box]
+            if not tile_roi.any():
+                continue
+            curated = np.where(tile_roi, curated, 0)
         if backend == "microsam":
             # Avoid repeatedly sampling tiles that cannot supply an interactive prompt.
             ids, counts = np.unique(curated, return_counts=True)
             if not np.any((ids > 0) & (counts >= 5)):
                 continue
         processed, _rgb = preprocess_tile_for_sam(raw[box], mode=preprocess_mode)
+        if roi is not None:
+            processed = np.where(tile_roi, processed, 0)
         stem = f"{index:04d}_{tile_index:04d}"
         image_path = destination / f"image_{stem}.tif"
         label_path = destination / f"labels_{stem}.tif"
@@ -726,7 +782,7 @@ def _prepare_tiles(example: dict, destination: Path, index: int,
         pairs.append((str(image_path), str(label_path)))
     if len(pairs) != len(coords):
         print(f"[TRAINING TILES] {example['sample']}: kept {len(pairs)}/{len(coords)} "
-              "tiles with a Micro-SAM training target of at least 5 px", flush=True)
+              "eligible training tiles", flush=True)
     return pairs
 
 
@@ -906,7 +962,8 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
                 patch_target_incorrect: int = DEFAULT_PATCH_TARGET_INCORRECT,
                 generate_report: bool = False,
                 allow_completed_only: bool = False,
-                selected_labels: list[str] | None = None) -> dict:
+                selected_labels: list[str] | None = None,
+                limit_training_to_roi: bool = True) -> dict:
     if backend not in BACKENDS:
         raise ValueError(f"Choose one of: {', '.join(BACKENDS)}")
     if epochs < 1 or epochs > 500:
@@ -943,7 +1000,8 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
     seg_folder = project_path / seg_run
     if sources is None:
         examples, skipped, unfinished = collect_examples(
-            str(seg_folder), channel, with_review_status=True)
+            str(seg_folder), channel, with_review_status=True,
+            limit_training_to_roi=limit_training_to_roi)
         for item in examples:
             item.update({"key": example_id(str(project_path), seg_run, channel,
                                             item["sample"]),
@@ -952,7 +1010,7 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
                          "seg_run": seg_run, "channel": channel})
     else:
         examples, skipped, unfinished = collect_source_examples(
-            sources, with_review_status=True)
+            sources, with_review_status=True, limit_training_to_roi=limit_training_to_roi)
     if selected_labels:
         unfinished.extend(
             f"{item['project_name']} / {item['seg_run']} / ch{item['channel']} / "
@@ -1053,6 +1111,8 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
                                        "sample": e["sample"],
                                        "review_level": e["review_level"],
                                        "crop": e.get("crop"),
+                                       "training_roi_path": e.get("training_roi_path"),
+                                       "training_roi_alignment": e.get("training_roi_alignment", ""),
                                        "prediction_baseline": e.get("prediction_baseline", ""),
                                        "original_proposals": e["original_count"],
                                        "manually_added_ids": e["manual_added_ids"],
@@ -1064,6 +1124,7 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
                   "selected_cell_labels": sorted({str(word).strip().upper()
                                                   for word in (selected_labels or [])}),
                   "excluded_keys": sorted(excluded), "validation_plan": split,
+                  "limit_training_to_roi": limit_training_to_roi,
                   "skipped": skipped, "unfinished_review": unfinished,
                   "allow_completed_only": allow_completed_only,
                   "base_model": base_model,
@@ -1118,6 +1179,8 @@ def main() -> None:
     parser.add_argument("--sampling-focus", choices=("none", "missed_cells", "rejected_cells"))
     parser.add_argument("--sources-json", help="JSON list of project/run/channel sources")
     parser.add_argument("--exclude-key", action="append", default=[])
+    parser.add_argument("--limit-training-to-roi", action=argparse.BooleanOptionalAction, default=True,
+                        help="Blank pixels outside saved drawn ROIs in the staged training images and labels")
     parser.add_argument("--allow-completed-only", action="store_true",
                         help="Use ready corrected or verified images when other images are unfinished")
     parser.add_argument("--cell-label", action="append", default=[],
@@ -1144,7 +1207,8 @@ def main() -> None:
                 args.validation_key, args.patch_target_incorrect,
                 generate_report=True,
                 allow_completed_only=args.allow_completed_only,
-                selected_labels=args.cell_label)
+                selected_labels=args.cell_label,
+                limit_training_to_roi=args.limit_training_to_roi)
 
 
 if __name__ == "__main__":

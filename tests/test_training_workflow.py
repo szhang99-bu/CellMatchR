@@ -14,7 +14,7 @@ import tifffile
 from cellmatchr.launcher import _browse_microsam_checkpoint, _validate_microsam_checkpoint
 from cellmatchr.retraining import (collect_source_examples, plan_examples,
                                   project_runs, _prepare_tiles,
-                                  microsam_architecture, select_training_labels,
+                                  microsam_architecture, select_training_labels, training_roi_mask,
                                   train_model)
 from cellmatchr.roi_editor import _preserve_prediction_baseline
 from cellmatchr.training_gallery import (composite_preview, project_preview_settings,
@@ -72,6 +72,54 @@ class TrainingWorkflowTests(unittest.TestCase):
         corrected[480:510, 480:510] = 4
         save_edited_mask(str(mask_path), channel, before, corrected)
         return folder, mask_path, baseline_path
+
+    def test_drawn_roi_blanks_only_exterior_in_staged_training_pairs(self):
+        project, run = self.project("current")
+        sample = "Slide_slice01_roi01_FULLRES_test"
+        folder, mask, _ = self.corrected_without_cell_review(run, sample)
+        edited = tifffile.imread(mask)
+        save_edited_mask(str(mask), 1, edited, np.where(edited == 3, 0, edited))
+        mask_original = mask.read_bytes()
+        raw = folder / f"{sample}_split_ch1.tif"
+        raw_original = raw.read_bytes()
+        masks = project / "VSI_Converted_TIFF" / "DONOTDELETE-MASK_FOR_VSI"
+        masks.mkdir(parents=True)
+        roi_path = masks / "Slide_slice01_roi01_test_mask_overview.tif"
+        y, x = np.ogrid[:32, :32]
+        tifffile.imwrite(roi_path, ((x + y) < 44).astype(np.uint8))
+        sources = [{"project": str(project), "seg_run": run.name, "channel": 1}]
+
+        scoped, skipped = collect_source_examples(sources)
+        self.assertEqual(skipped, [])
+        self.assertEqual(scoped[0]["erased_prediction_ids"], [2])
+        self.assertEqual(scoped[0]["original_count"], 2)
+        unrestricted, _ = collect_source_examples(sources, limit_training_to_roi=False)
+        self.assertEqual(unrestricted[0]["erased_prediction_ids"], [2, 3])
+        roi, _ = training_roi_mask(scoped[0]["training_roi_path"], edited.shape)
+        crop = (16, 720, 8, 752)
+        y0, y1, x0, x1 = crop
+        region = roi[y0:y1, x0:x1]
+        stage = self.root / "stage"
+        stage.mkdir()
+        shape = (y1 - y0, x1 - x0)
+        [scoped_pair] = _prepare_tiles(
+            dict(scoped[0], crop=crop), stage, 0, "brightfield_invert", shape, (0, 0), "microsam")
+        [unrestricted_pair] = _prepare_tiles(
+            dict(unrestricted[0], crop=crop), stage, 1, "brightfield_invert", shape, (0, 0), "microsam")
+        image, labels = map(tifffile.imread, scoped_pair)
+        full_image, full_labels = map(tifffile.imread, unrestricted_pair)
+        self.assertTrue((image[~region] == 0).all())
+        self.assertTrue((labels[~region] == 0).all())
+        self.assertTrue((full_image[~region] > 0).any())
+        np.testing.assert_array_equal(image[region], full_image[region])
+        np.testing.assert_array_equal(labels[region], full_labels[region])
+        self.assertEqual(raw.read_bytes(), raw_original)
+        self.assertEqual(mask.read_bytes(), mask_original)
+
+        roi_path.unlink()
+        no_examples, reasons = collect_source_examples(sources)
+        self.assertEqual(no_examples, [])
+        self.assertIn("drawn slide ROI missing or ambiguous", reasons[0])
 
     def test_saved_erase_and_draw_can_train_without_cell_review(self):
         project, run = self.project("current")

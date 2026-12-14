@@ -26,8 +26,9 @@ def zoom_viewer_camera(viewer: Any, magnification: float, x: float, y: float,
                        width: float, height: float, flipped: bool) -> None:
     """Zoom around the direct-touch pinch point in the Napari canvas."""
     old_zoom = max(float(viewer.camera.zoom), 1e-6)
-    factor = max(0.1, min(10.0, 1.0 + magnification))
-    new_zoom = max(1e-4, min(1e5, old_zoom * factor))
+    # Dampen direct iPad gestures so small finger movements allow fine zoom.
+    factor = max(0.8, min(1.25, 1.0 + 0.25 * magnification))
+    new_zoom = max(0.01, min(64.0, old_zoom * factor))
     center = list(viewer.camera.center)
     offset_x = x - width / 2
     offset_y = y - height / 2 if flipped else height / 2 - y

@@ -318,9 +318,11 @@ as RGB TIFFs, retaining the original colors for previews and compatible models.
 
 ## Step 1: Create or open a project
 
-1. Choose **New Project**, enter a name, and select a project output folder.
-2. Click **Create Project Folder**. CellMatchR creates
-   `cellmatchr_project.json` and output subfolders there.
+1. Choose **New Project**, enter a name, and select a folder path.
+2. Click **Create Project Folder**. By default, CellMatchR creates a folder
+   with the project name under that path. Uncheck **Create a new folder with
+   the project name** to use the selected path directly. The project file
+   and all output subfolders live there.
 3. For an existing project, choose **Open Existing Project** and select its
    `cellmatchr_project.json` file. Click **Load Project Settings** to enable
    **Next**. Confirm the restored input and selected run before processing.
@@ -767,10 +769,11 @@ an existing decision used Z, you can click the decision button or assign a new
 shortcut. Use notes and **Go Back** if you need to revise an earlier object.
 Decisions save as TSV files alongside the prediction files.
 
-To revisit uncertain cells, open **Review Individual Objects** and click
-**Review all MAYBE** in the sample chooser. It goes through previously saved
-MAYBE decisions across the selected segmentation run and channel. Use
-**Save & Next** to keep or change each label. The other decisions stay saved.
+To revisit uncertain cells, open **Review Individual Objects**. The sample
+chooser shows the saved MAYBE count by channel, with a dash for unreviewed
+images. Select an image and click **Review MAYBE** to review its uncertain
+cells, or choose **Review → Review all MAYBE across images…** to review a
+channel across the run. Use **Save & Next** to keep or change each label.
 
 For training, **YES**, **NO**, and **MAYBE** are cell labels and are targets by
 default. **ARTIFACT** marks an incorrect prediction. You can choose one or
@@ -1065,6 +1068,11 @@ including when you add images from other projects. Small exports or holdout regi
 keep their native pixels. StarDist pads tiles as needed for its network and
 Cellpose-SAM takes its fixed 256 × 256 network crops within the project tiles.
 The before/after report also uses the project tile geometry.
+
+**Limit training to the drawn slide ROI** is enabled by default. It blanks
+pixels outside the saved outline in training tiles and measures validation
+scores inside that outline. If a crop's ROI mask is missing, restore it or
+uncheck this option to train using the entire exported crop.
 
 | Setting | Meaning and practical effect |
 |---|---|

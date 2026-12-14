@@ -24,7 +24,7 @@ if __package__:
     from .file_paths import matching_paths, prediction_channel, read_tiff
     from .validation_state import (
         begin_review, finalize_if_ready, get_change_state,
-        get_review_decision, revise_saved_decision, saved_maybe_rows,
+        get_review_decision, revise_saved_decision, saved_maybe_rows, saved_review_rows,
         save_edited_mask, save_review_decision,
     )
 else:
@@ -33,7 +33,7 @@ else:
     from file_paths import matching_paths, prediction_channel, read_tiff
     from validation_state import (
         begin_review, finalize_if_ready, get_change_state,
-        get_review_decision, revise_saved_decision, saved_maybe_rows,
+        get_review_decision, revise_saved_decision, saved_maybe_rows, saved_review_rows,
         save_edited_mask, save_review_decision,
     )
 
@@ -1428,14 +1428,26 @@ class ProjectChooser:
         ttk.Button(f_frame, text="Browse", command=self.browse).pack(side=tk.LEFT)
         self.listbox = tk.Listbox(self.main_frame, height=15); self.listbox.pack(fill=tk.BOTH, expand=True, pady=5)
         self.listbox.bind('<Double-1>', self.launch)
+        self.listbox.bind('<<ListboxSelect>>', self._update_selected_actions)
         actions = ttk.Frame(self.main_frame)
         actions.pack(fill=tk.X)
-        self.btn = ttk.Button(actions, text="Launch selected sample",
+        style = ttk.Style(root)
+        style.configure("ChooseSample.TButton", font=("Arial", 13, "bold"), padding=(14, 10))
+        style.configure("ReviewMaybe.TButton")
+        style.map("ReviewMaybe.TButton",
+                  foreground=[("disabled", "#838383"), ("active", "white")],
+                  background=[("disabled", "#343434"), ("active", HIGHLIGHT)])
+        self.btn = ttk.Button(actions, text="Choose this image to analyze", style="ChooseSample.TButton",
                               command=self.launch, state=tk.DISABLED)
-        self.btn.pack(side=tk.LEFT)
-        self.maybe_btn = ttk.Button(actions, text="Review all MAYBE",
-                                    command=self.review_all_maybe, state=tk.DISABLED)
-        self.maybe_btn.pack(side=tk.LEFT, padx=(8, 0))
+        self.btn.pack(side=tk.RIGHT)
+        self.maybe_btn = ttk.Button(actions, text="Review MAYBE", style="ReviewMaybe.TButton",
+                                    command=self.review_selected_maybe, state=tk.DISABLED)
+        self.maybe_btn.pack(side=tk.LEFT)
+        menu = tk.Menu(root)
+        review_menu = tk.Menu(menu, tearoff=False)
+        review_menu.add_command(label="Review all MAYBE across images…", command=self.review_all_maybe)
+        menu.add_cascade(label="Review", menu=review_menu)
+        root.config(menu=menu)
         self.root.geometry("800x500"); self.load_last()
 
         # Pop in front of the CellMatchR launcher (which spawned this as a
@@ -1465,6 +1477,7 @@ class ProjectChooser:
         if f: self.main_folder = f; self.path_var.set(f); self.find(); open(CONFIG_FILE, 'w').write(f)
 
     def find(self):
+        previous = self._selected_sample()
         self.listbox.delete(0, tk.END)
         self.projects = []
         self.btn.config(state=tk.DISABLED)
@@ -1487,27 +1500,7 @@ class ProjectChooser:
             predicted_chs = get_predicted_channels(p)
 
             if predicted_chs:
-                validation_dir = os.path.join(p, VALIDATION_FOLDER_NAME)
-                os.makedirs(validation_dir, exist_ok=True)
-
-                status_parts = []
-                for ch in predicted_chs:
-                    s = get_channel_validation_status(p, ch)
-                    if s == "needs_review":
-                        n = len(get_change_state(p, ch, verify_hash=False)["pending_ids"])
-                        status_parts.append(f"ch{ch}: Review {n} changed")
-                    elif s == "review_updated":
-                        status_parts.append(f"ch{ch}: Review file updated")
-                    elif s == "mask_changed":
-                        status_parts.append(f"ch{ch}: Mask changed")
-                    else:
-                        icon = "✓" if s == "complete" else ("⟳" if s == "partial" else "✗")
-                        status_parts.append(f"ch{ch}:{icon}")
-                status_str = "  ".join(status_parts)
-
-                self.projects.append({"path": p, "channels": predicted_chs})
-                self.listbox.insert(tk.END, f"{d}  [{status_str}]")
-
+                project = {"path": p, "channels": predicted_chs}
             else:
                 # Fall back to PREDICTED_MASK_GLOB_PATTERN (legacy / config-overridden pattern)
                 mask_candidates = sorted(matching_paths(p, PREDICTED_MASK_GLOB_PATTERN))
@@ -1525,18 +1518,35 @@ class ProjectChooser:
                 validation_dir = os.path.join(p, VALIDATION_FOLDER_NAME)
                 os.makedirs(validation_dir, exist_ok=True)
                 out = os.path.join(validation_dir, OUTPUT_FILENAME)
-                stat = "Pending"
-                if os.path.exists(out):
-                    try:
-                        stat = f"In Progress ({len(pd.read_csv(out, sep=chr(9)))})"
-                    except Exception:
-                        pass
-                self.projects.append({"path": p, "mask": predicted_mask_path, "out": out, "channels": None})
-                self.listbox.insert(tk.END, f"{d}  [{stat}]")
+                project = {"path": p, "mask": predicted_mask_path, "out": out, "channels": None}
 
-        if self.projects:
-            self.btn.config(state=tk.NORMAL)
-            self.maybe_btn.config(state=tk.NORMAL)
+            counts = {}
+            for ch in predicted_chs or [None]:
+                rows = saved_review_rows(p, ch)
+                counts[ch] = (sum(row["Decision"].upper() == "MAYBE" for row in rows.values())
+                              if rows or get_channel_validation_status(p, ch) == "complete" else None)
+            project["maybe_counts"] = counts
+            parts = [
+                (f"ch{ch}: " if ch is not None else "") + (f"{count} MAYBE" if count is not None else "–")
+                for ch, count in counts.items()
+            ]
+            self.projects.append(project)
+            self.listbox.insert(tk.END, f"{d}  [{'   '.join(parts)}]")
+            if previous and previous["path"] == p:
+                self.listbox.selection_set(tk.END)
+        self._update_selected_actions()
+
+
+    def _selected_sample(self):
+        sel = self.listbox.curselection()
+        return self.projects[sel[0]] if sel and sel[0] < len(self.projects) else None
+
+
+    def _update_selected_actions(self, _event=None):
+        project = self._selected_sample()
+        self.btn.config(state=tk.NORMAL if project else tk.DISABLED)
+        has_maybe = project and any(project["maybe_counts"].values())
+        self.maybe_btn.config(state=tk.NORMAL if has_maybe else tk.DISABLED)
 
     def _select_channel_dialog(self, project_path, channels):
         """Prompt user to pick which channel to validate. Returns channel number or None."""
@@ -1584,23 +1594,34 @@ class ProjectChooser:
         dlg.wait_window()
         return result[0]
 
+    def review_selected_maybe(self):
+        project = self._selected_sample()
+        if project is None:
+            return
+        self.maybe_queue = deque((project, ch) for ch in project["channels"] or [None]
+                                 if saved_maybe_rows(project["path"], ch))
+        if not self.maybe_queue:
+            self.find()
+            return
+        self._open_next_maybe()
+
+
     def review_all_maybe(self):
-        channel = CONFIGURED_VAL_CHANNEL
-        channels = sorted({ch for project in self.projects for ch in project["channels"] or ()})
+        channels = sorted({ch for project in self.projects for ch, count in project["maybe_counts"].items()
+                           if count and ch is not None})
+        channel = CONFIGURED_VAL_CHANNEL if CONFIGURED_VAL_CHANNEL in channels else None
         if channel is None and channels:
             channel = channels[0] if len(channels) == 1 else self._select_channel_dialog(None, channels)
             if channel is None:
                 return
-        self.maybe_queue = deque(
-            (project, channel) for project in self.projects
-            if (channel in (project["channels"] or [None]))
-            and saved_maybe_rows(project["path"], channel)
-        )
-        if not self.maybe_queue:
-            suffix = f" for Channel {channel}" if channel is not None else ""
-            messagebox.showinfo("Review all MAYBE", f"No saved MAYBE decisions found{suffix}.", parent=self.root)
-            return
-        self._open_next_maybe()
+        self.maybe_queue = deque((project, channel) for project in self.projects
+                                 if project["maybe_counts"].get(channel)
+                                 and saved_maybe_rows(project["path"], channel))
+        if self.maybe_queue:
+            self._open_next_maybe()
+        else:
+            self.find()
+            messagebox.showinfo("Review all MAYBE", "No saved MAYBE decisions found.", parent=self.root)
 
     def _open_next_maybe(self):
         if not self.maybe_queue:

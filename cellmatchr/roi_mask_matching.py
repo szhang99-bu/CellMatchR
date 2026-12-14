@@ -13,7 +13,7 @@ else:
 def normalize_name_for_matching(name):
     name = unicodedata.normalize("NFC", os.path.basename(name)).casefold()
     # Sample names can contain meaningful dots. Strip only known extensions.
-    name = re.sub(r"\.(roi|tif|tiff|czi|lif|nd2|oib|oif|png)$", "", name)
+    name = re.sub(r"\.(roi|zip|tif|tiff|czi|lif|nd2|oib|oif|png)$", "", name)
     name = re.sub(r"_predict_original_ch\d+(?:_.*)?$", "", name)
     name = re.sub(r"(?:_mask_overview|_vertices_overview_yx|_overview|_split_ch\d+)$", "", name)
     name = re.sub(r"(^|_)fullres(?=_|$)", "_", name)

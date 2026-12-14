@@ -175,7 +175,7 @@ available across upgrades. [Troubleshooting](docs/usage.md#troubleshooting-by-sy
 
 ## Run your first project
 
-1. **Create a project** and choose an output folder.
+1. **Create a project** and choose where its named output folder will go.
 2. **Select images.** Use **Confocal** to read images directly. Use **Slide scanner**
    to draw and name regions in a VSI, Leica slide-scanner LIF, tiled Zeiss CZI,
    TIFF, or BigTIFF.

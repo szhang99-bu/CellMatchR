@@ -1348,19 +1348,19 @@ class CellMatchrLauncher:
             )
         return g
 
-    def _path_row(self, card: tk.Frame, label: str, key: str) -> None:
+    def _path_row(self, card: tk.Frame, label: str, key: str, *, variable=None) -> None:
         tk.Label(card, text=label, bg=CARD, fg=FG, font=FONT).pack(
             anchor="w", pady=(6, 2)
         )
         row = tk.Frame(card, bg=CARD)
         row.pack(fill="x")
-        tk.Entry(row, textvariable=self._vars[key], bg=BG, fg=FG,
+        tk.Entry(row, textvariable=self._vars[key] if variable is None else variable, bg=BG, fg=FG,
                  insertbackground=FG, relief="flat", font=FONT, width=56).pack(
             side="left"
         )
         tk.Button(
             row, text="Browse",
-            command=lambda k=key: self._browse_dir(k),
+            command=lambda: self._browse_dir(key, variable=variable),
             bg=CARD, fg=MUTED, relief="flat", font=FONT, padx=6,
         ).pack(side="left", padx=4)
 
@@ -1476,7 +1476,7 @@ class CellMatchrLauncher:
         )
         return bool(second)
 
-    def _browse_dir(self, key: str) -> None:
+    def _browse_dir(self, key: str, *, variable=None) -> None:
         # Guard the input folder of an existing project behind two warnings,
         # so it can't be reset by accident (which would orphan saved outputs).
         if (key == "input_root_folder"
@@ -1489,7 +1489,7 @@ class CellMatchrLauncher:
         p = filedialog.askdirectory(parent=self.root)
         self.root.attributes("-topmost", False)
         if p:
-            self._vars[key].set(p)
+            (self._vars[key] if variable is None else variable).set(p)
 
     # ------------------------------------------------------------------
     # Spinner helpers
@@ -2280,6 +2280,10 @@ class CellMatchrLauncher:
 
         # ── New project pane ──────────────────────────────────────────
         self._pane_new = tk.Frame(mode_card, bg=CARD)
+        if not hasattr(self, "_new_project_parent"):
+            self._new_project_parent = tk.StringVar(value=self._vars["project_output_folder"].get())
+            self._new_project_subfolder = tk.BooleanVar(value=True)
+            self._created_project_folder = None
 
         g = tk.Frame(self._pane_new, bg=CARD)
         g.pack(fill="x")
@@ -2291,9 +2295,13 @@ class CellMatchrLauncher:
                  insertbackground=FG, relief="flat", font=FONT, width=44).grid(
             row=0, column=1, sticky="w", pady=6, padx=8)
 
-        self._path_row(self._pane_new,
-                       "Project output folder  (all results go into subfolders here):",
-                       "project_output_folder")
+        self._path_row(self._pane_new, "Folder path", "project_output_folder",
+                       variable=self._new_project_parent)
+        tk.Checkbutton(
+            self._pane_new, text="Create a new folder with the project name",
+            variable=self._new_project_subfolder, bg=CARD, fg=FG,
+            selectcolor=CARD, activebackground=CARD, font=FONT,
+        ).pack(anchor="w", pady=(4, 0))
 
         tk.Label(
             self._pane_new,
@@ -2377,18 +2385,38 @@ class CellMatchrLauncher:
             self._update_project_navigation()
 
     def _create_project(self) -> None:
-        self._sync_vars_to_config()
-        folder = self.config.get("project_output_folder", "").strip()
-        if not folder:
+        parent = self._new_project_parent.get().strip()
+        if not parent:
             self._proj_status.config(text="⚠  Set a project output folder first.", fg=RED)
             return
         try:
-            os.makedirs(folder, exist_ok=True)
-            if not os.path.isfile(os.path.join(folder, PROJECT_CONFIG_FILE)):
+            folder = Path(parent).expanduser()
+            if self._new_project_subfolder.get():
+                name = self._vars["project_name"].get().strip()
+                if (not name or name in (".", "..") or name.endswith(".")
+                        or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+                        or re.fullmatch(r"(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])",
+                                        name.split(".")[0], re.IGNORECASE)):
+                    raise ValueError("Enter a project name that can be used as a folder name.")
+                folder /= name
+            folder = folder.resolve()
+            project_file = folder / PROJECT_CONFIG_FILE
+            new_project = not project_file.exists()
+            if not new_project and folder != self._created_project_folder:
+                raise ValueError("This folder already contains a CellMatchR project. Open it or choose another folder.")
+            os.makedirs(filesystem_path(folder), exist_ok=True)
+            self._sync_vars_to_config()
+            project_config = dict(self.config, project_output_folder=str(folder))
+            if new_project:
                 for key in ("seg_step_run", "seg_new_run_name", "seg_draft_settings"):
-                    self.config.pop(key, None)
-            save_config(self.config)
-            save_project_config(self.config)
+                    project_config.pop(key, None)
+                project_config.update(ana_measurements=None, ana_measurement_output=True,
+                                      ana_imports=[], ana_reviewed_only=False, ana_iou_report=None)
+            write_json_atomically(project_file, project_config)
+            self._created_project_folder = folder
+            self.config = project_config
+            self._vars["project_output_folder"].set(str(folder))
+            save_config(project_config)
             self._update_project_display()
             self._proj_status.config(text=f"✔  Project folder ready: {folder}", fg=GREEN)
         except Exception as exc:
@@ -7465,6 +7493,11 @@ class CellMatchrLauncher:
                   padx=10, pady=5).pack(anchor="w", pady=(4, 0))
 
         labels_card = self._card(parent, "Cell labels to train")
+        limit_training_to_roi_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(labels_card, text="Limit training to the drawn slide ROI",
+                       variable=limit_training_to_roi_var, command=lambda: refresh_gallery(),
+                       bg=CARD, fg=FG, selectcolor=BG, activebackground=CARD,
+                       font=FONT).pack(anchor="w")
         tk.Label(labels_card, text=(
             "Leave every label unchecked (default) to train on all cells kept in a saved "
             "corrected mask; individual cell verification is not required. Erased predictions "
@@ -7855,6 +7888,7 @@ class CellMatchrLauncher:
         def refresh_gallery(*_):
             gallery_state["generation"] += 1
             generation = gallery_state["generation"]
+            limit_training_to_roi = limit_training_to_roi_var.get()
             try:
                 specs = source_specs()
             except (ValueError, OSError, KeyError) as exc:
@@ -7880,7 +7914,8 @@ class CellMatchrLauncher:
                                                    unavailable_gallery_samples)
                     from .slide_roi_preview import slide_roi_for_sample
                     examples, skipped, unfinished = collect_source_examples(
-                        specs, with_review_status=True)
+                        specs, with_review_status=True,
+                        limit_training_to_roi=limit_training_to_roi)
                     unavailable = unavailable_gallery_samples(specs, examples, skipped)
                     display = {(os.path.normcase(os.path.realpath(spec["project"])), spec["seg_run"]):
                                project_preview_settings(
@@ -8042,6 +8077,8 @@ class CellMatchrLauncher:
                    "--sources-json", json.dumps(specs),
                    "--validation-mode", mode,
                    "--patch-target-incorrect", str(patch_target)]
+            if not limit_training_to_roi_var.get():
+                cmd.append("--no-limit-training-to-roi")
             if allow_completed_only:
                 cmd.append("--allow-completed-only")
             for word in sorted(selected_cell_labels()):

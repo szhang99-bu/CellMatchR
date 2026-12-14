@@ -37,6 +37,9 @@ from cellmatchr.microsam2 import DEFAULT_MODEL as MICROSAM2_DEFAULT_MODEL
 from cellmatchr.microsam2 import DISPLAY_NAME as MICROSAM2_DISPLAY, MicroSam2, preprocessing_name
 from cellmatchr.file_paths import is_appledouble_sidecar, prediction_channel, scan_image_files
 from cellmatchr.config import project_tile_geometry
+from cellmatchr.segmentation_acceleration import (
+    AccelerationLimits, AdaptiveTileWorkers, ResourceMonitor,
+)
 from cellmatchr.channel_checks import (
     ACQUISITION_NOTE, PROMPT_PREFIX, channel_summary, classify_channels, inspect_channels,
     read_channel_report, sample_label, tiff_axes_index, write_channel_report,
@@ -88,6 +91,7 @@ INPUT_TYPE = "czi"  # input routing metadata only; image processing is unchanged
 DRY_RUN = False
 TEST_RUN = False
 SKIP_SUBDIRS = False
+ACCELERATION_LIMITS = None
 
 # If TEST_RUN = True, only the first file is processed.
 # Debug PNGs are saved only when TEST_RUN=True and SAVE_DEBUG_IMAGES=True.
@@ -828,6 +832,7 @@ def segment_by_tiling(
     microsam2_model=None,
     native_brightfield=None,
     channel_profile=None,
+    acceleration=None,
     **generate_kwargs
 ):
     if ndim != 2:
@@ -915,63 +920,16 @@ def segment_by_tiling(
         if CELLPOSE_VARIANT != "cpsam":
             cellpose_options["channels"] = [0, 0]
 
-    debug_saved = 0
-    skipped_empty_tiles = 0
-    processed_tiles = 0
-    no_result_tiles = 0
-    filtered_empty_tiles = 0
-    written_tiles = 0
-
-    tile_records = []
-
-    for tile_index, corner_coord in enumerate(
-        tqdm(coords, desc="    Tiling Progress", leave=False)
-    ):
-        y0, x0 = corner_coord
-        above = bottom_edges.pop((y0, x0), None)
-        left = right_edge if x0 != xs[0] else None
-        right_edge = None
-
-        y1 = min(y0 + tile_shape[0], image_shape[0])
-        x1 = min(x0 + tile_shape[1], image_shape[1])
-
-        tile_slices_global = (
-            slice(y0, y1),
-            slice(x0, x1)
-        )
-
-        tile_data = image[tile_slices_global]
-        current_tile_shape = tile_data.shape
-
-        rec = {
-            "tile_index": tile_index,
-            "tile_y0": y0,
-            "tile_y1": y1,
-            "tile_x0": x0,
-            "tile_x1": x1,
-            "core_y0": None,
-            "core_y1": None,
-            "core_x0": None,
-            "core_x1": None,
-            "status": "started",
-            "raw_tile_max": float(tile_data.max()),
-            "raw_tile_mean": float(tile_data.mean()),
-            "n_raw_sam_masks": 0,
-            "n_filtered_labels": 0,
-            "max_label_after_write": int(max_id),
-        }
-
+    def predict_tile(corner, models):
+        y, x = corner
+        tile = (slice(y, y + tile_shape[0]), slice(x, x + tile_shape[1]))
+        tile_data = image[tile]
+        tile_slices_global = tile
         if do_skip_empty and not tile_has_enough_signal(
                 tile_data, min_raw_max=_min_raw_max, bright_thresh=_bright_thresh):
-            skipped_empty_tiles += 1
-            rec["status"] = "skipped_empty"
-            tile_records.append(rec)
-
-            print(f"    [SKIP EMPTY] tile {tile_index}: y={y0}:{y1}, x={x0}:{x1}")
-            continue
-
-        processed_tiles += 1
-
+            return "skipped_empty", None, None
+        predictor, segmenter, cellpose_model, stardist_model, microsam2_model = models
+        processed_uint8 = None
         if not native_input:
             processed_uint8, tile_data_rgb = preprocess_tile_for_sam(
                 tile_data, mode=mode)
@@ -1024,31 +982,84 @@ def segment_by_tiling(
                 labeled_tile = segmentation_result.astype(np.uint32)
             elif isinstance(segmentation_result, list):
                 if not segmentation_result:
-                    no_result_tiles += 1
-                    rec["status"] = "no_sam_result"
-                    tile_records.append(rec)
-                    if (
-                        should_save_debug_images()
-                        and debug_folder is not None
-                        and debug_saved < MAX_DEBUG_TILES
-                        and tile_index % DEBUG_TILE_EVERY_N == 0
-                    ):
-                        save_debug_pngs(debug_folder, tile_index, corner_coord,
-                                        tile_data, processed_uint8,
-                                        np.zeros(tile_data.shape, dtype=np.uint32), [])
-                        debug_saved += 1
-                    print(f"    [NO SAM RESULT] tile {tile_index}: y={y0}:{y1}, x={x0}:{x1}")
-                    continue
+                    return "no_sam_result", processed_uint8, None
                 labeled_tile = np.zeros(tile_data_rgb.shape[:2], dtype=np.uint32)
                 for i, mask_dict in enumerate(segmentation_result, 1):
                     labeled_tile[mask_dict["segmentation"]] = i
             else:
                 raise ValueError(f"Unexpected segmentation result type: {type(segmentation_result)}")
 
-        if labeled_tile.max() == 0:
+        return "predicted", processed_uint8, labeled_tile
+
+    primary = predictor, segmenter, cellpose_model, stardist_model, microsam2_model
+    tile_results = (acceleration.map_ordered(predict_tile, coords)
+                    if acceleration is not None and len(coords) > 1
+                    else ((corner, predict_tile(corner, primary)) for corner in coords))
+
+    debug_saved = 0
+    skipped_empty_tiles = 0
+    processed_tiles = 0
+    no_result_tiles = 0
+    filtered_empty_tiles = 0
+    written_tiles = 0
+
+    tile_records = []
+
+    for tile_index, (corner_coord, (status, processed_uint8, labeled_tile)) in enumerate(
+        tqdm(tile_results, total=len(coords), desc="    Tiling Progress", leave=False)
+    ):
+        y0, x0 = corner_coord
+        above = bottom_edges.pop((y0, x0), None)
+        left = right_edge if x0 != xs[0] else None
+        right_edge = None
+
+        y1 = min(y0 + tile_shape[0], image_shape[0])
+        x1 = min(x0 + tile_shape[1], image_shape[1])
+
+        tile_slices_global = (
+            slice(y0, y1),
+            slice(x0, x1)
+        )
+
+        tile_data = image[tile_slices_global]
+        current_tile_shape = tile_data.shape
+
+        rec = {
+            "tile_index": tile_index,
+            "tile_y0": y0,
+            "tile_y1": y1,
+            "tile_x0": x0,
+            "tile_x1": x1,
+            "core_y0": None,
+            "core_y1": None,
+            "core_x0": None,
+            "core_x1": None,
+            "status": "started",
+            "raw_tile_max": float(tile_data.max()),
+            "raw_tile_mean": float(tile_data.mean()),
+            "n_raw_sam_masks": 0,
+            "n_filtered_labels": 0,
+            "max_label_after_write": int(max_id),
+        }
+
+        if status == "skipped_empty":
+            skipped_empty_tiles += 1
+            rec["status"] = status
+            tile_records.append(rec)
+            print(f"    [SKIP EMPTY] tile {tile_index}: y={y0}:{y1}, x={x0}:{x1}")
+            continue
+
+        processed_tiles += 1
+        if labeled_tile is None or labeled_tile.max() == 0:
             no_result_tiles += 1
             rec["status"] = "no_sam_result"
             tile_records.append(rec)
+            if (labeled_tile is None and should_save_debug_images()
+                    and debug_folder is not None and debug_saved < MAX_DEBUG_TILES
+                    and tile_index % DEBUG_TILE_EVERY_N == 0):
+                save_debug_pngs(debug_folder, tile_index, corner_coord, tile_data, processed_uint8,
+                                np.zeros(tile_data.shape, dtype=np.uint32), [])
+                debug_saved += 1
             print(f"    [NO SAM RESULT] tile {tile_index}: y={y0}:{y1}, x={x0}:{x1}")
             continue
 
@@ -2428,6 +2439,53 @@ def main():
         return _run(resources)
 
 
+def _prediction_models(resources, device):
+    predictor = segmenter = cellpose_model = stardist_model = microsam2_model = None
+
+    if SEG_BACKEND == "microsam2":
+        microsam2_model = resources.enter_context(MicroSam2(MICROSAM2_MODEL, device))
+    elif SEG_BACKEND == "cellpose":
+        print(f"Segmentation backend: Cellpose {CELLPOSE_VARIANT}")
+        try:
+            from cellpose import models as _cp_models
+        except ImportError:
+            print("[ERROR] The Cellpose-SAM backend requires the 'cellpose' package.\n"
+                  "        Install it with:  pip install \"cellpose==4.1.1\"")
+            sys.exit(1)
+        if CELLPOSE_VARIANT == "cpsam":
+            chosen_model = CELLPOSE_MODEL_PATH or "cpsam"
+            if not CELLPOSE_MODEL_PATH:
+                print("[MODEL] Preparing Cellpose-SAM weights. First use downloads them.",
+                      flush=True)
+        else:
+            if CELLPOSE_MODEL_PATH:
+                raise ValueError("Legacy Cellpose choices cannot use a Cellpose-SAM "
+                                 "custom checkpoint; choose one model in Step 3.")
+            chosen_model = os.environ.get("CELLMATCHR_LEGACY_CELLPOSE_MODEL_PATH", "")
+            if not os.path.isfile(chosen_model):
+                raise RuntimeError("The legacy Cellpose model is not prepared. "
+                                   "Start the run from the CellMatchR app.")
+        cellpose_model = _cp_models.CellposeModel(
+            gpu=(device != "cpu"),
+            pretrained_model=chosen_model)
+        print("[MODEL] Cellpose weights ready. Generating predictions…", flush=True)
+        if not CHANNEL_MODEL_PROFILES:
+            print(f"  diameter={CELLPOSE_DIAMETER or 'auto'}  "
+                  f"flow_threshold={CELLPOSE_FLOW_THRESHOLD}  "
+                  f"cellprob_threshold={CELLPOSE_CELLPROB_THRESHOLD}")
+    elif SEG_BACKEND == "stardist":
+        from cellmatchr.stardist_runtime import StarDistRuntime
+        stardist_model = resources.enter_context(StarDistRuntime(
+            STARDIST_MODEL_PATH, check_device=ACCELERATION_LIMITS is not None))
+        print("[MODEL] StarDist weights ready. Generating predictions…", flush=True)
+        print("Segmentation backend: StarDist 2D")
+    else:
+        print(f"Segmentation backend: Micro-SAM (model {MODEL_TYPE})")
+        predictor, segmenter = load_microsam_model(MODEL_TYPE, device, CUSTOM_MODEL_PATH)
+
+    return predictor, segmenter, cellpose_model, stardist_model, microsam2_model
+
+
 def _run(resources):
     global MIN_OBJECT_SIZE, MAX_OBJECT_SIZE, MAX_MAJOR_MINOR_RATIO, RAW_MEAN_MIN, RAW_MEAN_MAX
     is_dry_run = DRY_RUN and not TEST_RUN
@@ -2521,56 +2579,50 @@ def _run(resources):
     # after this point only reuses channels with a receipt or saved review work.
     save_progress()
 
-    predictor = segmenter = cellpose_model = stardist_model = microsam2_model = None
+    if torch.cuda.is_available():
+        device = "cuda"
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        device = "mps"
+    else:
+        device = "cpu"
+    print(f"Using device: {device}")
 
-    if not is_dry_run:
-        if torch.cuda.is_available():
-            device = "cuda"
-        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            device = "mps"
-        else:
-            device = "cpu"
-        print(f"Using device: {device}")
+    monitor = baseline = acceleration = None
+    metal_workers = []
 
-        if SEG_BACKEND == "microsam2":
-            microsam2_model = resources.enter_context(MicroSam2(MICROSAM2_MODEL, device))
-        elif SEG_BACKEND == "cellpose":
-            print(f"Segmentation backend: Cellpose {CELLPOSE_VARIANT}")
-            try:
-                from cellpose import models as _cp_models
-            except ImportError:
-                print("[ERROR] The Cellpose-SAM backend requires the 'cellpose' package.\n"
-                      "        Install it with:  pip install \"cellpose==4.1.1\"")
-                sys.exit(1)
-            if CELLPOSE_VARIANT == "cpsam":
-                chosen_model = CELLPOSE_MODEL_PATH or "cpsam"
-                if not CELLPOSE_MODEL_PATH:
-                    print("[MODEL] Preparing Cellpose-SAM weights. First use downloads them.",
-                          flush=True)
-            else:
-                if CELLPOSE_MODEL_PATH:
-                    raise ValueError("Legacy Cellpose choices cannot use a Cellpose-SAM "
-                                     "custom checkpoint; choose one model in Step 3.")
-                chosen_model = os.environ.get("CELLMATCHR_LEGACY_CELLPOSE_MODEL_PATH", "")
-                if not os.path.isfile(chosen_model):
-                    raise RuntimeError("The legacy Cellpose model is not prepared. "
-                                       "Start the run from the CellMatchR app.")
-            cellpose_model = _cp_models.CellposeModel(
-                gpu=(device != "cpu"),
-                pretrained_model=chosen_model)
-            print("[MODEL] Cellpose weights ready. Generating predictions…", flush=True)
-            if not CHANNEL_MODEL_PROFILES:
-                print(f"  diameter={CELLPOSE_DIAMETER or 'auto'}  "
-                      f"flow_threshold={CELLPOSE_FLOW_THRESHOLD}  "
-                      f"cellprob_threshold={CELLPOSE_CELLPROB_THRESHOLD}")
-        elif SEG_BACKEND == "stardist":
-            from cellmatchr.stardist_runtime import StarDistRuntime
-            stardist_model = resources.enter_context(StarDistRuntime(STARDIST_MODEL_PATH))
-            print("[MODEL] StarDist weights ready. Generating predictions…", flush=True)
-            print("Segmentation backend: StarDist 2D")
-        else:
-            print(f"Segmentation backend: Micro-SAM (model {MODEL_TYPE})")
-            predictor, segmenter = load_microsam_model(MODEL_TYPE, device, CUSTOM_MODEL_PATH)
+    def metal_usage():
+        usage = [worker.metal_memory for worker in metal_workers]
+        return None if None in usage else sum(usage)
+
+    def load_models(stack):
+        models = _prediction_models(stack, device)
+        if ACCELERATION_LIMITS is not None and device == "mps" and models[-1] is not None:
+            worker = models[-1]
+            metal_workers.append(worker)
+            stack.callback(metal_workers.remove, worker)
+        return models
+
+    if ACCELERATION_LIMITS is not None:
+        try:
+            monitor = ResourceMonitor(
+                ACCELERATION_LIMITS, "cpu" if SEG_BACKEND == "stardist" else device, torch,
+                metal_usage=metal_usage if SEG_BACKEND == "microsam2" else None,
+            )
+            baseline = monitor.sample()
+        except (ImportError, AttributeError, OSError, RuntimeError, ValueError) as exc:
+            print(f"[ACCELERATION] Using one worker. Resource measurements unavailable: {exc}",
+                  flush=True)
+
+    models = load_models(resources)
+    predictor, segmenter, cellpose_model, stardist_model, microsam2_model = models
+    if baseline is not None and stardist_model is not None and stardist_model.cpu_only is not True:
+        print("[ACCELERATION] Using one worker. StarDist's GPU memory cannot be tracked reliably.",
+              flush=True)
+        baseline = None
+    if baseline is not None:
+        acceleration = resources.enter_context(AdaptiveTileWorkers(
+            monitor, baseline, models, load_models, _free_memory,
+        ))
 
     model_generation_options = {}
     if SEG_BACKEND == "microsam" and CUSTOM_MODEL_PATH:
@@ -2665,6 +2717,7 @@ def _run(resources):
                     native_brightfield=native_brightfield,
                     channel_profile=CHANNEL_MODEL_PROFILES.get(str(ch_to_predict)),
                     min_size=generation_minimum,
+                    acceleration=acceleration,
                     **model_generation_options
                 )
 
@@ -2747,7 +2800,7 @@ def _apply_config(config_path: str) -> None:
     global MODEL_TYPE, MICROSAM2_MODEL, MICROSAM2_PREPROCESS_MODE, PREPROCESS_MODE
     global MIN_OBJECT_SIZE, MAX_OBJECT_SIZE, MAX_MAJOR_MINOR_RATIO, RAW_MEAN_MIN, RAW_MEAN_MAX
     global TILE_SHAPE_2D, HALO_2D, FINAL_QC_DOWNSAMPLE
-    global DRY_RUN, TEST_RUN, SKIP_SUBDIRS
+    global DRY_RUN, TEST_RUN, SKIP_SUBDIRS, ACCELERATION_LIMITS
     global PER_CHANNEL_FILTERS_ENABLED, PER_CHANNEL_FILTERS
     global SEG_BACKEND, CELLPOSE_DIAMETER, CELLPOSE_FLOW_THRESHOLD, CELLPOSE_CELLPROB_THRESHOLD
     global CUSTOM_MODEL_PATH, CELLPOSE_MODEL_PATH, CELLPOSE_VARIANT, STARDIST_MODEL_PATH
@@ -2755,6 +2808,7 @@ def _apply_config(config_path: str) -> None:
 
     with open(config_path) as f:
         cfg = json.load(f)
+    ACCELERATION_LIMITS = AccelerationLimits.from_config(cfg)
 
     PROJECT_OUTPUT_FOLDER = str(cfg.get("project_output_folder") or "")
     PROJECT_CHANNEL_NAMES = str(cfg.get("val_channel_names") or "").split(",")

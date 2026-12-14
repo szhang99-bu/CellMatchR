@@ -40,6 +40,7 @@ from .microsam2 import (
 )
 from .file_paths import filesystem_path, is_appledouble_sidecar, matching_paths, prediction_channel
 from .file_paths import scan_image_files as _scanned_input_files, write_json_atomically
+from .segmentation_acceleration import AccelerationLimits
 from .model_wizard_archive import FOLDER as MODEL_PREVIEW_FOLDER
 from .model_download import DEFAULT_WIZARD_MODELS, DOWNLOADS_TITLE, MICROSAM_MODELS
 from .roi_mask_matching import (
@@ -819,6 +820,7 @@ class CellMatchrLauncher:
             "seg_microsam2_model", "seg_microsam2_preprocess_mode",
             "seg_custom_model_path", "seg_cellpose_model_path", "seg_cellpose_variant",
             "seg_stardist_model_path",
+            "seg_acceleration_cpu_percent", "seg_acceleration_ram_gib", "seg_acceleration_gpu_gib",
             "val_mask_pattern", "val_channel_names", "val_channel_colors",
             "ana_red_channel", "ana_pv_channel", "ana_iou_threshold",
             "ana_roi_cell_rule", "ana_roi_mask_folder", "ana_subfolder_name",
@@ -834,6 +836,7 @@ class CellMatchrLauncher:
         bool_fields = [
             "seg_test_run", "seg_dry_run", "seg_skip_subdirs", "seg_resume",
             "seg_per_channel_models_enabled",
+            "seg_dynamic_acceleration",
             "ana_enabled", "ana_coloc_enabled", "ana_save_qc",
         ]
         for k in str_fields:
@@ -2412,6 +2415,7 @@ class CellMatchrLauncher:
                     project_config.pop(key, None)
                 project_config.update(ana_measurements=None, ana_measurement_output=True,
                                       ana_imports=[], ana_reviewed_only=False, ana_iou_report=None)
+                project_config["seg_dynamic_acceleration"] = False
             write_json_atomically(project_file, project_config)
             self._created_project_folder = folder
             self.config = project_config
@@ -3603,11 +3607,45 @@ class CellMatchrLauncher:
             wraplength=660, justify="left",
         ).pack(anchor="w", pady=2)
 
+        acceleration_card = self._card(parent)
+        enabled = self._vars["seg_dynamic_acceleration"]
+        acceleration_settings = tk.Frame(acceleration_card, bg=CARD)
+
+        def show_acceleration_settings():
+            if enabled.get():
+                acceleration_settings.pack(fill="x", pady=(2, 0))
+            else:
+                acceleration_settings.pack_forget()
+
+        tk.Checkbutton(
+            acceleration_card, text="Dynamic Segmentation Acceleration",
+            variable=enabled, command=show_acceleration_settings,
+            bg=CARD, fg=FG, selectcolor=CARD, activebackground=CARD, font=FONT_BOLD,
+        ).pack(anchor="w")
+        tk.Label(
+            acceleration_card,
+            text="⚠ Uses more computing power and can heat up your computer significantly.",
+            bg=CARD, fg=YELLOW, font=FONT_BOLD, wraplength=730, justify="left",
+        ).pack(anchor="w", pady=(3, 0))
+        self._form_grid(acceleration_settings, [
+            ("Maximum system CPU (%):", "seg_acceleration_cpu_percent"),
+            ("Maximum system RAM (GiB):", "seg_acceleration_ram_gib"),
+            ("Maximum GPU memory (GiB):", "seg_acceleration_gpu_gib"),
+        ], col0_width=240)
+        tk.Label(
+            acceleration_settings,
+            text="Leave memory limits blank for Auto. The run starts with one worker and "
+                 "adds workers only while there is enough headroom.",
+            bg=CARD, fg=MUTED, font=FONT, wraplength=730, justify="left",
+        ).pack(anchor="w", pady=(5, 0))
+        show_acceleration_settings()
+
         # ── Run button + full log ────────────────────────────────────
         run_card = self._card(parent, "Run Segmentation")
         btn_row = tk.Frame(run_card, bg=CARD)
         btn_row.pack(anchor="w")
-        self._seg_setting_cards = (input_card, model_card, filt_card, tiling_card, flags_card)
+        self._seg_setting_cards = (input_card, model_card, filt_card, tiling_card, flags_card,
+                                   acceleration_card)
         if self._seg_model_locked:
             # Older single-model Cellpose runs recorded the model but did
             # not record its inference thresholds.
@@ -4442,6 +4480,11 @@ class CellMatchrLauncher:
         self._sync_vars_to_config()
         folder = self.config.get("input_root_folder", "").strip()
         channels = self.config.get("seg_channels", "").strip()
+        try:
+            AccelerationLimits.from_config(self.config)
+        except ValueError as exc:
+            self._seg_status.config(text=str(exc), fg=RED)
+            return
 
         if not folder:
             self._seg_status.config(text="⚠  No input folder set. Go to Step 2.", fg=RED)

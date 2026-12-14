@@ -78,8 +78,10 @@ def _load_stardist(StarDist2D, checkpoint):
 class StarDistRuntime:
     """Use an installed StarDist runtime or serve predictions from an isolated one."""
 
-    def __init__(self, checkpoint=""):
+    def __init__(self, checkpoint="", *, check_device=False):
         self.checkpoint = checkpoint
+        self.check_device = check_device
+        self.cpu_only = None
         self.process = None
 
     def __enter__(self):
@@ -87,8 +89,11 @@ class StarDistRuntime:
             from stardist.models import StarDist2D
         except (ImportError, OSError):
             python = _runtime()
+            args = [str(python), "-I", "-u", str(Path(__file__).resolve()), self.checkpoint]
+            if self.check_device:
+                args.append("--check-device")
             self.process = subprocess.Popen(
-                [str(python), "-I", "-u", str(Path(__file__).resolve()), self.checkpoint],
+                args,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=_environment())
             try:
                 self._result()
@@ -97,6 +102,8 @@ class StarDistRuntime:
                 raise
         else:
             self.model = _load_stardist(StarDist2D, self.checkpoint)
+            if self.check_device:
+                self.cpu_only = _cpu_only()
         return self
 
     def _result(self):
@@ -106,6 +113,8 @@ class StarDistRuntime:
             raise RuntimeError("The StarDist runtime stopped. See the model log.") from exc
         if "error" in status:
             raise RuntimeError(f"StarDist: {status['error']}")
+        if "cpu_only" in status:
+            self.cpu_only = status["cpu_only"]
         return labels
 
     def predict_instances(self, image):
@@ -126,7 +135,16 @@ class StarDistRuntime:
             self.process = None
 
 
-def _worker(checkpoint):
+def _cpu_only():
+    try:
+        import tensorflow as tf
+
+        return not tf.config.get_visible_devices("GPU")
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        return None
+
+
+def _worker(checkpoint, check_device=False):
     from contextlib import redirect_stdout
 
     protocol = sys.stdout.buffer
@@ -136,7 +154,7 @@ def _worker(checkpoint):
             from stardist.models import StarDist2D
 
             model = _load_stardist(StarDist2D, checkpoint)
-            _send(protocol, {"ready": True})
+            _send(protocol, {"ready": True, "cpu_only": _cpu_only() if check_device else None})
             while True:
                 try:
                     _, image = _receive(sys.stdin.buffer)
@@ -152,4 +170,4 @@ def _worker(checkpoint):
 if __name__ == "__main__":
     if os.name == "nt" and os.environ.get("CELLMATCHR_SETUP_MODEL") == "1":
         signal.signal(signal.SIGBREAK, signal.default_int_handler)
-    _worker(sys.argv[1])
+    _worker(sys.argv[1], check_device="--check-device" in sys.argv[2:])

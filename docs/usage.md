@@ -635,6 +635,26 @@ an image before a large run.
 
 ### Run and compare
 
+**Dynamic Segmentation Acceleration** is off by default. Turn it on before
+starting or resuming segmentation to let CellMatchR run tiles in parallel.
+This uses more computing power and can heat up your computer significantly.
+
+Set the maximum **system CPU (%)**, **system RAM (GiB)**, and **GPU memory
+(GiB)**. Blank memory fields use automatic budgets. The run starts with one
+worker and gradually adds more after sustained headroom, up to the number of
+logical CPU cores. It reduces the number of workers when resource pressure
+rises or extra workers slow tile prediction. The limits govern worker
+admission. A tile already running can briefly exceed a target, and the one
+worker needed to run segmentation stays available.
+
+With CUDA, the GPU cap uses the active device's VRAM usage. On Apple
+Silicon, Metal's working-set recommendation and available system RAM both
+constrain scaling because the GPU shares memory with the CPU. CPU-only
+systems use the CPU and RAM limits, including CPU-based StarDist. StarDist
+on GPU and other runtimes with unavailable GPU telemetry stay at one worker.
+Tile stitching order and segmentation
+resume records stay the same.
+
 Click **Run Segmentation**. **Test run** processes only the first file and
 saves per-tile debug PNGs. After an interruption, select the run at the top
 of Step 3 and click **Continue this run**. CellMatchR records each image channel after its prediction

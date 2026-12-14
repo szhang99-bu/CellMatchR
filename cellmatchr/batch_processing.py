@@ -15,6 +15,7 @@ from .config import PROJECT_CONFIG_FILE, channel_model_groups
 from .file_paths import filesystem_path, scan_image_files
 from .legacy_cellpose import segmentation_command
 from .roi_mask_matching import roi_mask_files
+from .segmentation_acceleration import AccelerationLimits
 from .slide_signal import is_brightfield
 
 
@@ -94,6 +95,10 @@ def batch_settings_issue(config):
             raise ValueError
     except (KeyError, TypeError, ValueError, OverflowError):
         return 2, "Check the object filters, tile sizes, and QC downsampling in Segmentation."
+    try:
+        AccelerationLimits.from_config(config)
+    except ValueError as exc:
+        return 2, str(exc)
 
     checkpoint_key = {"microsam": "seg_custom_model_path", "cellpose": "seg_cellpose_model_path",
                       "stardist": "seg_stardist_model_path", "microsam2": None}

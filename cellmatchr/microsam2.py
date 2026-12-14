@@ -307,6 +307,7 @@ class MicroSam2:
             raise ValueError(f"Unknown {DISPLAY_NAME} model: {model}")
         self.model, self.device = model, device
         self.process = None
+        self.metal_memory = None
 
     def __enter__(self):
         print(f"[MODEL] Checking {DISPLAY_NAME} setup for {self.model}…", flush=True)
@@ -328,6 +329,7 @@ class MicroSam2:
             raise RuntimeError(f"{DISPLAY_NAME} stopped. See the run log for details.") from exc
         if "error" in status:
             raise RuntimeError(f"{DISPLAY_NAME}: {status['error']}")
+        self.metal_memory = status.get("metal_memory")
         return result
 
     def predict(self, image):
@@ -363,6 +365,15 @@ def _worker(model, device):
     import torch
 
     protocol_out = sys.stdout.buffer
+
+    def memory_status():
+        if device == "mps":
+            try:
+                return {"metal_memory": torch.mps.driver_allocated_memory()}
+            except (AttributeError, RuntimeError):
+                pass
+        return {}
+
     with redirect_stdout(sys.stderr):
         try:
             from micro_sam.v2.automatic_segmentation import (
@@ -381,7 +392,7 @@ def _worker(model, device):
             traceback.print_exc()
             _send(protocol_out, {"error": str(exc)})
             return
-        _send(protocol_out, {"ready": True})
+        _send(protocol_out, {"ready": True, **memory_status()})
         while True:
             try:
                 _, image = _receive(sys.stdin.buffer)
@@ -391,7 +402,7 @@ def _worker(model, device):
                 options = {} if model in BASE_MODELS else {"min_size": 0}
                 labels = automatic_instance_segmentation(
                     predictor, segmenter, image, ndim=2, verbose=False, **options)
-                _send(protocol_out, {}, np.asarray(labels, dtype=np.uint32))
+                _send(protocol_out, memory_status(), np.asarray(labels, dtype=np.uint32))
             except Exception as exc:
                 traceback.print_exc()
                 _send(protocol_out, {"error": str(exc)})

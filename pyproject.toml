@@ -13,6 +13,7 @@ authors = [{ name = "Shiyu Zhang" }]
 dependencies = [
     "packaging>=23",
     "filelock>=3.12",
+    "psutil>=5.9",
     "numpy",
     "tifffile",
     "scikit-image",

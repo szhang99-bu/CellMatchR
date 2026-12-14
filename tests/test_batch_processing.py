@@ -41,6 +41,8 @@ class BatchProcessingTests(unittest.TestCase):
         exports.mkdir(parents=True)
         masks.mkdir()
         (exports / "slide.tif").touch()
+        (exports / "._slide.tif").touch()
+        (exports / "._slide_mask_overview.tif").touch()
         (masks / "slide_mask_overview.tif").touch()
         config = dict(self.config, input_type="vsi", slide_signal_type="brightfield")
         self.assertEqual(batch_input_folder(parent, config), exports.resolve())

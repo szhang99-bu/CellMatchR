@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import tifffile
 
+from .config import PROJECT_CONFIG_FILE, load_project_config, project_tile_geometry
 from .file_paths import filesystem_path, read_tiff, write_json_atomically
 from .roi_editor import _find_mask, _find_raw, _prediction_baseline_path
 from .validation_state import get_change_state, get_validation_tsv_path, repair_id_history
@@ -41,7 +42,7 @@ TRAINING_PRESETS = {
         "sampling_focus": "missed_cells",
     },
     "Default training": {
-        "description": "Use every ready corrected or verified sample once with the standard learning rate and a separate validation set.",
+        "description": "Use the standard learning rate and a separate validation set. Sample training tiles without extra weighting.",
         "epochs": 20, "learning_rate": 1e-5, "validation_percent": 20,
         "sampling_focus": "none",
     },
@@ -150,7 +151,8 @@ def export_trained_model(record: dict, destination: str) -> Path:
             shutil.copy2(source, checkpoint)
         portable_fields = ("name", "backend", "channel", "preprocess", "microsam_architecture",
                            "suggested_inference", "completed_at", "epochs", "training_rounds",
-                           "recorded_epochs", "history_complete", "selected_cell_labels")
+                           "recorded_epochs", "history_complete", "selected_cell_labels",
+                           "training_tiling")
         manifest = {key: record[key] for key in portable_fields if key in record}
         if manifest["backend"] == "microsam" and not manifest.get("microsam_architecture"):
             manifest["microsam_architecture"] = microsam_architecture(str(source))
@@ -197,7 +199,7 @@ def delete_managed_model(record_dir: str, project: str) -> None:
 def validate_advanced(backend: str, advanced: dict | None) -> dict:
     """Validate optional overrides before creating a model output folder."""
     settings = dict(advanced or {})
-    allowed = {"learning_rate", "batch_size", "patch_size", "validation_percent",
+    allowed = {"learning_rate", "batch_size", "validation_percent",
                "loss", "freeze_encoder", "sampling_focus"}
     unknown = settings.keys() - allowed
     if unknown:
@@ -207,15 +209,11 @@ def validate_advanced(backend: str, advanced: dict | None) -> dict:
         if not 0 < value <= 1:
             raise ValueError("Learning rate must be greater than 0 and at most 1")
         settings["learning_rate"] = value
-    for key, limit in (("batch_size", 64), ("patch_size", 2048)):
-        if key in settings:
-            value = int(settings[key])
-            if not 1 <= value <= limit or (key == "patch_size" and (value < 64 or value % 16)):
-                raise ValueError(f"{key.replace('_', ' ').capitalize()} must be 1–{limit}"
-                                 + (" and a multiple of 16 (at least 64)" if key == "patch_size" else ""))
-            settings[key] = value
-    if backend == "cellpose" and "patch_size" in settings and settings["patch_size"] != 256:
-        raise ValueError("Cellpose-SAM requires a fixed 256-pixel training patch")
+    if "batch_size" in settings:
+        value = int(settings["batch_size"])
+        if not 1 <= value <= 64:
+            raise ValueError("Batch size must be 1–64")
+        settings["batch_size"] = value
     if "validation_percent" in settings:
         value = int(settings["validation_percent"])
         if not 5 <= value <= 50:
@@ -484,8 +482,7 @@ def _accepted_manual_additions(sample: Path, channel: int,
         return 0
 
 
-def _focus_training_pairs(pairs: list[tuple[str, str]], examples: list[dict],
-                          focus: str) -> list[tuple[str, str]]:
+def _focus_training_pairs(pairs: list, examples: list[dict], focus: str) -> list:
     """Repeat difficult training samples only; validation samples stay untouched."""
     if focus == "none":
         return pairs
@@ -572,10 +569,7 @@ def _patch_validation_split(example: dict, target_incorrect: int,
 
 def _raw_fingerprint(path):
     """Identify identical pixels even when TIFF tags or compression differ."""
-    try:
-        image = tifffile.memmap(Path(filesystem_path(path)), mode="r")
-    except ValueError:
-        image = read_tiff(path)
+    image = _training_image(path)
     image = np.ascontiguousarray(image, dtype=image.dtype.newbyteorder("<"))
     digest = hashlib.sha256(repr((image.shape, image.dtype.str)).encode("ascii"))
     digest.update(memoryview(image).cast("B"))
@@ -690,12 +684,21 @@ def plan_examples(examples: list[dict], validation_mode: str,
     raise ValueError("Choose a validation approach before starting training")
 
 
-def _prepare_pair(example: dict, destination: Path, index: int,
-                  preprocess_mode: str) -> tuple[str, str]:
-    from .segmentation import preprocess_tile_for_sam
+def _training_image(path):
+    """Read just the accessed pixels of an uncompressed exported TIFF."""
+    try:
+        return tifffile.memmap(filesystem_path(path), mode="r")
+    except ValueError:
+        return read_tiff(path)
 
-    raw = read_tiff(example["raw"])
-    mask = read_tiff(example["mask"])
+
+def _prepare_tiles(example: dict, destination: Path, index: int,
+                   preprocess_mode: str, tile_shape: tuple[int, int],
+                   halo: tuple[int, int], backend: str) -> list[tuple[str, str]]:
+    from .segmentation import make_tile_coordinates, preprocess_tile_for_sam
+
+    raw = _training_image(example["raw"])
+    mask = _training_image(example["mask"])
     if raw.ndim != 2 or mask.ndim != 2 or raw.shape != mask.shape:
         raise ValueError(f"{example['sample']}: raw image and mask must be matching 2D arrays")
     if example.get("crop"):
@@ -703,13 +706,28 @@ def _prepare_pair(example: dict, destination: Path, index: int,
         raw, mask = raw[y0:y1, x0:x1], mask[y0:y1, x0:x1]
         if not raw.size:
             raise ValueError(f"{example['sample']}: empty training crop")
-    processed, _rgb = preprocess_tile_for_sam(raw, mode=preprocess_mode)
-    curated = np.where(np.isin(mask, example["accepted_ids"]), mask, 0)
-    image_path = destination / f"image_{index:04d}.tif"
-    label_path = destination / f"labels_{index:04d}.tif"
-    tifffile.imwrite(filesystem_path(image_path), processed.astype(np.uint8))
-    tifffile.imwrite(filesystem_path(label_path), curated.astype(np.uint32))
-    return str(image_path), str(label_path)
+    coords = make_tile_coordinates(raw.shape, tile_shape, halo, verbose=False)
+    pairs = []
+    for tile_index, (y, x) in enumerate(coords):
+        box = (slice(y, y + tile_shape[0]), slice(x, x + tile_shape[1]))
+        labels = mask[box]
+        curated = np.where(np.isin(labels, example["accepted_ids"]), labels, 0)
+        if backend == "microsam":
+            # Avoid repeatedly sampling tiles that cannot supply an interactive prompt.
+            ids, counts = np.unique(curated, return_counts=True)
+            if not np.any((ids > 0) & (counts >= 5)):
+                continue
+        processed, _rgb = preprocess_tile_for_sam(raw[box], mode=preprocess_mode)
+        stem = f"{index:04d}_{tile_index:04d}"
+        image_path = destination / f"image_{stem}.tif"
+        label_path = destination / f"labels_{stem}.tif"
+        tifffile.imwrite(filesystem_path(image_path), processed.astype(np.uint8))
+        tifffile.imwrite(filesystem_path(label_path), curated.astype(np.uint32))
+        pairs.append((str(image_path), str(label_path)))
+    if len(pairs) != len(coords):
+        print(f"[TRAINING TILES] {example['sample']}: kept {len(pairs)}/{len(coords)} "
+              "tiles with a Micro-SAM training target of at least 5 px", flush=True)
+    return pairs
 
 
 def _remove_staging_data(stage: Path) -> None:
@@ -749,7 +767,7 @@ def _train_cellpose(train_pairs, val_pairs, output: Path, epochs: int,
         test_data=x_val, test_labels=y_val, n_epochs=epochs,
         learning_rate=settings.get("learning_rate", 1e-5),
         batch_size=settings.get("batch_size", 1),
-        bsize=settings.get("patch_size", 256), min_train_masks=1,
+        bsize=256, min_train_masks=1,
         save_path=str(output), model_name="cellmatchr_cellpose",
     )
     from .training_report import save_history
@@ -759,22 +777,35 @@ def _train_cellpose(train_pairs, val_pairs, output: Path, epochs: int,
 
 def _train_microsam(train_pairs, val_pairs, output: Path, epochs: int,
                     base_model: str, advanced: dict | None = None) -> str:
+    from torch.nn.functional import pad
+    from torch.utils.data import default_collate
     from micro_sam.training import default_sam_loader, train_sam
     from micro_sam.util import export_custom_sam_model
     from torch_em.data.sampler import MinInstanceSampler
 
     settings = advanced or {}
+
+    def collate_tiles(samples):
+        # Keep small fields at their true size unless a batch must share a shape.
+        height = max(raw.shape[-2] for raw, _ in samples)
+        width = max(raw.shape[-1] for raw, _ in samples)
+        padded = []
+        for raw, labels in samples:
+            padding = (0, width - raw.shape[-1], 0, height - raw.shape[-2])
+            padded.append((pad(raw, padding), pad(labels, padding)) if any(padding)
+                          else (raw, labels))
+        return default_collate(padded)
+
     def loader(pairs, is_train):
         return default_sam_loader(
             raw_paths=[p[0] for p in pairs], raw_key=None,
             label_paths=[p[1] for p in pairs], label_key=None,
-            patch_shape=(settings.get("patch_size", 256),) * 2,
+            patch_shape=settings["tile_shape"], with_padding=False,
             with_segmentation_decoder=True,
             batch_size=settings.get("batch_size", 1), num_workers=0,
-            n_samples=max(4, 4 * len(pairs)),
+            n_samples=len(pairs), collate_fn=collate_tiles,
             is_train=is_train, min_size=5,
-            sampler=MinInstanceSampler(2, min_size=5),
-            max_sampling_attempts=1000,
+            sampler=MinInstanceSampler(1, min_size=5, exclude_ids=[0]),
         )
 
     checkpoint = base_model if base_model and os.path.isfile(base_model) else None
@@ -816,21 +847,46 @@ def _train_stardist(train_pairs, val_pairs, output: Path, epochs: int,
     config = copy.deepcopy(pretrained.config)
     if "learning_rate" in settings:
         config.train_learning_rate = settings["learning_rate"]
-    if "batch_size" in settings:
-        config.train_batch_size = settings["batch_size"]
-    if "patch_size" in settings:
-        config.train_patch_size = (settings["patch_size"],) * 2
+    unique_pairs = list(dict.fromkeys(train_pairs + val_pairs))
+    shapes = {}
+    for image, _ in unique_pairs:
+        with tifffile.TiffFile(filesystem_path(image)) as tif:
+            shapes[image] = tif.series[0].shape
+    # StarDist requires a single patch shape divisible by its network's strides.
+    border = config.train_completion_crop if config.train_shape_completion else 0
+    divisors = pretrained._axes_div_by("YX")
+    largest_tile = (max(axis) for axis in zip(*shapes.values()))
+    config.train_patch_size = tuple(
+        ((size + divisor - 1) // divisor) * divisor + 2 * border
+        for size, divisor in zip(largest_tile, divisors))
+    config.train_batch_size = settings.get("batch_size", 1)
+    patch_pixels = int(np.prod(config.train_patch_size))
+    # StarDist assembles its entire loss-validation batch in memory at once.
+    config.train_n_val_patches = min(len(val_pairs), max(1, (4 * 1024**2) // patch_pixels))
+    prepared = {}
+    for image, labels in unique_pairs:
+        h, w = shapes[image]
+        region = (slice(border, border + h), slice(border, border + w))
+        normalized = tifffile.memmap(filesystem_path(image + ".float.tif"),
+                                     shape=config.train_patch_size, dtype=np.float32)
+        normalized[region] = read_tiff(image) / np.float32(255)
+        if (h, w) == config.train_patch_size:
+            padded_labels = _training_image(labels)
+        else:
+            padded_labels = tifffile.memmap(filesystem_path(labels + ".padded.tif"),
+                                            shape=config.train_patch_size, dtype=np.uint32)
+            padded_labels[region] = read_tiff(labels)
+        prepared[image] = (normalized, padded_labels)
+    x_train, y_train = zip(*(prepared[image] for image, _ in train_pairs))
+    x_val, y_val = zip(*(prepared[image] for image, _ in val_pairs))
     if "loss" in settings:
         config.train_dist_loss = settings["loss"]
     trained = StarDist2D(config, name="cellmatchr_stardist",
                          basedir=str(output))
     trained.keras_model.set_weights(pretrained.keras_model.get_weights())
-    x_train = [read_tiff(p[0]).astype(np.float32) / 255 for p in train_pairs]
-    y_train = [read_tiff(p[1]) for p in train_pairs]
-    x_val = [read_tiff(p[0]).astype(np.float32) / 255 for p in val_pairs]
-    y_val = [read_tiff(p[1]) for p in val_pairs]
+    steps = (len(x_train) + config.train_batch_size - 1) // config.train_batch_size
     history = trained.train(x_train, y_train, validation_data=(x_val, y_val),
-                            epochs=epochs, steps_per_epoch=max(1, len(x_train) * 4))
+                            epochs=epochs, steps_per_epoch=max(1, steps))
     if isinstance(getattr(history, "history", None), dict):
         from .training_report import save_history
         save_history(output, history.history)
@@ -862,6 +918,10 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
     model_name = model_name.strip()
     if len(model_name) > 60 or any(ch in model_name for ch in "/\\\n\r\t"):
         raise ValueError("Model name must be at most 60 characters with no slashes or line breaks")
+    advanced = dict(advanced or {})
+    if advanced.pop("patch_size", None) is not None:
+        print("[TRAINING TILES] The project tile size in Step 3 replaces the former "
+              "training patch-size override.", flush=True)
     advanced = validate_advanced(backend, advanced)
     if backend == "stardist" and (importlib.util.find_spec("stardist") is None or
                                    importlib.util.find_spec("tensorflow") is None):
@@ -876,6 +936,10 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
     if os.path.basename(seg_run) != seg_run or not seg_run.startswith("Segmentation"):
         raise ValueError("Choose a segmentation run inside the project")
     project_path = Path(project).resolve()
+    project_config = load_project_config(str(project_path))
+    if project_config is None and (project_path / PROJECT_CONFIG_FILE).exists():
+        raise ValueError("Could not read the saved project settings. Reopen the project in Step 1.")
+    tile_shape, halo = project_tile_geometry(project_config or {})
     seg_folder = project_path / seg_run
     if sources is None:
         examples, skipped, unfinished = collect_examples(
@@ -943,17 +1007,30 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
     output.mkdir()
     stage = Path(tempfile.mkdtemp(prefix=".training_data_", dir=output))
     try:
-        train_pairs = [_prepare_pair(example, stage, i, preprocess_mode)
-                       for i, example in enumerate(train_examples)]
-        val_pairs = [_prepare_pair(example, stage, i + len(train_examples), preprocess_mode)
-                     for i, example in enumerate(val_examples)]
-        focus = advanced.get("sampling_focus", "none")
-        train_pairs = _focus_training_pairs(train_pairs, train_examples, focus)
-        print(f"Training {backend}: {len(train_examples)} training samples "
-              f"({len(train_pairs)} presentations; focus={focus}); "
-              f"validation: {len(val_pairs)} ({split['mode']}); channel {channel}",
+        print(f"[TRAINING TILES] Project size {tile_shape[0]} × {tile_shape[1]} px; "
+              f"halo {halo[0]} × {halo[1]} px per edge. Preparing reviewed images.",
               flush=True)
-        path = TRAINERS[backend](train_pairs, val_pairs, output, epochs, base_model, advanced)
+        staged = {}
+        for example in train_examples + val_examples:
+            if id(example) not in staged:
+                staged[id(example)] = _prepare_tiles(
+                    example, stage, len(staged), preprocess_mode, tile_shape, halo, backend)
+        train_groups = [staged[id(example)] for example in train_examples]
+        val_pairs = [pair for example in val_examples for pair in staged[id(example)]]
+        train_tile_count = sum(map(len, train_groups))
+        if not train_tile_count or not val_pairs:
+            split_name = "training" if not train_tile_count else "validation"
+            raise ValueError(f"No usable {split_name} tiles. Micro-SAM needs at least "
+                             "one reviewed cell of 5 pixels or more in a tile.")
+        focus = advanced.get("sampling_focus", "none")
+        train_pairs = [pair for group in _focus_training_pairs(train_groups, train_examples, focus)
+                       for pair in group]
+        print(f"Training {backend}: {train_tile_count} tiles from {len(train_examples)} samples "
+              f"({len(train_pairs)} presentations; focus={focus}); validation: "
+              f"{len(val_pairs)} tiles ({split['mode']}); channel {channel}",
+              flush=True)
+        trainer_settings = dict(advanced, tile_shape=tile_shape)
+        path = TRAINERS[backend](train_pairs, val_pairs, output, epochs, base_model, trainer_settings)
         result = {"backend": backend, "model_path": path, "channel": channel,
                   "model_relative_path": str(Path(path).relative_to(output)),
                   "name": model_name or f"{backend} channel {channel} {timestamp}",
@@ -965,6 +1042,9 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
                   "history_complete": history_complete,
                   "segmentation_run": seg_run, "preprocess": preprocess_mode,
                   "epochs": epochs, "advanced": advanced,
+                  "training_tiling": {"tile_shape": list(tile_shape), "halo": list(halo),
+                                      "training_tiles": train_tile_count,
+                                      "validation_tiles": len(val_pairs)},
                   "training_samples": [e["sample"] for e in train_examples],
                   "validation_samples": [e["sample"] for e in val_examples],
                   "training_images": [{"project": e["project"],
@@ -1006,6 +1086,7 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
                 report_path.write_text(json.dumps({
                     "status": "report_error", "model_path": path,
                     "message": result["report_error"], "validation_plan": split,
+                    "training_tiling": result["training_tiling"],
                     "training_sources": result["training_sources"],
                     "selected_cell_labels": result["selected_cell_labels"],
                     "unfinished_review": unfinished,
@@ -1030,7 +1111,7 @@ def main() -> None:
     parser.add_argument("--model-name", default="")
     parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--batch-size", type=int)
-    parser.add_argument("--patch-size", type=int)
+    parser.add_argument("--patch-size", type=int, help="Deprecated. Training uses the project's segmentation tiles.")
     parser.add_argument("--validation-percent", type=int)
     parser.add_argument("--loss", choices=("mae", "mse"))
     parser.add_argument("--freeze-encoder", choices=("yes", "no"))

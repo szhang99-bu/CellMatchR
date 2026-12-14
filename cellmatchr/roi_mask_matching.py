@@ -5,9 +5,9 @@ import re
 import unicodedata
 
 if __package__:
-    from .file_paths import filesystem_path
+    from .file_paths import filesystem_path, is_appledouble_sidecar
 else:
-    from file_paths import filesystem_path
+    from file_paths import filesystem_path, is_appledouble_sidecar
 
 
 def normalize_name_for_matching(name):
@@ -24,7 +24,8 @@ def roi_mask_files(folder):
     if not folder or not os.path.isdir(filesystem_path(folder)):
         return []
     with os.scandir(filesystem_path(folder)) as entries:
-        return sorted(entry.path for entry in entries if entry.is_file()
+        return sorted(entry.path for entry in entries if not is_appledouble_sidecar(entry.name)
+                      and entry.is_file()
                       and entry.name.lower().endswith((".tif", ".tiff", ".roi")))
 
 

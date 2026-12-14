@@ -113,6 +113,8 @@ class LifLauncherRoutingTests(TestCase):
             deep.parent.mkdir()
             for path in (direct, child, deep):
                 path.touch()
+            (root / "._direct.tif").touch()
+            (child.parent / "._sample.lif").touch()
 
             exts = CellMatchrLauncher._INPUT_EXTS
             self.assertEqual(

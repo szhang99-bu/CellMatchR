@@ -20,12 +20,12 @@ import napari
 import slideio
 
 try:
-    from .file_paths import filesystem_path
+    from .file_paths import filesystem_path, is_appledouble_sidecar
     from .lif_classify import classify_lif_image
     from .sidecar_input import install_sidecar_controls
     from .slide_tiff import TIFF_EXTENSIONS, TiffSlide, resize_overview as _resize_overview
 except ImportError:  # This file can also be launched directly as a script.
-    from file_paths import filesystem_path
+    from file_paths import filesystem_path, is_appledouble_sidecar
     from lif_classify import classify_lif_image
     from sidecar_input import install_sidecar_controls
     from slide_tiff import TIFF_EXTENSIONS, TiffSlide, resize_overview as _resize_overview
@@ -1786,7 +1786,8 @@ def saved_roi_exports(output_dir):
         with os.scandir(filesystem_path(folder)) as files:
             for entry in files:
                 match = pattern.fullmatch(entry.name)
-                if (not match or entry.name.upper().startswith("DEBUG_")
+                if (not match or is_appledouble_sidecar(entry.name)
+                        or entry.name.upper().startswith("DEBUG_")
                         or not entry.is_file() or entry.stat().st_size == 0):
                     continue
                 slide, scene, roi, name = match.groups()

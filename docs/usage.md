@@ -1012,7 +1012,7 @@ and are never relabeled ARTIFACT.
 | Preset | Epochs and learning rate | Training sample focus | Good first check |
 |---|---|---|---|
 | **High recall** | 20; `1e-5` | Repeat samples with human-added missed cells. | Fewer missed cells on the holdout. |
-| **Default training** | 20; `1e-5` | Use each ready corrected or verified sample once. | Compare with the starting model. |
+| **Default training** | 20; `1e-5` | Sample training tiles without extra weighting. | Compare with the starting model. |
 | **High precision** | 20; `1e-5` | Repeat samples with ARTIFACT or erased predictions. | Check that recall has not fallen. |
 | **Gentle follow-up** | 8; `3e-6` | No extra repetition. | Small, stable change from a saved model. |
 | **Recall follow-up** | 8; `3e-6` | Repeat missed-cell samples. | Better held-out recall. |
@@ -1039,14 +1039,22 @@ appropriate analysis filters.
 Open **Show advanced settings** only when you need to adjust the recipe.
 These values affect training, not the masks you have already reviewed.
 
+**Project training tiles** shows the active project's Step 3 tile height, width,
+and nominal overlap. A 256 px halo gives 512 px overlap between interior tiles.
+As in segmentation, the last tile aligns with the image edge and can overlap
+more. Training tiles the reviewed image exports after splitting off held-out data,
+including when you add images from other projects. Small exports or holdout regions
+keep their native pixels. StarDist pads tiles as needed for its network and
+Cellpose-SAM takes its fixed 256 × 256 network crops within the project tiles.
+The before/after report also uses the project tile geometry.
+
 | Setting | Meaning and practical effect |
 |---|---|
 | **Training epochs** | Number of passes through the training routine, from **1–500**. More epochs take longer and may help or overfit. The preset sets this first. A **Short trial** is a way to check the setup before committing to a longer run. |
 | **Preprocessing** | Image transformation used to prepare training inputs and recorded with the new model for later segmentation. Keep it consistent with the images and segmentation runs you intend to use. The initial value follows the current project's Step 3 preprocessing choice. See the mode table below. |
 | **Learning rate** | Size of each weight update. Larger values can change a model faster but may destabilize training; smaller values usually need more time. Enter a value greater than 0 and at most 1, such as `1e-5`. The preset fills this for Cellpose and Micro-SAM. A blank StarDist field uses that model's own default. |
-| **Batch size** | Number of image patches presented together for a training update. Leave blank for the backend default, or enter **1–64**. Larger batches may use more GPU or unified memory. Cellpose and Micro-SAM default to **1**; StarDist uses its pretrained configuration. |
-| **Patch size (px)** | Width and height of square training crops. Leave blank for the model default; otherwise enter **64–2048** in multiples of **16**. Smaller patches may fit in less memory but give less context. Cellpose uses a fixed **256-pixel** patch, so this control is hidden for Cellpose. Micro-SAM defaults to **256**; StarDist uses its pretrained configuration. This is a *training crop* and is different from the small patch reserved for validation. |
-| **Training sample focus** | `none` uses every training sample once. `missed_cells` repeats samples containing manually added target cells; `rejected_cells` repeats samples containing ARTIFACT or erased model predictions. Repetition applies only to training examples, never to held-out validation data. It can shift emphasis but does not guarantee a higher recall or precision. |
+| **Batch size** | Number of image patches presented together for a training update. Leave blank for **1**, or enter **1–64**. Larger batches may use more GPU or unified memory. |
+| **Training sample focus** | `none` samples tiles without extra weighting. `missed_cells` gives extra weight to tiles from samples containing manually added target cells. `rejected_cells` gives extra weight to tiles from samples with ARTIFACT or erased model predictions. This setting applies to training tiles. |
 | **Other starting model** / **Browse** | Select a compatible checkpoint outside the dropdown: a **file** for Cellpose or Micro-SAM, a **model folder** for StarDist. This becomes the starting weight source, not the output location. The dropdown is easier for built-in and previously saved models. |
 | **StarDist distance loss** | **Model default** keeps the selected model's distance loss. `mae` and `mse` are alternate losses for predicted object distances. This control appears only for StarDist; Cellpose and Micro-SAM use their built-in training losses. |
 | **Micro-SAM: keep image encoder frozen** | On by default. It trains the remaining trainable parts while keeping the image encoder weights fixed. Turning it off also updates the encoder, which can use more memory and may need more varied examples. This control appears only for Micro-SAM. |
@@ -1069,8 +1077,8 @@ before changing downstream object filters.
 
 Training is memory intensive. **At least 16 GB of GPU memory or unified Mac
 memory is recommended** for a practical retraining workflow; the exact need
-depends on model, image size, patch size, and batch size. Smaller machines may
-need smaller patches and batches, or a CPU run that takes much longer. Test a
+depends on the model, image size, project tile size, and batch size. Smaller machines may
+need smaller project tiles and batches, or a CPU run that takes much longer. Test a
 short run first rather than assuming a model will fit.
 
 | Backend | Native Windows training |
@@ -1361,7 +1369,7 @@ examples alone cannot establish generalization.
 | A folder failed during Large Batch Processing | Open `batch_report.json` to find the folder and check `batch.log` for the error. After correcting it, queue the affected folder for another batch. |
 | Analysis has blank or missing-channel rows | Verify both selected channels exist for each sample; see `analysis_errors.log`. |
 | Training cannot start | Include eligible corrected or verified masks, resolve outstanding decisions for any selected cell labels, choose a validation approach, and check that the starting model and backend dependencies are installed. A whole-image holdout needs two distinct image fields. The patch or in-sample choice can use one. |
-| Training runs out of memory | Reduce batch or patch size where supported, select a smaller model, or move training to a machine with more GPU/unified memory. |
+| Training runs out of memory | Reduce batch size or the tile size and halo in Step 3, select a smaller model, or move training to a machine with more GPU/unified memory. |
 
 For the macOS ZIP permission issue, run:
 

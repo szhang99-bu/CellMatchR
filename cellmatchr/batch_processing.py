@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 from .config import PROJECT_CONFIG_FILE, channel_model_groups
-from .file_paths import filesystem_path
+from .file_paths import filesystem_path, scan_image_files
 from .legacy_cellpose import segmentation_command
 from .roi_mask_matching import roi_mask_files
 from .slide_signal import is_brightfield
@@ -40,15 +40,10 @@ def _input_problem(folder, config, masks=None):
     if not folder.is_dir():
         return "Choose an existing image folder."
     try:
-        entries = list(folder.iterdir())
-        files = [p for p in entries if p.is_file()]
-        if not _direct_only(folder, config):
-            for sub in entries:
-                if sub.is_dir():
-                    files.extend(p for p in sub.iterdir() if p.is_file())
+        images = [Path(path) for path in scan_image_files(
+            folder, INPUT_EXTENSIONS, skip_subdirs=_direct_only(folder, config))]
     except OSError as exc:
         return f"Could not read the folder. {exc}"
-    images = [p for p in files if p.suffix.lower() in INPUT_EXTENSIONS]
     if config.get("input_type") == "vsi":
         if not images or any(p.suffix.lower() not in (".tif", ".tiff") for p in images):
             return "Choose exported slide TIFFs. Convert raw slide scans in Step 2 first."

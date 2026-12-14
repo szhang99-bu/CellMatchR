@@ -216,7 +216,8 @@ project’s settings. Each run saves separate results and a log under
    the model family, starting weights, a name for the new model, and a training
    preset. Leave cell labels unselected to use all kept cells, or check multiple
    labels from completed cell reviews for a specialized model. You can add images
-   from other projects and exclude images from this run.
+   from other projects and exclude images from this run. Training and validation
+   tile the reviewed images using the active project's Step 3 tile size and halo.
 3. Choose how to check the result. **Reserve one whole image** is recommended
    when you have at least two corrected images. Click **Start Retraining**, then
    compare the saved before/after report with the corrected masks.

@@ -35,7 +35,8 @@ else:
 
 from cellmatchr.microsam2 import DEFAULT_MODEL as MICROSAM2_DEFAULT_MODEL
 from cellmatchr.microsam2 import DISPLAY_NAME as MICROSAM2_DISPLAY, MicroSam2, preprocessing_name
-from cellmatchr.file_paths import prediction_channel
+from cellmatchr.file_paths import is_appledouble_sidecar, prediction_channel, scan_image_files
+from cellmatchr.config import project_tile_geometry
 from cellmatchr.channel_checks import (
     ACQUISITION_NOTE, PROMPT_PREFIX, channel_summary, classify_channels, inspect_channels,
     read_channel_report, sample_label, tiff_axes_index, write_channel_report,
@@ -103,8 +104,7 @@ NDIM = 2
 ALWAYS_USE_TILING = True
 
 # Your working settings
-TILE_SHAPE_2D = (2048, 2048)
-HALO_2D = (256, 256)
+TILE_SHAPE_2D, HALO_2D = project_tile_geometry({})
 
 
 # =============================================================================
@@ -553,7 +553,7 @@ def make_smart_tile_starts(image_size, tile_size, step_size):
     return starts
 
 
-def make_tile_coordinates(image_shape, tile_shape, halo):
+def make_tile_coordinates(image_shape, tile_shape, halo, *, verbose=True):
     step_y = max(1, tile_shape[0] - 2 * halo[0])
     step_x = max(1, tile_shape[1] - 2 * halo[1])
 
@@ -571,14 +571,15 @@ def make_tile_coordinates(image_shape, tile_shape, halo):
 
     coords = [(y, x) for y in y_starts for x in x_starts]
 
-    print("    Smart tiling:")
-    print(f"      Image shape: {image_shape}")
-    print(f"      Tile shape: {tile_shape}")
-    print(f"      Halo: {halo}")
-    print(f"      Step Y/X: {step_y}, {step_x}")
-    print(f"      Y starts: {y_starts}")
-    print(f"      X starts: {x_starts}")
-    print(f"      Total tiles: {len(coords)}")
+    if verbose:
+        print("    Smart tiling:")
+        print(f"      Image shape: {image_shape}")
+        print(f"      Tile shape: {tile_shape}")
+        print(f"      Halo: {halo}")
+        print(f"      Step Y/X: {step_y}, {step_x}")
+        print(f"      Y starts: {y_starts}")
+        print(f"      X starts: {x_starts}")
+        print(f"      Total tiles: {len(coords)}")
 
     return coords
 
@@ -1263,25 +1264,16 @@ def segment_by_tiling(
 # =============================================================================
 
 def find_input_files(root_folder):
-    input_paths = []
     exts = (".czi", ".lif", ".nd2", ".oib", ".oif", ".tif", ".tiff")
 
     print(f"Scanning for CZI, LIF, ND2, OIB/OIF and TIF files in: {root_folder}"
           + (" (root only, subfolders skipped)" if SKIP_SUBDIRS else " (+ one level of subfolders)"))
 
-    if not os.path.isdir(root_folder):
+    if not os.path.isdir(filesystem_path(root_folder)):
         print(f"[ERROR] Folder not found: {root_folder}")
-        return input_paths
+        return []
 
-    for entry in sorted(os.listdir(root_folder)):
-        full = os.path.join(root_folder, entry)
-        if os.path.isfile(full) and entry.lower().endswith(exts):
-            input_paths.append(full)
-        elif os.path.isdir(full) and not SKIP_SUBDIRS:
-            for fname in sorted(os.listdir(full)):
-                if fname.lower().endswith(exts):
-                    input_paths.append(os.path.join(full, fname))
-
+    input_paths = scan_image_files(root_folder, exts, skip_subdirs=SKIP_SUBDIRS)
     if input_paths:
         print(f"  Found {len(input_paths)} file(s) to process.")
     return input_paths
@@ -2213,7 +2205,19 @@ def _check_resume_sources(out_dir: str, sources: dict,
             )
         print("[WARNING] This earlier run has no input-source record. Continue "
               "only with its original input files; otherwise start a new run.")
-    elif recorded != sources:
+        return
+    if recorded != sources and isinstance(recorded, dict):
+        # Older runs recorded these metadata files as skipped inputs. Only
+        # drop those entries so real source and scene checks still apply.
+        skipped = set(previous.get("skipped", ()))
+        sidecars = {item["path"] for item in recorded.get("samples", ())
+                    if item["sample_name"] in skipped and is_appledouble_sidecar(item["path"])}
+        if sidecars:
+            recorded = {**recorded, **{
+                key: [item for item in recorded[key] if item["path"] not in sidecars]
+                for key in ("files", "samples")
+            }}
+    if recorded != sources:
         raise ValueError(
             "The input files or Leica scenes differ from the previous run. "
             "Return to the original input folder, or start a new segmentation "
@@ -2816,13 +2820,7 @@ def _apply_config(config_path: str) -> None:
         if cfg.get(src) is not None:
             globals()[dst] = float(cfg[src])
 
-    th = int(cfg.get("seg_tile_h", TILE_SHAPE_2D[0]))
-    tw = int(cfg.get("seg_tile_w", TILE_SHAPE_2D[1]))
-    TILE_SHAPE_2D = (th, tw)
-
-    hh = int(cfg.get("seg_halo_h", HALO_2D[0]))
-    hw = int(cfg.get("seg_halo_w", HALO_2D[1]))
-    HALO_2D = (hh, hw)
+    TILE_SHAPE_2D, HALO_2D = project_tile_geometry(cfg)
 
     if cfg.get("seg_dry_run") is not None:
         DRY_RUN = bool(cfg["seg_dry_run"])

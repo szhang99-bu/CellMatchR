@@ -3,6 +3,8 @@ CellMatchr configuration management.
 Config is stored as a flat JSON dict at ~/.cellmatchr/config.json.
 """
 
+from __future__ import annotations
+
 import json
 import os
 from pathlib import PurePosixPath, PureWindowsPath
@@ -170,6 +172,19 @@ def channel_model_run_identity(config, groups):
 
 
 PROJECT_CONFIG_FILE = "cellmatchr_project.json"
+
+
+def project_tile_geometry(config: dict) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Read the segmentation tile size and per-edge halo in Y, X order."""
+    keys = ("seg_tile_h", "seg_tile_w", "seg_halo_h", "seg_halo_w")
+    try:
+        height, width, halo_y, halo_x = (int(config.get(key, DEFAULT_CONFIG[key]))
+                                       for key in keys)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Tile and halo dimensions in Step 3 must be whole pixels") from exc
+    if min(height, width) <= 0 or min(halo_y, halo_x) < 0:
+        raise ValueError("In Step 3, use positive tile dimensions and a non-negative halo")
+    return (height, width), (halo_y, halo_x)
 
 
 def load_config() -> dict:

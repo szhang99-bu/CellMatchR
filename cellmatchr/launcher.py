@@ -24,14 +24,15 @@ from .channel_checks import (ACQUISITION_NOTE, PROMPT_PREFIX, blocked_samples, c
 from .config import (load_config, save_config, save_project_config,
                      load_project_config, CONFIG_PATH, DEFAULT_CONFIG, PROJECT_CONFIG_FILE,
                      PREPROCESS_LABELS, channel_model_groups, channel_model_profile,
-                     channel_model_run_identity, per_channel_model_enabled,
+                     channel_model_run_identity, per_channel_model_enabled, project_tile_geometry,
                      segmentation_model_profile, segmentation_preprocessing_modes)
 from .legacy_cellpose import segmentation_command
 from .microsam2 import (
     DEFAULT_MODEL as MICROSAM2_DEFAULT_MODEL, DISPLAY_NAME as MICROSAM2_DISPLAY,
     MODELS as MICROSAM2_MODELS, preprocessing_name as microsam2_preprocessing,
 )
-from .file_paths import filesystem_path, matching_paths, prediction_channel
+from .file_paths import filesystem_path, is_appledouble_sidecar, matching_paths, prediction_channel
+from .file_paths import scan_image_files as _scanned_input_files
 from .model_wizard_archive import FOLDER as MODEL_PREVIEW_FOLDER
 from .model_download import DEFAULT_WIZARD_MODELS, DOWNLOADS_TITLE, MICROSAM_MODELS
 from .roi_mask_matching import (
@@ -231,31 +232,13 @@ def _model_wizard_options(config):
     return models, defaults
 
 
-def _scanned_input_files(folder: str, extensions: tuple[str, ...],
-                         skip_subdirs: bool = False) -> list[str]:
-    """List the files segmentation scans: root and, optionally, one level down."""
-    if not folder or not os.path.isdir(folder):
-        return []
-    paths = []
-    for entry in sorted(os.listdir(folder)):
-        full = os.path.join(folder, entry)
-        if os.path.isfile(full) and entry.lower().endswith(extensions):
-            paths.append(full)
-        elif os.path.isdir(full) and not skip_subdirs:
-            for name in sorted(os.listdir(full)):
-                child = os.path.join(full, name)
-                if os.path.isfile(child) and name.lower().endswith(extensions):
-                    paths.append(child)
-    return paths
-
-
 def _first_confocal_preview_input(folder: str, extensions: tuple[str, ...],
                                   skip_subdirs: bool = False
                                   ) -> tuple[str, int | None] | None:
     """Pick a direct-read input and its confocal LIF scene, if applicable."""
     from .lif_classify import classify_lif_file
 
-    for path in _scanned_input_files(folder, extensions, skip_subdirs):
+    for path in _scanned_input_files(folder, extensions, skip_subdirs=skip_subdirs):
         if path.lower().endswith(".lif"):
             try:
                 result = classify_lif_file(path)
@@ -296,8 +279,8 @@ def _has_converter_roi_masks(folder: str) -> bool:
     """Check mask names without treating project-path characters as globs."""
     try:
         with os.scandir(folder) as files:
-            return any(item.is_file() and item.name.endswith(
-                "_mask_overview.tif") for item in files)
+            return any(not is_appledouble_sidecar(item.name) and item.is_file()
+                       and item.name.endswith("_mask_overview.tif") for item in files)
     except OSError:
         return False
 
@@ -1407,8 +1390,7 @@ class CellMatchrLauncher:
                 return
 
             skip_subdirs = bool(self._vars["seg_skip_subdirs"].get())
-            files = _scanned_input_files(
-                folder, self._INPUT_EXTS, skip_subdirs)
+            files = _scanned_input_files(folder, self._INPUT_EXTS, skip_subdirs=skip_subdirs)
             if not files:
                 return
 
@@ -3961,7 +3943,7 @@ class CellMatchrLauncher:
                 msg = f"Input folder not found:  {looked}"
             elif _scanned_input_files(
                     looked, self._INPUT_EXTS,
-                    bool(self._vars["seg_skip_subdirs"].get())):
+                    skip_subdirs=bool(self._vars["seg_skip_subdirs"].get())):
                 msg = ("No readable confocal input available for preview. "
                        "Check the file list in Step 2; slide-scanner LIF "
                        "files belong in Slide scanner mode.")
@@ -6448,6 +6430,18 @@ class CellMatchrLauncher:
             "Complete individual cell review to train specific labels such as YES, NO, or MAYBE."),
             bg=CARD, fg=MUTED, font=FONT, wraplength=720,
             justify="left").pack(anchor="w", pady=(0, 10))
+        try:
+            (height, width), (halo_y, halo_x) = project_tile_geometry(self.config)
+            overlap_y = min(2 * halo_y, height - 1)
+            overlap_x = min(2 * halo_x, width - 1)
+            tile_status = (f"Project training tiles · {height} × {width} px (H × W) · "
+                           f"{overlap_y} × {overlap_x} px nominal overlap\n"
+                           "Change tile size and halo in Step 3.")
+            tile_color = MUTED
+        except ValueError as exc:
+            tile_status, tile_color = str(exc), YELLOW
+        tk.Label(card, text=tile_status, bg=CARD, fg=tile_color, font=FONT,
+                 wraplength=720, justify="left").pack(anchor="w", pady=(0, 10))
         variants = self._find_variants(SUBFOLDER["seg"])
         if not variants:
             tk.Label(card, text="No segmentation runs found in this project.",
@@ -6569,7 +6563,7 @@ class CellMatchrLauncher:
                              "brightfield_invert"), state="readonly", width=24).grid(
                                  row=1, column=1, sticky="w", pady=3)
         advanced_vars = {key: tk.StringVar(value="") for key in
-                         ("learning_rate", "batch_size", "patch_size")}
+                         ("learning_rate", "batch_size")}
         sampling_focus_var = tk.StringVar(value="none")
         from .retraining import TRAINING_PRESETS
         preset_var = tk.StringVar(value="Default training")
@@ -6601,17 +6595,14 @@ class CellMatchrLauncher:
         apply_preset()
         advanced_labels = (
             ("Learning rate:", "learning_rate", "default: Cellpose/Micro-SAM 1e-5; StarDist model default"),
-            ("Batch size:", "batch_size", "blank = model default"),
-            ("Patch size (px):", "patch_size", "blank = model default; multiple of 16"),
+            ("Batch size:", "batch_size", "blank = 1"),
         )
-        advanced_rows = {}
         for index, (caption, key, hint) in enumerate(advanced_labels):
             label = tk.Label(advanced_grid, text=caption, bg=CARD, fg=FG,
                              font=FONT, anchor="w", width=22)
             label.grid(row=index + 2, column=0, sticky="w", pady=3)
             field = tk.Frame(advanced_grid, bg=CARD)
             field.grid(row=index + 2, column=1, sticky="ew", pady=3)
-            advanced_rows[key] = (label, field)
             tk.Entry(field, textvariable=advanced_vars[key], bg=BG, fg=FG,
                      insertbackground=FG, relief="flat", width=14).pack(side="left")
             tk.Label(field, text=hint, bg=CARD, fg=MUTED,
@@ -6861,9 +6852,6 @@ class CellMatchrLauncher:
             loss_row.pack_forget()
             freeze_row.pack_forget()
             manual_entry.configure(state="readonly" if backend_var.get() == "microsam" else "normal")
-            for widget in advanced_rows["patch_size"]:
-                (widget.grid_remove() if backend_var.get() == "cellpose"
-                 else widget.grid())
             if backend_var.get() == "stardist":
                 loss_row.pack(anchor="w", pady=3)
             elif backend_var.get() == "microsam":
@@ -7589,14 +7577,13 @@ class CellMatchrLauncher:
                             raise ValueError("Choose an existing starting model "
                                              + ("folder" if backend == "stardist" else "file"))
                     base_var.set(os.path.abspath(chosen))
-                if backend == "cellpose":
-                    advanced.pop("patch_size", None)
                 if backend == "stardist" and loss_var.get() != "Model default":
                     advanced["loss"] = loss_var.get()
                 if backend == "microsam" and not freeze_var.get():
                     advanced["freeze_encoder"] = False
                 advanced["sampling_focus"] = sampling_focus_var.get()
                 advanced = validate_advanced(backend, advanced)
+                project_tile_geometry(self.config)
             except ValueError as exc:
                 status.config(text=f"Check training settings: {exc}", fg=RED)
                 return

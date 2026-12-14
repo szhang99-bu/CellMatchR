@@ -40,7 +40,7 @@ from .microsam2 import (
 )
 from .file_paths import filesystem_path, is_appledouble_sidecar, matching_paths, prediction_channel
 from .file_paths import scan_image_files as _scanned_input_files, write_json_atomically
-from .segmentation_acceleration import AccelerationLimits
+from .segmentation_acceleration import AccelerationLimits, hardware_summary
 from .model_wizard_archive import FOLDER as MODEL_PREVIEW_FOLDER
 from .model_download import DEFAULT_WIZARD_MODELS, DOWNLOADS_TITLE, MICROSAM_MODELS
 from .roi_mask_matching import (
@@ -802,6 +802,8 @@ class CellMatchrLauncher:
         self._project_mode = "new"
 
         self._ana_ready_reports: set[Path] = set()
+        self._seg_hardware = None
+        self._seg_hardware_pending = False
         self._vars: dict = {}
         self._build_vars()
         self._build_layout()
@@ -3627,6 +3629,27 @@ class CellMatchrLauncher:
             text="⚠ Uses more computing power and can heat up your computer significantly.",
             bg=CARD, fg=YELLOW, font=FONT_BOLD, wraplength=730, justify="left",
         ).pack(anchor="w", pady=(3, 0))
+
+        detected = tk.Frame(acceleration_card, bg=CARD)
+        detected.pack(fill="x", pady=(8, 6))
+        detected.grid_columnconfigure(1, weight=1)
+        tk.Label(detected, text="Detected resources", bg=CARD, fg=ACCENT, font=FONT_BOLD).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 2))
+        self._seg_hardware_values = []
+        for row, title in enumerate(("System RAM", "GPU memory"), start=1):
+            tk.Label(detected, text=title, bg=CARD, fg=FG, font=FONT_BOLD).grid(
+                row=row, column=0, sticky="w", padx=(0, 16), pady=2)
+            value = tk.Label(detected, bg=CARD, fg=FG, font=FONT, wraplength=660, justify="left")
+            value.grid(row=row, column=1, sticky="w", pady=2)
+            self._seg_hardware_values.append(value)
+        self._seg_hardware_refresh = ttk.Button(
+            detected, text="Refresh readings", command=self._detect_segmentation_hardware)
+        self._seg_hardware_refresh.grid(row=0, column=2, rowspan=3, sticky="ne", padx=(10, 0))
+        if self._seg_hardware is None and not self._seg_hardware_pending:
+            self._detect_segmentation_hardware()
+        else:
+            self._show_segmentation_hardware()
+
         self._form_grid(acceleration_settings, [
             ("Maximum system CPU (%):", "seg_acceleration_cpu_percent"),
             ("Maximum system RAM (GiB):", "seg_acceleration_ram_gib"),
@@ -3689,6 +3712,49 @@ class CellMatchrLauncher:
             state="disabled",
         )
         self._seg_log.pack(fill="x", pady=(4, 0))
+
+    def _show_segmentation_hardware(self):
+        button = self._seg_hardware_refresh
+        if not button.winfo_exists():
+            return
+        if self._seg_hardware_pending:
+            readings = ("Checking system RAM…", "Checking GPU memory…")
+        else:
+            readings = self._seg_hardware or ("Reading unavailable", "Reading unavailable")
+        for label, reading in zip(self._seg_hardware_values, readings):
+            label.config(text=reading)
+        busy = self._seg_hardware_pending or getattr(self, "_seg_starting", False)
+        button.config(state="disabled" if busy else "normal")
+
+    def _detect_segmentation_hardware(self):
+        if self._seg_hardware_pending or getattr(self, "_seg_starting", False):
+            return
+        self._seg_hardware_pending = True
+        self._show_segmentation_hardware()
+
+        def finish(readings):
+            self._seg_hardware = readings
+            self._seg_hardware_pending = False
+            self._show_segmentation_hardware()
+
+        def read():
+            readings = None
+            try:
+                probe = subprocess.run(
+                    [sys.executable, self._script("segmentation_acceleration.py")],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=30,
+                    encoding="utf-8", env=dict(os.environ, PYTHONUTF8="1"),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                readings = hardware_summary(json.loads(probe.stdout.strip().splitlines()[-1]))
+            except (OSError, subprocess.SubprocessError, IndexError, KeyError, TypeError, ValueError):
+                pass
+            try:
+                self.root.after(0, finish, readings)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=read, daemon=True).start()
 
     # ------------------------------------------------------------------
     # Per-channel filter helpers

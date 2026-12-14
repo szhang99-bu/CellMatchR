@@ -14,6 +14,60 @@ from time import monotonic, perf_counter
 GIB = 1024 ** 3
 
 
+def torch_device(torch):
+    """Select the same available accelerator for prediction and hardware detection."""
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def detect_hardware(torch):
+    """Report system RAM and the usable GPU memory in a short-lived process."""
+    import psutil
+
+    ram = psutil.virtual_memory()
+    device = torch_device(torch)
+    hardware = {
+        "ram_total": ram.total,
+        "ram_available": ram.available,
+        "device": device,
+    }
+    try:
+        if device == "cuda":
+            hardware["gpu_name"] = torch.cuda.get_device_name()
+            hardware["gpu_free"], hardware["gpu_total"] = torch.cuda.mem_get_info()
+        elif device == "mps":
+            budget = torch.mps.recommended_max_memory()
+            if budget > 0:
+                hardware["metal_budget"] = budget
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        pass
+    return hardware
+
+
+def hardware_summary(hardware):
+    total = hardware["ram_total"] / GIB
+    available = hardware["ram_available"] / GIB
+    ram = f"{available:.1f} GiB available of {total:.1f} GiB"
+    device = hardware["device"]
+    if device == "cuda":
+        gpu = hardware.get("gpu_name") or "CUDA GPU"
+        if "gpu_total" in hardware:
+            gpu += (f" · {hardware['gpu_free'] / GIB:.1f} GiB free of "
+                    f"{hardware['gpu_total'] / GIB:.1f} GiB VRAM")
+        else:
+            gpu += " · VRAM reading unavailable"
+    elif device == "mps":
+        gpu = "Apple Metal · Shares system RAM"
+        if "metal_budget" in hardware:
+            gpu += f" · {hardware['metal_budget'] / GIB:.1f} GiB recommended budget"
+    else:
+        gpu = "CPU mode"
+    return ram, gpu
+
+
 @dataclass(frozen=True)
 class AccelerationLimits:
     cpu_percent: float
@@ -227,3 +281,10 @@ class AdaptiveTileWorkers:
                         self._resize(worker_limit)
                         print("[ACCELERATION] More workers did not improve tile throughput. "
                               "Keeping the faster worker count for this channel.", flush=True)
+
+
+if __name__ == "__main__":
+    import json
+    import torch
+
+    print(json.dumps(detect_hardware(torch)))

@@ -9,10 +9,35 @@ import numpy as np
 
 from cellmatchr.segmentation_acceleration import (
     AccelerationLimits, AdaptiveTileWorkers, GIB, ResourceMonitor, Usage,
+    detect_hardware, hardware_summary,
 )
 
 
 class AccelerationTests(unittest.TestCase):
+    def test_detected_cuda_hardware_shows_ram_and_physical_vram(self):
+        torch = SimpleNamespace(cuda=SimpleNamespace(
+            is_available=lambda: True, get_device_name=lambda: "Test CUDA GPU",
+            mem_get_info=lambda: (19 * GIB, 24 * GIB),
+        ))
+        with patch("psutil.virtual_memory", return_value=SimpleNamespace(total=64 * GIB, available=40 * GIB)):
+            ram, gpu = hardware_summary(detect_hardware(torch))
+        self.assertEqual(ram, "40.0 GiB available of 64.0 GiB")
+        self.assertEqual(gpu, "Test CUDA GPU · 19.0 GiB free of 24.0 GiB VRAM")
+
+    def test_detected_metal_budget_is_labeled_as_shared_memory(self):
+        torch = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: False),
+            backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
+            mps=SimpleNamespace(recommended_max_memory=lambda: 27 * GIB),
+        )
+        with patch("psutil.virtual_memory", return_value=SimpleNamespace(total=32 * GIB, available=16 * GIB)):
+            ram, gpu = hardware_summary(detect_hardware(torch))
+            torch.backends.mps.is_available = lambda: False
+            _, cpu_mode = hardware_summary(detect_hardware(torch))
+        self.assertEqual(ram, "16.0 GiB available of 32.0 GiB")
+        self.assertEqual(gpu, "Apple Metal · Shares system RAM · 27.0 GiB recommended budget")
+        self.assertEqual(cpu_mode, "CPU mode")
+
     def test_off_by_default_and_invalid_limits(self):
         self.assertIsNone(AccelerationLimits.from_config({"seg_acceleration_cpu_percent": "invalid"}))
         config = {"seg_dynamic_acceleration": True, "seg_acceleration_cpu_percent": "72.5",

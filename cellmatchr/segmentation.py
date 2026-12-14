@@ -38,7 +38,7 @@ from cellmatchr.microsam2 import DISPLAY_NAME as MICROSAM2_DISPLAY, MicroSam2, p
 from cellmatchr.file_paths import is_appledouble_sidecar, prediction_channel, scan_image_files
 from cellmatchr.config import project_tile_geometry
 from cellmatchr.segmentation_acceleration import (
-    AccelerationLimits, AdaptiveTileWorkers, ResourceMonitor,
+    AccelerationLimits, AdaptiveTileWorkers, ResourceMonitor, torch_device,
 )
 from cellmatchr.channel_checks import (
     ACQUISITION_NOTE, PROMPT_PREFIX, channel_summary, classify_channels, inspect_channels,
@@ -2579,12 +2579,7 @@ def _run(resources):
     # after this point only reuses channels with a receipt or saved review work.
     save_progress()
 
-    if torch.cuda.is_available():
-        device = "cuda"
-    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        device = "mps"
-    else:
-        device = "cpu"
+    device = torch_device(torch)
     print(f"Using device: {device}")
 
     monitor = baseline = acceleration = None

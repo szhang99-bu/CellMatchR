@@ -639,6 +639,11 @@ an image before a large run.
 starting or resuming segmentation to let CellMatchR run tiles in parallel.
 This uses more computing power and can heat up your computer significantly.
 
+**Detected resources** shows system RAM and available memory before you start.
+CUDA displays the detected GPU and its free and total VRAM. Apple Metal
+displays its recommended memory budget because it shares system RAM.
+Use **Refresh readings** to get a current snapshot.
+
 Set the maximum **system CPU (%)**, **system RAM (GiB)**, and **GPU memory
 (GiB)**. Blank memory fields use automatic budgets. The run starts with one
 worker and gradually adds more after sustained headroom, up to the number of

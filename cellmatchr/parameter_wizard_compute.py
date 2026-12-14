@@ -155,6 +155,8 @@ def _prepare_calibration_patch(image_path, scene, base_name, out_dir, channels, 
         selected_pixels = source_pixels(sources[selected])
         height, width = selected_pixels.shape[:2]
         source_dtype = selected_pixels.dtype
+        # Release the mapped file before TemporaryDirectory removes it on Windows.
+        del selected_pixels
         box = calibration_box(original, width, height)
         if box != original:
             reused.clear()

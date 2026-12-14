@@ -200,7 +200,8 @@ class WholeImageRepairTests(unittest.TestCase):
         self.assertEqual(ids, {10, 11, 12})
         with ZipFile(archive) as z:
             self.assertIsNone(z.testzip())
-            self.assertEqual(z.read("manual-additions-before-repair.tsv"), b"label_id\n7\n8\n")
+            additions = z.read("manual-additions-before-repair.tsv").decode("utf-8")
+            self.assertEqual(additions.splitlines(), ["label_id", "7", "8"])
             np.testing.assert_array_equal(tifffile.imread(io.BytesIO(z.read("mask-before-repair.tif"))), self.mask)
             self.assertEqual(json.loads(z.read("original-ids.json"))["archived_roi_ids"], [7,8])
         self.assertEqual(Path(_find_mask(str(self.field), 0)), self.path)

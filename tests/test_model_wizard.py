@@ -235,7 +235,8 @@ class ModelWizardTests(unittest.TestCase):
             log.write_text("Downloading file 'hvit_b_cells'\n100%|####\n"
                            "Downloading file 'hvit_b_cells_decoder'\n 3%|#\n")
             self.assertIn("decoder (file 2 of 2) (3%)", model_stage(log))
-            log.write_text("[MODEL] Downloading hvit_b_cells encoder (file 1 of 2) — 60% (0.8 MB/s)\n")
+            log.write_text("[MODEL] Downloading hvit_b_cells encoder (file 1 of 2) — 60% (0.8 MB/s)\n",
+                           encoding="utf-8")
             self.assertEqual(model_stage(log), "Downloading hvit_b_cells encoder (file 1 of 2) — 60% (0.8 MB/s)")
 
     def test_model_status_and_verified_offline_import(self):

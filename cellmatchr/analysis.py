@@ -1122,7 +1122,7 @@ def _iou_output(project_folder, predictions, report, prefix, summary, original):
             for column in columns.values():
                 summary[f"{report.key}_{column}"] = pd.to_numeric(pairs[column], errors="coerce").mean()
     pairs.to_csv(filesystem_path(f"{prefix}_{report.key}_matches.csv"), index=False)
-    print(f"  IoU ≥ {report.threshold:g} between Channels {first} and {second}: "
+    print(f"  IoU threshold {report.threshold:g} for Channels {first} and {second}: "
           f"{NO_IOU_FOUND if pairs.empty else f'{len(pairs)} matched pairs'}.")
     return pairs
 

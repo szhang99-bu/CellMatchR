@@ -78,7 +78,7 @@ class AnalysisInputReportTests(unittest.TestCase):
             self.assertTrue(sheet.cell(2, list(table.reset_index()).index("individual_objects_file") + 1).hyperlink)
             self.assertTrue((out / "project_analysis_summary.xlsx").is_file())
             self.assertIn("Individual-image analysis outputs are in the Segmentation folder",
-                          (out / "analysis_report.html").read_text())
+                          (out / "analysis_report.html").read_text(encoding="utf-8"))
             self.assertTrue((out / "analysis_first_image.png").is_file())
 
             config["ana_reviewed_only"] = False
@@ -93,7 +93,7 @@ class AnalysisInputReportTests(unittest.TestCase):
             config["ana_imports"] = [external]
             status = analyze()
             self.assertEqual(status["analyzed"], 1)
-            self.assertNotIn("IoU 1 &amp; 2", (out / "analysis_report.html").read_text())
+            self.assertNotIn("IoU 1 &amp; 2", (out / "analysis_report.html").read_text(encoding="utf-8"))
             self.assertNotIn("iou_matched_pair_count", pd.read_excel(path))
 
     def test_drawn_polygon_limits_all_measurements_and_multiple_iou_reports(self):
@@ -154,7 +154,7 @@ class AnalysisInputReportTests(unittest.TestCase):
             self.assertEqual(pairs.loc[12, "ch1_matched_max_intensity_ch3"], raw[4, 3] * 4)
             self.assertIn("ch2_matched_min_intensity_ch2", pairs)
             self.assertTrue((out / row.iou_ch2_ch3_matched_objects_file).is_file())
-            html = (out / "analysis_report.html").read_text()
+            html = (out / "analysis_report.html").read_text(encoding="utf-8")
             self.assertLess(html.index("Project-wide measurements"), html.index("First analyzed image"))
             self.assertIn("Channel 1 ROI", html)
             self.assertIn("IoU 2 &amp; 3", html)

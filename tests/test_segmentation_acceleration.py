@@ -8,21 +8,32 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from cellmatchr.segmentation_acceleration import (
-    AccelerationLimits, AdaptiveTileWorkers, GIB, ResourceMonitor, Usage,
+    AccelerationLimits, AdaptiveTileWorkers, GIB, ResourceMonitor, Usage, _metal_gpu_name,
     detect_hardware, hardware_summary,
 )
 
 
 class AccelerationTests(unittest.TestCase):
+    def test_single_metal_adapter_does_not_require_metal_version_metadata(self):
+        report = '{"SPDisplaysDataType": [{"sppci_model": "Apple M5 Max"}]}'
+        with patch("cellmatchr.segmentation_acceleration.subprocess.check_output", return_value=report):
+            self.assertEqual(_metal_gpu_name(), "Apple M5 Max")
+
     def test_detected_cuda_hardware_shows_ram_and_physical_vram(self):
         torch = SimpleNamespace(cuda=SimpleNamespace(
             is_available=lambda: True, get_device_name=lambda: "Test CUDA GPU",
             mem_get_info=lambda: (19 * GIB, 24 * GIB),
         ))
-        with patch("psutil.virtual_memory", return_value=SimpleNamespace(total=64 * GIB, available=40 * GIB)):
-            ram, gpu = hardware_summary(detect_hardware(torch))
+        with (
+            patch("psutil.virtual_memory", return_value=SimpleNamespace(total=64 * GIB, available=40 * GIB)),
+            patch("psutil.cpu_count", return_value=24),
+            patch("cellmatchr.segmentation_acceleration._cpu_model_name", return_value="Test CPU"),
+        ):
+            cpu, ram, gpu, memory = hardware_summary(detect_hardware(torch))
+        self.assertEqual(cpu, "Test CPU · 24 logical cores")
         self.assertEqual(ram, "40.0 GiB available of 64.0 GiB")
-        self.assertEqual(gpu, "Test CUDA GPU · 19.0 GiB free of 24.0 GiB VRAM")
+        self.assertEqual(gpu, "Test CUDA GPU · CUDA")
+        self.assertEqual(memory, "19.0 GiB free of 24.0 GiB VRAM")
 
     def test_detected_metal_budget_is_labeled_as_shared_memory(self):
         torch = SimpleNamespace(
@@ -30,13 +41,19 @@ class AccelerationTests(unittest.TestCase):
             backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
             mps=SimpleNamespace(recommended_max_memory=lambda: 27 * GIB),
         )
-        with patch("psutil.virtual_memory", return_value=SimpleNamespace(total=32 * GIB, available=16 * GIB)):
-            ram, gpu = hardware_summary(detect_hardware(torch))
+        with (
+            patch("psutil.virtual_memory", return_value=SimpleNamespace(total=32 * GIB, available=16 * GIB)),
+            patch("cellmatchr.segmentation_acceleration._cpu_model_name", return_value="Test CPU"),
+            patch("cellmatchr.segmentation_acceleration._metal_gpu_name", return_value="Test Apple GPU"),
+        ):
+            _, ram, gpu, memory = hardware_summary(detect_hardware(torch))
             torch.backends.mps.is_available = lambda: False
-            _, cpu_mode = hardware_summary(detect_hardware(torch))
+            _, _, cpu_mode, cpu_memory = hardware_summary(detect_hardware(torch))
         self.assertEqual(ram, "16.0 GiB available of 32.0 GiB")
-        self.assertEqual(gpu, "Apple Metal · Shares system RAM · 27.0 GiB recommended budget")
+        self.assertEqual(gpu, "Test Apple GPU · Metal")
+        self.assertEqual(memory, "Shares system RAM · 27.0 GiB recommended budget")
         self.assertEqual(cpu_mode, "CPU mode")
+        self.assertEqual(cpu_memory, "Unavailable in CPU mode")
 
     def test_off_by_default_and_invalid_limits(self):
         self.assertIsNone(AccelerationLimits.from_config({"seg_acceleration_cpu_percent": "invalid"}))

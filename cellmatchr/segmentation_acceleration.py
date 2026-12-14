@@ -7,7 +7,11 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass
 from itertools import islice
+import json
 from math import isfinite
+import platform
+import subprocess
+import sys
 from time import monotonic, perf_counter
 
 
@@ -23,6 +27,52 @@ def torch_device(torch):
     return "cpu"
 
 
+def _cpu_model_name():
+    try:
+        if sys.platform == "darwin":
+            return subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+                text=True, stderr=subprocess.DEVNULL, timeout=3,
+            ).strip()
+        if sys.platform == "win32":
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                name, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                return name.strip()
+        if sys.platform.startswith("linux"):
+            with open("/proc/cpuinfo", encoding="utf-8") as info:
+                for line in info:
+                    key, _, value = line.partition(":")
+                    if key.strip() in ("model name", "Hardware") and value.strip():
+                        return value.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return platform.processor() or platform.machine()
+
+
+def _metal_gpu_name():
+    try:
+        report = subprocess.check_output(
+            ["/usr/sbin/system_profiler", "SPDisplaysDataType", "-json"],
+            text=True, stderr=subprocess.DEVNULL, timeout=5,
+        )
+        adapters = json.loads(report).get("SPDisplaysDataType", [])
+        if len(adapters) == 1:
+            # macOS versions expose different Metal version fields. A sole
+            # adapter is unambiguous once PyTorch has confirmed MPS support.
+            return adapters[0].get("sppci_model") or adapters[0].get("_name")
+        metal_names = {entry.get("sppci_model") or entry.get("_name") for entry in adapters
+                       if entry.get("spdisplays_metal") == "spdisplays_supported"}
+        metal_names.discard(None)
+        if len(metal_names) == 1:
+            return next(iter(metal_names))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
+
 def detect_hardware(torch):
     """Report system RAM and the usable GPU memory in a short-lived process."""
     import psutil
@@ -30,6 +80,8 @@ def detect_hardware(torch):
     ram = psutil.virtual_memory()
     device = torch_device(torch)
     hardware = {
+        "cpu_name": _cpu_model_name(),
+        "cpu_count": psutil.cpu_count(),
         "ram_total": ram.total,
         "ram_available": ram.available,
         "device": device,
@@ -39,6 +91,7 @@ def detect_hardware(torch):
             hardware["gpu_name"] = torch.cuda.get_device_name()
             hardware["gpu_free"], hardware["gpu_total"] = torch.cuda.mem_get_info()
         elif device == "mps":
+            hardware["gpu_name"] = _metal_gpu_name()
             budget = torch.mps.recommended_max_memory()
             if budget > 0:
                 hardware["metal_budget"] = budget
@@ -48,24 +101,29 @@ def detect_hardware(torch):
 
 
 def hardware_summary(hardware):
+    cpu = hardware["cpu_name"] or "CPU model unavailable"
+    if hardware["cpu_count"]:
+        cpu += f" · {hardware['cpu_count']} logical cores"
     total = hardware["ram_total"] / GIB
     available = hardware["ram_available"] / GIB
     ram = f"{available:.1f} GiB available of {total:.1f} GiB"
     device = hardware["device"]
     if device == "cuda":
-        gpu = hardware.get("gpu_name") or "CUDA GPU"
+        gpu = f"{hardware['gpu_name']} · CUDA" if hardware.get("gpu_name") else "CUDA GPU"
         if "gpu_total" in hardware:
-            gpu += (f" · {hardware['gpu_free'] / GIB:.1f} GiB free of "
-                    f"{hardware['gpu_total'] / GIB:.1f} GiB VRAM")
+            gpu_memory = (f"{hardware['gpu_free'] / GIB:.1f} GiB free of "
+                          f"{hardware['gpu_total'] / GIB:.1f} GiB VRAM")
         else:
-            gpu += " · VRAM reading unavailable"
+            gpu_memory = "VRAM reading unavailable"
     elif device == "mps":
-        gpu = "Apple Metal · Shares system RAM"
+        gpu = f"{hardware['gpu_name']} · Metal" if hardware.get("gpu_name") else "Apple Metal"
+        gpu_memory = "Shares system RAM"
         if "metal_budget" in hardware:
-            gpu += f" · {hardware['metal_budget'] / GIB:.1f} GiB recommended budget"
+            gpu_memory += f" · {hardware['metal_budget'] / GIB:.1f} GiB recommended budget"
     else:
         gpu = "CPU mode"
-    return ram, gpu
+        gpu_memory = "Unavailable in CPU mode"
+    return cpu, ram, gpu, gpu_memory
 
 
 @dataclass(frozen=True)
@@ -284,7 +342,6 @@ class AdaptiveTileWorkers:
 
 
 if __name__ == "__main__":
-    import json
     import torch
 
     print(json.dumps(detect_hardware(torch)))

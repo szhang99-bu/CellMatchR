@@ -3636,7 +3636,7 @@ class CellMatchrLauncher:
         tk.Label(detected, text="Detected resources", bg=CARD, fg=ACCENT, font=FONT_BOLD).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 2))
         self._seg_hardware_values = []
-        for row, title in enumerate(("System RAM", "GPU memory"), start=1):
+        for row, title in enumerate(("CPU", "System RAM", "GPU", "GPU memory"), start=1):
             tk.Label(detected, text=title, bg=CARD, fg=FG, font=FONT_BOLD).grid(
                 row=row, column=0, sticky="w", padx=(0, 16), pady=2)
             value = tk.Label(detected, bg=CARD, fg=FG, font=FONT, wraplength=660, justify="left")
@@ -3644,7 +3644,7 @@ class CellMatchrLauncher:
             self._seg_hardware_values.append(value)
         self._seg_hardware_refresh = ttk.Button(
             detected, text="Refresh readings", command=self._detect_segmentation_hardware)
-        self._seg_hardware_refresh.grid(row=0, column=2, rowspan=3, sticky="ne", padx=(10, 0))
+        self._seg_hardware_refresh.grid(row=0, column=2, sticky="ne", padx=(10, 0))
         if self._seg_hardware is None and not self._seg_hardware_pending:
             self._detect_segmentation_hardware()
         else:
@@ -3718,9 +3718,9 @@ class CellMatchrLauncher:
         if not button.winfo_exists():
             return
         if self._seg_hardware_pending:
-            readings = ("Checking system RAM…", "Checking GPU memory…")
+            readings = ("Checking hardware…", "—", "—", "—")
         else:
-            readings = self._seg_hardware or ("Reading unavailable", "Reading unavailable")
+            readings = self._seg_hardware or ("Reading unavailable",) * 4
         for label, reading in zip(self._seg_hardware_values, readings):
             label.config(text=reading)
         busy = self._seg_hardware_pending or getattr(self, "_seg_starting", False)

@@ -188,8 +188,10 @@ available across upgrades. [Troubleshooting](docs/usage.md#troubleshooting-by-sy
    then **Individual Object Review** for per-cell decisions. Press **H** in
    the bulk editor to toggle predictions, or hold **Z** in the ROI Verifier
    to hide outlines until you release it. [Review guide](docs/usage.md#step-4-correct-and-validate-predictions)
-5. Run **Analysis** to create object tables and an Excel workbook. Follow
-   progress in the log below the run controls.
+5. In **Analysis**, choose which images and ROI measurements to include. For
+   multichannel segmentation, you can add more than one IoU comparison.
+   Click **Run Analysis** to generate per-object tables, Excel summaries, and
+   an HTML report. [Analysis guide](docs/usage.md#step-5-analyze-results)
 
 For detailed instructions on file formats, model choices, retraining, and
 troubleshooting, see the [user guide](docs/usage.md).

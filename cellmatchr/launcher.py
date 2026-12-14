@@ -9,6 +9,7 @@ import shutil
 import sys
 import subprocess
 import threading
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +17,12 @@ from uuid import uuid4
 import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext, messagebox, simpledialog
 
+from .analysis_import_dialog import AnalysisMaskDialog
+from .analysis_inputs import (analysis_samples, fully_reviewed, image_channels, import_external_images,
+                              import_project_run, sample_output_subfolder)
+from .analysis_measurements import (DEFAULT_METRICS, METRICS, default_measurements, iou_input_channels,
+                                    load_iou_reports, load_measurements, measurement, measurement_plan_problem,
+                                    parse_iou, roi_sources, roi_title)
 from .batch_processing import (BATCH_FOLDER, automatic_batch_masks, batch_input_folder,
                                batch_settings_issue, batch_target_problem, create_batch_folder,
                                run_batch)
@@ -32,7 +39,7 @@ from .microsam2 import (
     MODELS as MICROSAM2_MODELS, preprocessing_name as microsam2_preprocessing,
 )
 from .file_paths import filesystem_path, is_appledouble_sidecar, matching_paths, prediction_channel
-from .file_paths import scan_image_files as _scanned_input_files
+from .file_paths import scan_image_files as _scanned_input_files, write_json_atomically
 from .model_wizard_archive import FOLDER as MODEL_PREVIEW_FOLDER
 from .model_download import DEFAULT_WIZARD_MODELS, DOWNLOADS_TITLE, MICROSAM_MODELS
 from .roi_mask_matching import (
@@ -793,6 +800,7 @@ class CellMatchrLauncher:
         self._loaded_project_file = ""
         self._project_mode = "new"
 
+        self._ana_ready_reports: set[Path] = set()
         self._vars: dict = {}
         self._build_vars()
         self._build_layout()
@@ -1888,33 +1896,27 @@ class CellMatchrLauncher:
         files = []
         for filename in (
             "combined_analysis_summary.xlsx", "combined_analysis_summary.csv",
-            "analysis_run_summary.json", "analysis_errors.log",
+            "analysis_run_summary.json", "analysis_errors.log", "project_analysis_summary.xlsx",
+            "analysis_report.html", "analysis_first_image.png",
         ):
             path = os.path.join(output_dir, filename)
             if os.path.isfile(filesystem_path(path)):
                 files.append(path)
 
-        proj = self.config.get("project_output_folder", "").strip()
-        seg_root = os.path.join(proj, segmentation_run)
         configured = str(self.config.get("ana_subfolder_name") or
                          "analysis_results").strip()
-        subfolders = {configured, "analysis_results", "colocalization_analysis"}
-        if not os.path.isdir(filesystem_path(seg_root)):
-            return files
-        blocked = blocked_samples(seg_root)
-        for sample in os.listdir(filesystem_path(seg_root)):
-            if sample in blocked or sample.startswith((".", "DEBUG")):
-                continue
-            sample_dir = os.path.join(seg_root, sample)
-            if not os.path.isdir(filesystem_path(sample_dir)):
-                continue
+        bases = {configured, "analysis_results", "colocalization_analysis"}
+        for _, sample_dir, primary in self._analysis_inputs(segmentation_run):
+            sample = os.path.basename(sample_dir)
             output_pattern = re.compile(
-                rf"^{re.escape(sample)}_(?:summary\.csv|"
+                rf"^{re.escape(sample)}_(?:summary\.csv|measurements\.csv|iou(?:_ch\d+_ch\d+)?_matches\.csv|"
                 r"(?:channel_\d+|cell_of_interest|protein_marker)_object_table\.csv|"
                 r"channel_\d+_to_channel_\d+_(?:matches|iou_candidates)\.csv|"
+                r"(?:channel_\d+_roi|(?:intersection|union)_ch[\d_]+)_QC_overlay\.tif|"
                 r"roi_mask_resized\.tif|QC_(?:overlay|roi_preview)\.(?:tif|png))$"
             )
-            for subfolder in subfolders:
+            for base in bases:
+                subfolder = sample_output_subfolder(base, primary, segmentation_run)
                 results_dir = os.path.join(sample_dir, subfolder)
                 if not os.path.isdir(filesystem_path(results_dir)):
                     continue
@@ -5400,227 +5402,628 @@ class CellMatchrLauncher:
     # STEP 5 — Analysis
     # ==================================================================
 
+    def _build_measurement_picker(self, card, on_change):
+        panels = tk.Frame(card, bg=CARD)
+        panels.pack(fill="x", pady=(0, 6))
+        panels.columnconfigure(0, weight=1, minsize=230)
+        panels.columnconfigure(1, weight=2)
+
+        def list_panel(parent, height):
+            frame = tk.Frame(parent, bg=CARD)
+            frame.columnconfigure(0, weight=1)
+            items = tk.Listbox(frame, height=height, width=1, exportselection=False,
+                               bg=BG, fg=FG, selectbackground=ACTIVE,
+                               selectforeground=FG, relief="flat", font=FONT)
+            xbar = ttk.Scrollbar(frame, orient="horizontal", command=items.xview)
+            ybar = ttk.Scrollbar(frame, orient="vertical", command=items.yview)
+            items.config(xscrollcommand=xbar.set, yscrollcommand=ybar.set)
+            items.grid(row=0, column=0, sticky="ew")
+            ybar.grid(row=0, column=1, sticky="ns")
+            xbar.grid(row=1, column=0, sticky="ew")
+            frame.pack(fill="x", pady=(4, 6))
+            return items
+
+        left = tk.Frame(panels, bg=CARD)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 18))
+        right = tk.Frame(panels, bg=CARD)
+        right.grid(row=0, column=1, sticky="nsew")
+        tk.Label(left, text="ROI to analyze", bg=CARD, fg=FG, font=FONT_CARD_TITLE).pack(anchor="w")
+        sources_list = list_panel(left, 6)
+        tk.Label(left, text="Intersections use shared pixels. Unions use pixels from any selected channel. "
+                            "Each connected region is measured separately.",
+                 bg=CARD, fg=SECONDARY_FG, font=FONT, wraplength=245, justify="left").pack(anchor="w")
+
+        tk.Label(right, text="What to extract", bg=CARD, fg=FG, font=FONT_CARD_TITLE).pack(anchor="w")
+        raw_row = tk.Frame(right, bg=CARD)
+        raw_row.pack(fill="x", pady=(6, 4))
+        raw_var = tk.StringVar()
+        tk.Label(raw_row, text="Measure intensity on", bg=CARD, fg=FG, font=FONT).pack(side="left", padx=(0, 8))
+        raw_picker = ttk.Combobox(raw_row, textvariable=raw_var, width=13, state="readonly")
+        raw_picker.pack(side="left")
+        self._bind_combobox_scroll(raw_picker)
+
+        metric_frame = tk.Frame(right, bg=CARD)
+        metric_frame.pack(fill="x")
+        checked = {}
+        for index, (metric, (title, _, _)) in enumerate(METRICS.items()):
+            checked[metric] = tk.BooleanVar(value=metric in DEFAULT_METRICS)
+            tk.Checkbutton(metric_frame, text=title, variable=checked[metric],
+                           bg=CARD, fg=FG, activebackground=CARD, selectcolor=CARD,
+                           font=FONT, command=lambda: update_form()).grid(
+                               row=index // 2, column=index % 2, sticky="w")
+        ttk.Button(right, text="Add or update output", command=lambda: add_output()).pack(anchor="w", pady=(6, 8))
+
+        tk.Frame(card, bg=SECONDARY_FG, height=1).pack(fill="x", pady=(12, 14))
+        tk.Label(card, text="Selected outputs", bg=CARD, fg=FG, font=FONT_CARD_TITLE).pack(anchor="w")
+        table_frame = tk.Frame(card, bg=CARD)
+        table_frame.pack(fill="x", pady=(5, 8))
+        table_frame.columnconfigure(0, weight=1)
+        style = ttk.Style(card)
+        style.configure("Analysis.Treeview", background=BG, fieldbackground=BG,
+                        foreground=FG, rowheight=25, font=FONT)
+        style.map("Analysis.Treeview", background=[("selected", ACTIVE)], foreground=[("selected", FG)])
+        style.configure("Analysis.Treeview.Heading", font=FONT_BOLD)
+        plan_list = ttk.Treeview(table_frame, style="Analysis.Treeview", show="headings",
+                                 columns=("source", "intensity", "metrics"), height=4,
+                                 selectmode="browse")
+        for key, title, width in (("source", "ROI source", 255),
+                                   ("intensity", "Intensity channel", 150),
+                                   ("metrics", "Measurements", 430)):
+            plan_list.heading(key, text=title, anchor="w")
+            plan_list.column(key, width=width, minwidth=90, stretch=key == "metrics")
+        ybar = ttk.Scrollbar(table_frame, orient="vertical", command=plan_list.yview)
+        xbar = ttk.Scrollbar(table_frame, orient="horizontal", command=plan_list.xview)
+        plan_list.config(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+        plan_list.grid(row=0, column=0, sticky="ew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        xbar.grid(row=1, column=0, sticky="ew")
+        actions = tk.Frame(card, bg=CARD)
+        actions.pack(fill="x")
+        remove_button = ttk.Button(actions, text="Remove selected", command=lambda: remove_output())
+        remove_button.pack(side="left")
+        ttk.Button(actions, text="Use defaults", command=lambda: save_plan(None)).pack(side="left", padx=6)
+        hint = tk.Label(card, text="", bg=CARD, fg=YELLOW, font=FONT, wraplength=700, justify="left")
+        hint.pack(anchor="w")
+
+        available_sources = []
+        originals = {}
+        displayed = []
+
+        def update_form():
+            needs_raw = any(checked[key].get() for key, value in METRICS.items() if value[2])
+            raw_picker.config(state="readonly" if needs_raw and originals else "disabled")
+
+        def show_plan():
+            plan_list.delete(*plan_list.get_children())
+            try:
+                records = self.config.get("ana_measurements")
+                plan = default_measurements(self._ana_predicted) if records is None else load_measurements(records)
+                problem = measurement_plan_problem(plan, self._ana_predicted, self._ana_original) if plan else ""
+            except ValueError as exc:
+                plan, problem = [], str(exc)
+            displayed[:] = plan
+            for index, spec in enumerate(plan):
+                labels = ", ".join(METRICS[key][0] for key in spec.metrics)
+                intensity = f"Channel {spec.intensity_channel}" if spec.intensity_channel is not None else "—"
+                plan_list.insert("", tk.END, iid=str(index), values=(roi_title(*spec.source), intensity, labels))
+            remove_button.config(state="disabled")
+            hint.config(text=problem if self._ana_predicted else "Choose a run with saved prediction masks.")
+            on_change()
+
+        def save_plan(plan):
+            self.config["ana_measurements"] = None if plan is None else [spec.config() for spec in plan]
+            self.config["ana_measurement_output"] = True
+            show_plan()
+
+        def select_source(_event=None):
+            selection = sources_list.curselection()
+            if selection:
+                _, channels = available_sources[selection[0]]
+                channel = f"Channel {channels[0]}"
+                if channel in originals:
+                    raw_var.set(channel)
+
+        def add_output():
+            selection = sources_list.curselection()
+            if not selection:
+                hint.config(text="Select an ROI source first.")
+                return
+            try:
+                spec = measurement(*available_sources[selection[0]], originals.get(raw_var.get()),
+                                   [key for key, option in checked.items() if option.get()])
+            except ValueError as exc:
+                hint.config(text=str(exc))
+                return
+            plan = {item.key: item for item in displayed}
+            plan[spec.key] = spec
+            save_plan(list(plan.values()))
+
+        def remove_output():
+            selection = plan_list.selection()
+            if selection:
+                save_plan([spec for i, spec in enumerate(displayed) if i != int(selection[0])])
+
+        def load_output(_event):
+            selection = plan_list.selection()
+            if not selection:
+                return
+            spec = displayed[int(selection[0])]
+            if spec.source not in available_sources:
+                return
+            index = available_sources.index(spec.source)
+            sources_list.selection_clear(0, tk.END)
+            sources_list.selection_set(index)
+            sources_list.see(index)
+            if spec.intensity_channel is not None:
+                raw_var.set(f"Channel {spec.intensity_channel}")
+            for metric, option in checked.items():
+                option.set(metric in spec.metrics)
+            update_form()
+
+        sources_list.bind("<<ListboxSelect>>", select_source)
+        plan_list.bind("<Double-Button-1>", load_output)
+        plan_list.bind("<<TreeviewSelect>>", lambda _: remove_button.config(
+            state="normal" if plan_list.selection() else "disabled"))
+
+        def set_channels(predicted, raw):
+            self._ana_predicted, self._ana_original = predicted, raw
+            available_sources[:] = list(roi_sources(predicted))
+            originals.clear()
+            originals.update((f"Channel {ch}", ch) for ch in sorted(raw))
+            raw_picker.config(values=tuple(originals))
+            raw_var.set(next(iter(originals), ""))
+            sources_list.delete(0, tk.END)
+            for source in available_sources:
+                sources_list.insert(tk.END, roi_title(*source))
+            if available_sources:
+                sources_list.selection_set(0)
+                select_source()
+            update_form()
+            show_plan()
+
+        return set_channels
+
+    def _analysis_measurement_problem(self, predicted, raw):
+        try:
+            records = self.config.get("ana_measurements")
+            plan = default_measurements(predicted) if records is None else load_measurements(records)
+            return measurement_plan_problem(plan, predicted, raw)
+        except ValueError as exc:
+            return str(exc)
+
+    def _analysis_import_project(self, refresh):
+        project = self.config.get("project_output_folder", "").strip()
+        if not project:
+            messagebox.showinfo("Import CellMatchR project", "Create or open a project in Step 1 first.", parent=self.root)
+            return
+        picked = filedialog.askopenfilename(
+            parent=self.root, title="Select the other project's cellmatchr_project.json",
+            filetypes=[("CellMatchR project", "*.json")])
+        if not picked:
+            return
+        source = Path(picked).resolve().parent
+        imported = load_project_config(str(source)) if Path(picked).name == PROJECT_CONFIG_FILE else None
+        if not imported or source == Path(project).resolve():
+            messagebox.showerror("Import CellMatchR project", "Select a different CellMatchR project file.", parent=self.root)
+            return
+        runs = sorted(p.name for p in source.iterdir()
+                      if p.is_dir() and (p.name == "Segmentation" or p.name.startswith("Segmentation_")))
+        if not runs:
+            messagebox.showerror("Import CellMatchR project", "No segmentation run was found in that project.", parent=self.root)
+            return
+        saved = imported.get("seg_input_subfolder")
+        run = runs[0] if len(runs) == 1 else _SegmentationRunDialog(
+            self.root, runs, saved if saved in runs else runs[0], str(source)).result
+        if not run:
+            return
+        source_run = source / run
+        if any(item.get("source_run") == str(source_run.resolve())
+               for item in self.config.get("ana_imports", []) if isinstance(item, dict)):
+            messagebox.showinfo("Import CellMatchR project", "This run is already included.", parent=self.root)
+            return
+        tissue = imported.get("ana_roi_mask_folder", "")
+        selected = imported.get("ana_roi_mask_choices")
+        selected = selected if isinstance(selected, dict) else {}
+        choices = selected.get("samples", {}) if selected.get("context") == roi_choice_context(source_run, tissue) else {}
+        name = imported.get("project_name") or source.name
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Import CellMatchR project")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.protocol("WM_DELETE_WINDOW", lambda: None)
+        ttk.Label(dialog, text="Copying the original channels, masks, and review records…",
+                  padding=18).pack()
+
+        def done(error):
+            dialog.destroy()
+            if error:
+                messagebox.showerror("Could not import project", str(error), parent=self.root)
+
+        self._run_analysis_import(
+            lambda: import_project_run(project, source_run, name, tissue, choices), refresh, done)
+
+    def _run_analysis_import(self, create, refresh, done, *, rule=None):
+        def work():
+            try:
+                record = create()
+            except Exception as error:
+                self.root.after(0, done, error)
+                return
+
+            def publish():
+                self.config["ana_imports"] = [*self.config.get("ana_imports", []), record]
+                if rule is not None:
+                    self.config["ana_roi_cell_rule"] = rule
+                    self._vars["ana_roi_cell_rule"].set(rule)
+                self.config["ana_measurement_output"] = True
+                save_project_config(self.config)
+                done(None)
+                refresh()
+
+            self.root.after(0, publish)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _analysis_external_masks(self, refresh):
+        project = self.config.get("project_output_folder", "").strip()
+        if not project:
+            messagebox.showinfo("Import external masks", "Create or open a project in Step 1 first.", parent=self.root)
+            return
+
+        def import_sources(pairs, binary, channel, rule, done):
+            self._run_analysis_import(
+                lambda: import_external_images(project, pairs, binary=binary, mask_channel=channel),
+                refresh, done, rule=rule)
+
+        def tissue_settings(folder, rule, review):
+            run = self._ana_input_var.get()
+            if review and not run:
+                messagebox.showinfo("Tissue ROI masks", "Choose a segmentation run first.", parent=self.root)
+                return False
+            if folder and not roi_mask_files(folder):
+                messagebox.showerror("Tissue ROI masks", "Choose a folder containing TIFF masks or Fiji .roi files.",
+                                     parent=self.root)
+                return False
+            old_folder = self.config.get("ana_roi_mask_folder", "")
+            self._set_roi_mask_folder(folder)
+            if folder and run and not self._confirm_legacy_roi_matches(os.path.join(project, run), review=review):
+                self._set_roi_mask_folder(old_folder)
+                return False
+            self._vars["ana_roi_cell_rule"].set(rule)
+            self.config["ana_roi_cell_rule"] = rule
+            save_project_config(self.config)
+            return True
+
+        AnalysisMaskDialog(self.root, self.config.get("ana_roi_mask_folder", ""),
+                           self._vars["ana_roi_cell_rule"].get(), import_sources, tissue_settings)
+
+    def _analysis_inputs(self, run):
+        project = self.config.get("project_output_folder", "").strip()
+        primary = os.path.join(project, run) if project and run else ""
+        return analysis_samples(project, primary, self.config.get("ana_imports"))
+
+    def _open_analysis_report(self, directory):
+        path = Path(directory) / "analysis_report.html"
+        if path.is_file():
+            webbrowser.open(path.resolve().as_uri())
+
+    def _refresh_analysis_report_notice(self, reveal=None):
+        notice = self._ana_report_notice
+        if self._ana_input_var is None or not notice.winfo_exists():
+            return
+        directory = Path(self._analysis_output_dir(self._ana_input_var.get()))
+        if directory not in self._ana_ready_reports or not (directory / "analysis_report.html").is_file():
+            notice.pack_forget()
+            return
+        notice.pack(fill="x", before=self._ana_status, pady=(10, 8))
+        if directory == reveal:
+            self.root.update_idletasks()
+            offset = notice.winfo_rooty() - self.content_frame.winfo_rooty()
+            self._canvas.yview_moveto(max(0, offset - 24) / max(1, self.content_frame.winfo_height()))
+
+    def _build_iou_picker(self, card, on_change):
+        tk.Label(card, text="Each added pair reports total and matched ROI counts and the number of matched pairs. "
+                            "Objects match once in order of highest overlap. Measurements use the matched objects' own masks.",
+                 bg=CARD, fg=FG, font=FONT, wraplength=780, justify="left").pack(anchor="w")
+        pair_row = tk.Frame(card, bg=CARD)
+        pair_row.pack(fill="x", pady=(8, 4))
+        channel_vars = [tk.StringVar(), tk.StringVar()]
+        pickers = []
+        for text, variable in zip(("First predicted channel", "Second predicted channel"), channel_vars):
+            tk.Label(pair_row, text=text, bg=CARD, fg=FG, font=FONT).pack(side="left", padx=(0, 6))
+            picker = ttk.Combobox(pair_row, textvariable=variable, width=11, state="readonly")
+            picker.pack(side="left", padx=(0, 12))
+            self._bind_combobox_scroll(picker)
+            pickers.append(picker)
+        threshold = tk.StringVar(value="0.35")
+        tk.Label(pair_row, text="Minimum IoU", bg=CARD, fg=FG, font=FONT).pack(side="left", padx=(0, 6))
+        ttk.Entry(pair_row, textvariable=threshold, width=7).pack(side="left")
+
+        options = tk.Frame(card, bg=CARD)
+        options.pack(fill="x", pady=(4, 7))
+        sources_box = tk.Frame(options, bg=CARD)
+        sources_box.pack(side="left", anchor="n", padx=(0, 16))
+        tk.Label(sources_box, text="Original intensity channels", bg=CARD, fg=FG, font=FONT_BOLD).pack(anchor="w")
+        sources = tk.Listbox(sources_box, selectmode=tk.MULTIPLE, exportselection=False, height=5, width=26,
+                             bg=BG, fg=FG, selectbackground=ACTIVE, selectforeground=FG, font=FONT)
+        sources.pack(side="left", fill="y")
+        bar = ttk.Scrollbar(sources_box, orient="vertical", command=sources.yview)
+        bar.pack(side="right", fill="y")
+        sources.config(yscrollcommand=bar.set)
+
+        measures = tk.Frame(options, bg=CARD)
+        measures.pack(side="left", anchor="n", fill="x", expand=True)
+        tk.Label(measures, text="Matched-object measurements", bg=CARD, fg=FG, font=FONT_BOLD).grid(
+            row=0, column=0, columnspan=2, sticky="w")
+        metrics = {}
+        for index, (key, (name, _, _)) in enumerate(METRICS.items()):
+            metrics[key] = tk.BooleanVar(value=key in ("mean", "min_max"))
+            tk.Checkbutton(measures, text=name, variable=metrics[key], bg=CARD, fg=FG,
+                           selectcolor=CARD, activebackground=CARD, font=FONT).grid(
+                row=1 + index // 2, column=index % 2, sticky="w")
+
+        actions = tk.Frame(card, bg=CARD)
+        actions.pack(fill="x", pady=(2, 5))
+        add = ttk.Button(actions, text="Add or update IoU pair", command=lambda: save_pair())
+        add.pack(side="left")
+        def clear_metrics():
+            for variable in metrics.values():
+                variable.set(False)
+
+        ttk.Button(actions, text="Counts only", command=clear_metrics).pack(side="left", padx=6)
+        remove = ttk.Button(actions, text="Remove selected pair", command=lambda: remove_pair(), state="disabled")
+        remove.pack(side="left")
+        table_frame = tk.Frame(card, bg=CARD)
+        table_frame.pack(fill="x", pady=(5, 0))
+        table_frame.columnconfigure(0, weight=1)
+        table = ttk.Treeview(table_frame, style="Analysis.Treeview", show="headings",
+                             columns=("pair", "threshold", "intensity", "metrics"), height=4, selectmode="browse")
+        for col, title, width in (("pair", "IoU pair", 145), ("threshold", "Minimum IoU", 95),
+                                   ("intensity", "Intensity channels", 190), ("metrics", "Measurements", 285)):
+            table.heading(col, text=title, anchor="w")
+            table.column(col, width=width, minwidth=75, stretch=col == "metrics")
+        ybar = ttk.Scrollbar(table_frame, orient="vertical", command=table.yview)
+        xbar = ttk.Scrollbar(table_frame, orient="horizontal", command=table.xview)
+        table.config(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+        table.grid(row=0, column=0, sticky="ew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        xbar.grid(row=1, column=0, sticky="ew")
+        hint = tk.Label(card, text="", bg=CARD, fg=YELLOW, font=FONT, wraplength=730, justify="left")
+        hint.pack(anchor="w")
+
+        reports = []
+        raw_options = []
+
+        def source_label(ch):
+            return "Each object’s own channel" if ch == "own" else f"Channel {ch}"
+
+        def show_pairs():
+            table.delete(*table.get_children())
+            for index, spec in enumerate(reports):
+                left, right = spec.channels
+                names = ", ".join(source_label(ch) for ch in spec.intensity_channels)
+                titles = ", ".join(METRICS[key][0] for key in spec.metrics)
+                table.insert("", tk.END, iid=str(index),
+                             values=(f"Ch {left} & {right}", f"{spec.threshold:g}",
+                                     names or "—", titles or "Counts only"))
+            remove.config(state="disabled")
+
+        def save_pairs():
+            self.config["ana_iou_report"] = [spec.config() for spec in reports]
+            show_pairs()
+            on_change()
+
+        def save_pair():
+            try:
+                spec = parse_iou({
+                    "channels": [int(variable.get().removeprefix("Channel ")) for variable in channel_vars],
+                    "threshold": threshold.get(),
+                    "intensity_channels": [raw_options[index] for index in sources.curselection()],
+                    "metrics": [key for key, variable in metrics.items() if variable.get()],
+                })
+                masks, raw = iou_input_channels(spec)
+                if not (masks <= self._ana_predicted and raw <= self._ana_original):
+                    raise ValueError("The selected IoU channels are unavailable.")
+            except ValueError as exc:
+                hint.config(text=str(exc))
+                return
+            updated = {tuple(sorted(item.channels)): item for item in reports}
+            updated[spec.channels] = spec
+            reports[:] = updated.values()
+            hint.config(text="")
+            save_pairs()
+
+        def remove_pair():
+            selected = table.selection()
+            if selected:
+                del reports[int(selected[0])]
+                save_pairs()
+
+        def edit_pair(_event):
+            selected = table.selection()
+            if not selected:
+                return
+            spec = reports[int(selected[0])]
+            for variable, channel in zip(channel_vars, spec.channels):
+                variable.set(f"Channel {channel}")
+            threshold.set(f"{spec.threshold:g}")
+            for key, variable in metrics.items():
+                variable.set(key in spec.metrics)
+            sources.selection_clear(0, tk.END)
+            for index, ch in enumerate(raw_options):
+                if ch in spec.intensity_channels:
+                    sources.selection_set(index)
+
+        table.bind("<<TreeviewSelect>>", lambda _: remove.config(
+            state="normal" if table.selection() else "disabled"))
+        table.bind("<Double-Button-1>", edit_pair)
+        try:
+            reports[:] = load_iou_reports(self.config.get("ana_iou_report"))
+        except ValueError as exc:
+            hint.config(text=str(exc))
+        show_pairs()
+
+        def set_channels(predicted, original):
+            labels = tuple(f"Channel {ch}" for ch in sorted(predicted))
+            for index, (picker, variable) in enumerate(zip(pickers, channel_vars)):
+                picker.config(values=labels, state="readonly" if labels else "disabled")
+                if variable.get() not in labels:
+                    variable.set(labels[min(index, len(labels) - 1)] if labels else "")
+            selected_sources = {raw_options[index] for index in sources.curselection()} if raw_options else {"own"}
+            raw_options[:] = ["own", *sorted(original)]
+            sources.delete(0, tk.END)
+            for index, source in enumerate(raw_options):
+                sources.insert(tk.END, source_label(source))
+                if source in selected_sources:
+                    sources.selection_set(index)
+            add.config(state="normal" if len(labels) > 1 else "disabled")
+
+        return set_channels
+
     def _build_analysis_step(self, parent) -> None:
-        self._section_header(
-            parent, 5,
-            "Measure cells in one channel or compare detections across two channels.",
-            optional=True,
-        )
-
-        def details(card, title, on_open=None):
-            body = tk.Frame(card, bg=CARD)
-
-            def toggle():
-                if body.winfo_manager():
-                    body.pack_forget()
-                    button.config(text=f"▸  {title}")
-                else:
-                    body.pack(fill="x", after=button, pady=(4, 0))
-                    button.config(text=f"▾  {title}")
-                    if on_open is not None:
-                        on_open()
-
-            button = ttk.Button(card, text=f"▸  {title}", command=toggle)
-            button.pack(anchor="w", pady=(8, 0))
-            return body
-
+        self._section_header(parent, 5, "Measure predicted objects and compare overlapping cells.", optional=True)
         runs = self._find_variants(SUBFOLDER["seg"])
         saved_run = self.config.get("seg_input_subfolder", "").strip()
         selected_run = saved_run if saved_run in runs else runs[0] if len(runs) == 1 else ""
         self._ana_input_var = tk.StringVar(value=selected_run)
-        if not selected_run:
-            self._sync_roi_mask_to_input()
+        self._ana_predicted, self._ana_original = set(), set()
+        self._ana_samples = []
 
-        input_card = self._card(parent, "Input")
+        input_card = self._card(parent, "Images to analyze")
         source_row = tk.Frame(input_card, bg=CARD)
         source_row.pack(fill="x")
-        tk.Label(source_row, text="Segmentation run", bg=CARD, fg=FG,
-                 font=FONT_BOLD).pack(side="left", padx=(0, 10))
+        tk.Label(source_row, text="Segmentation run", bg=CARD, fg=FG, font=FONT_BOLD).pack(side="left", padx=(0, 10))
         if len(runs) > 1:
-            run_picker = ttk.Combobox(source_row, textvariable=self._ana_input_var,
-                                      values=runs, state="readonly", width=35)
-            run_picker.pack(side="left")
-            self._bind_combobox_scroll(run_picker)
+            picker = ttk.Combobox(source_row, textvariable=self._ana_input_var, values=runs, state="readonly", width=28)
+            picker.pack(side="left")
+            self._bind_combobox_scroll(picker)
         else:
-            tk.Label(source_row, text=selected_run or "Run segmentation in Step 3 first.",
-                     bg=CARD, fg=FG if selected_run else YELLOW, font=FONT).pack(side="left")
-        run_details = tk.Label(input_card, bg=CARD, fg=FG, font=FONT,
-                               wraplength=600, justify="left")
-        if runs:
-            run_details.pack(anchor="w", pady=(4, 2))
+            tk.Label(source_row, text=selected_run or "Choose an import or run segmentation in Step 3.",
+                     bg=CARD, fg=FG, font=FONT).pack(side="left")
+        counts = tk.Label(input_card, bg=CARD, fg=FG, font=FONT_CARD_TITLE, justify="left")
+        counts.pack(anchor="w", pady=(8, 4))
+        reviewed_only = tk.BooleanVar(value=bool(self.config.get("ana_reviewed_only")))
 
-        self._path_row(input_card, "ROI mask folder (optional)", "ana_roi_mask_folder")
-        roi_help = tk.Label(input_card, bg=CARD, fg=FG, font=FONT,
-                            wraplength=600, justify="left")
-        roi_help.pack(anchor="w", pady=(4, 0))
+        def set_scope():
+            self.config["ana_reviewed_only"] = reviewed_only.get()
+            update_run_button()
 
-        roi_options = details(input_card, "ROI options")
-        roi_rule_row = tk.Frame(roi_options, bg=CARD)
-        roi_rule_row.pack(anchor="w")
-        tk.Label(roi_rule_row, text="Cell inclusion rule", bg=CARD, fg=FG,
-                 font=FONT).pack(side="left", padx=(0, 10))
-        rule_picker = ttk.Combobox(
-            roi_rule_row, textvariable=self._vars["ana_roi_cell_rule"],
-            values=("centroid", "any_pixel"), state="readonly", width=14,
-        )
-        rule_picker.pack(side="left")
-        self._bind_combobox_scroll(rule_picker)
+        scope_row = tk.Frame(input_card, bg=CARD)
+        scope_row.pack(fill="x")
+        for label, value in (("All images", False), ("Fully reviewed images only", True)):
+            tk.Radiobutton(scope_row, text=label, variable=reviewed_only, value=value,
+                           command=set_scope, bg=CARD, fg=FG, activebackground=CARD,
+                           selectcolor=CARD, font=FONT).pack(side="left", padx=(0, 16))
+        tk.Label(input_card, text="Fully reviewed means individual object review is complete for every predicted channel.",
+                 bg=CARD, fg=SECONDARY_FG, font=FONT, justify="left", wraplength=740).pack(anchor="w", pady=(4, 6))
+        imports = tk.Frame(input_card, bg=CARD)
+        imports.pack(fill="x", pady=(4, 0))
+        ttk.Button(imports, text="Import another CellMatchR project…",
+                   command=lambda: self._analysis_import_project(refresh_input)).pack(side="left", padx=(0, 6))
+        ttk.Button(imports, text="Import external Fiji or TIFF masks…",
+                   command=lambda: self._analysis_external_masks(refresh_input)).pack(side="left")
+        self._ana_imported_label = tk.Label(input_card, text="", bg=CARD, fg=FG, font=FONT,
+                                           wraplength=740, justify="left")
+        self._ana_imported_label.pack(anchor="w", pady=(4, 0))
 
-        def review_roi_matches():
-            self._sync_vars_to_config()
-            run = self._choose_analysis_run()
-            if run is None:
-                messagebox.showinfo("ROI mask matches", "Choose a segmentation run first.",
-                                    parent=self.root)
+        measurement_card = self._card(parent, "Analysis outputs")
+        set_measurement_channels = self._build_measurement_picker(measurement_card, lambda: update_run_button())
+        iou_section = tk.Frame(parent, bg=BG)
+        tk.Frame(iou_section, bg=SECONDARY_FG, height=1).pack(fill="x", pady=(4, 8))
+        iou_card = self._card(iou_section, "IoU object-matching reports")
+        set_iou_channels = self._build_iou_picker(iou_card, lambda: update_run_button())
+        iou_hint = tk.Label(iou_card, bg=CARD, fg=YELLOW, font=FONT, wraplength=730, justify="left")
+        iou_hint.pack(anchor="w")
+
+        run_card = self._card(parent, "Run Analysis")
+        tk.Label(run_card, text="The Analysis folder contains both summary workbooks and the report. "
+                                "Individual-image analysis outputs are in the Segmentation folder.",
+                 bg=CARD, fg=FG, font=FONT, wraplength=760, justify="left").pack(anchor="w", pady=(0, 8))
+        buttons = tk.Frame(run_card, bg=CARD)
+        buttons.pack(fill="x")
+        run_button = tk.Button(buttons, text="▶  Run Analysis", command=self._run_analysis_step,
+                               bg=GREEN, fg="#1e1e2e", font=FONT_BOLD, relief="flat", padx=18, pady=8)
+        run_button.pack(side="left")
+        report_bg = "#22382e"
+        self._ana_report_notice = tk.Frame(run_card, bg=report_bg, padx=16, pady=4,
+                                           highlightthickness=2, highlightbackground=GREEN,
+                                           highlightcolor=GREEN)
+        tk.Label(self._ana_report_notice, text="Report ready", bg=report_bg, fg=GREEN,
+                 font=FONT_TITLE).pack(side="left")
+        tk.Label(self._ana_report_notice, text="→", bg=report_bg, fg=GREEN,
+                 font=(FONT[0], 34, "bold")).pack(side="left", padx=(14, 16))
+        ttk.Style(self.root).configure("AnalysisReport.TButton", font=FONT_CARD_TITLE, padding=(12, 7))
+        self._ana_report_button = ttk.Button(self._ana_report_notice, text="Open analysis report",
+            style="AnalysisReport.TButton",
+            command=lambda: self._open_analysis_report(self._analysis_output_dir(self._ana_input_var.get())))
+        self._ana_report_button.pack(side="left", pady=6)
+        self._ana_status = tk.Label(run_card, bg=CARD, fg=FG, font=FONT, wraplength=700, justify="left")
+        self._ana_status.pack(anchor="w")
+        self._ana_progress = ttk.Progressbar(run_card, mode="indeterminate")
+
+        output_row = tk.Frame(run_card, bg=CARD)
+        output_row.pack(anchor="w", pady=(6, 0))
+        tk.Label(output_row, text="Analysis subfolder name", bg=CARD, fg=FG, font=FONT).pack(side="left", padx=(0, 8))
+        ttk.Entry(output_row, textvariable=self._vars["ana_subfolder_name"], width=22).pack(side="left")
+        tk.Checkbutton(run_card, text="Save QC overlay images", variable=self._vars["ana_save_qc"],
+                       bg=CARD, fg=FG, selectcolor=CARD, activebackground=CARD, font=FONT).pack(anchor="w")
+        tk.Label(run_card, text="Analysis log", bg=CARD, fg=FG, font=FONT_BOLD).pack(anchor="w", pady=(10, 4))
+        self._ana_log = scrolledtext.ScrolledText(
+            run_card, bg="#0d0d15", fg="#a6e3a1", font=FONT_MONO,
+            height=10, relief="flat", wrap="word", state="disabled")
+        self._ana_log.pack(fill="x")
+
+        def update_run_button():
+            try:
+                iou = (load_iou_reports(self.config.get("ana_iou_report"))
+                       if len(self._ana_predicted) > 1 else [])
+                for report in iou:
+                    masks, raw = iou_input_channels(report)
+                    if not (masks <= self._ana_predicted and raw <= self._ana_original):
+                        left, right = report.channels
+                        raise ValueError(f"Channels for the IoU {left} & {right} report are unavailable.")
+            except ValueError as exc:
+                iou_hint.config(text=str(exc))
+                run_button.config(state="disabled")
                 return
-            project = self.config.get("project_output_folder", "").strip()
-            self._confirm_legacy_roi_matches(os.path.join(project, run), review=True)
-
-        ttk.Button(roi_options, text="Review ROI mask alignment",
-                   command=review_roi_matches).pack(anchor="w", pady=(6, 0))
-
-        measurement_card = self._card(parent, "Measurements")
-        primary_row = tk.Frame(measurement_card, bg=CARD)
-        primary_row.pack(fill="x")
-        primary_row.columnconfigure(0, minsize=190)
-        self._ana_coi_chan_var = tk.StringVar(value=f"Channel {self._vars['ana_red_channel'].get()}")
-        self._ana_pm_chan_var = tk.StringVar(value=f"Channel {self._vars['ana_pv_channel'].get()}")
-        tk.Label(primary_row, text="Channel to measure", bg=CARD, fg=FG,
-                 font=FONT).grid(row=0, column=0, sticky="w")
-        primary_picker = ttk.Combobox(primary_row, textvariable=self._ana_coi_chan_var, width=16)
-        primary_picker.grid(row=0, column=1, sticky="w")
-        self._bind_combobox_scroll(primary_picker)
-
-        coloc_fields = tk.Frame(measurement_card, bg=CARD)
-        coloc_fields.columnconfigure(0, minsize=190)
-
-        def show_colocalization():
-            if coloc_toggle.winfo_manager() and self._vars["ana_coloc_enabled"].get():
-                coloc_fields.pack(fill="x", after=coloc_toggle, pady=(2, 0))
-            else:
-                coloc_fields.pack_forget()
-            refresh_visible_review_status()
-
-        coloc_toggle = tk.Checkbutton(
-            measurement_card, text="Compare with another channel (colocalization)",
-            variable=self._vars["ana_coloc_enabled"], command=show_colocalization,
-            bg=CARD, fg=FG, selectcolor=CARD, activebackground=CARD, font=FONT,
-        )
-        coloc_toggle.pack(anchor="w", pady=(6, 0))
-
-        tk.Label(coloc_fields, text="Protein marker channel", bg=CARD, fg=FG,
-                 font=FONT).grid(row=0, column=0, sticky="w", pady=3)
-        marker_picker = ttk.Combobox(coloc_fields, textvariable=self._ana_pm_chan_var, width=16)
-        marker_picker.grid(row=0, column=1, sticky="w", pady=3)
-        self._bind_combobox_scroll(marker_picker)
-        tk.Label(coloc_fields, text="Minimum overlap (IoU)", bg=CARD, fg=FG,
-                 font=FONT).grid(row=1, column=0, sticky="w", pady=3)
-        tk.Entry(coloc_fields, textvariable=self._vars["ana_iou_threshold"],
-                 bg=BG, fg=FG, insertbackground=FG, relief="flat", font=FONT, width=8).grid(
-            row=1, column=1, sticky="w", pady=3)
-        tk.Label(coloc_fields, text="0 to 1", bg=CARD, fg=FG,
-                 font=FONT).grid(row=1, column=2, sticky="w", padx=(8, 0))
-
-        review_details = details(measurement_card, "Review status", self._refresh_ana_val_status)
-        tk.Label(
-            review_details, text="Analysis uses saved mask corrections and object decisions.",
-            bg=CARD, fg=FG, font=FONT, wraplength=600, justify="left",
-        ).pack(anchor="w")
-        self._ana_val_status_frame = tk.Frame(review_details, bg=CARD)
-        self._ana_val_status_frame.pack(fill="x", pady=(4, 0))
-        ttk.Button(review_details, text="Refresh",
-                   command=self._refresh_ana_val_status).pack(anchor="w", pady=(4, 0))
-
-        def refresh_visible_review_status():
-            if review_details.winfo_manager():
-                self._refresh_ana_val_status()
-
-        def save_channels(event=None):
-            channels = primary_picker.cget("values")
-            if len(channels) > 1:
-                primary = self._ana_coi_chan_var.get()
-                marker_options = tuple(ch for ch in channels if ch != primary)
-                marker_picker.config(values=marker_options)
-                if self._ana_pm_chan_var.get() not in marker_options:
-                    self._ana_pm_chan_var.set(marker_options[0])
-            for key, selection in (("ana_red_channel", self._ana_coi_chan_var),
-                                   ("ana_pv_channel", self._ana_pm_chan_var)):
-                channel = selection.get().removeprefix("Channel ").strip()
-                if channel.isdigit():
-                    self._vars[key].set(channel)
-            if event is not None:
-                refresh_visible_review_status()
-
-        primary_picker.bind("<<ComboboxSelected>>", save_channels)
-        marker_picker.bind("<<ComboboxSelected>>", save_channels)
+            iou_hint.config(text="")
+            plan_error = self._analysis_measurement_problem(self._ana_predicted, self._ana_original)
+            if iou and self.config.get("ana_measurements") == []:
+                plan_error = ""
+            available = any(not reviewed_only.get() or reviewed for _, _, reviewed in self._ana_samples)
+            run_button.config(state="normal" if available and not plan_error else "disabled")
 
         def refresh_input(*_):
             if not input_card.winfo_exists():
                 return
             run = self._ana_input_var.get()
+            self.config["seg_input_subfolder"] = run
             if run:
-                self.config["seg_input_subfolder"] = run
                 self._pair_roi_masks_with_run(run)
-                project = self.config.get("project_output_folder", "").strip()
-                run_details.config(text=_segmentation_run_details(project, run))
+            samples = []
+            predicted, raw = set(), set()
+            for title, path, primary in self._analysis_inputs(run):
+                masks, originals = image_channels(path)
+                if not masks:
+                    continue
+                predicted.update(masks)
+                raw.update(originals)
+                samples.append((title, primary, fully_reviewed(path, masks)))
+            self._ana_samples = samples
+            n_reviewed = sum(reviewed for _, _, reviewed in samples)
+            n_imported = sum(not primary for _, primary, _ in samples)
+            counts.config(text=f"{len(samples)} images  ·  {n_reviewed} fully reviewed"
+                               + (f"  ·  {n_imported} imported" if n_imported else ""))
+            names = list(dict.fromkeys(title for title, primary, _ in samples if not primary))
+            self._ana_imported_label.config(text="Imported sources   " + ", ".join(names) if names else "")
+            set_measurement_channels(predicted, raw)
+            if len(predicted) > 1:
+                set_iou_channels(predicted, raw)
+                iou_section.pack(fill="x", before=run_card)
             else:
-                run_details.config(text="Choose the segmentation run you want to measure.")
-            roi_help.config(text=self._roi_help_for_run(run))
-            channels = tuple(f"Channel {ch}" for ch in self._detect_predicted_channels()) if run else ()
-            for picker in (primary_picker, marker_picker):
-                picker.config(values=channels, state="readonly" if channels else "disabled")
-            if channels:
-                if self._ana_coi_chan_var.get() not in channels:
-                    self._ana_coi_chan_var.set(channels[0])
-                if self._ana_pm_chan_var.get() not in channels:
-                    self._ana_pm_chan_var.set(channels[-1])
-                save_channels()
-            if len(channels) == 1:
-                self._vars["ana_coloc_enabled"].set(False)
-            if len(channels) > 1:
-                coloc_toggle.pack(anchor="w", pady=(6, 0), after=primary_row)
-            else:
-                coloc_toggle.pack_forget()
-            show_colocalization()
-            run_button.config(state="normal" if run else "disabled")
-
-        run_card = self._card(parent, "Run Analysis")
-        tk.Label(
-            run_card, text="Saves an Excel summary and a CSV table for each image.",
-            bg=CARD, fg=FG, font=FONT, wraplength=600, justify="left",
-        ).pack(anchor="w", pady=(0, 8))
-        run_button = tk.Button(
-            run_card, text="▶  Run Analysis", command=self._run_analysis_step,
-            bg=GREEN, fg="#1e1e2e", font=FONT_BOLD, relief="flat", padx=18, pady=8,
-        )
-        run_button.pack(anchor="w")
-        self._ana_status = tk.Label(run_card, bg=CARD, fg=FG, font=FONT,
-                                    wraplength=600, justify="left")
-        self._ana_status.pack(anchor="w")
-        self._ana_progress = ttk.Progressbar(run_card, mode="indeterminate")
-
-        output_options = details(run_card, "Output options")
-        output_row = tk.Frame(output_options, bg=CARD)
-        output_row.pack(anchor="w")
-        tk.Label(output_row, text="Analysis subfolder name", bg=CARD, fg=FG,
-                 font=FONT).pack(side="left", padx=(0, 10))
-        tk.Entry(output_row, textvariable=self._vars["ana_subfolder_name"],
-                 bg=BG, fg=FG, insertbackground=FG, relief="flat", font=FONT, width=24).pack(
-            side="left")
-        tk.Checkbutton(
-            output_options, text="Save QC overlay images",
-            variable=self._vars["ana_save_qc"],
-            bg=CARD, fg=FG, selectcolor=CARD, activebackground=CARD, font=FONT,
-        ).pack(anchor="w", pady=(4, 0))
-
-        tk.Label(run_card, text="Analysis log", bg=CARD, fg=FG, font=FONT_BOLD).pack(
-            anchor="w", pady=(10, 4))
-        self._ana_log = scrolledtext.ScrolledText(
-            run_card, bg="#0d0d15", fg="#a6e3a1",
-            font=FONT_MONO, height=10, relief="flat", wrap="word",
-            state="disabled",
-        )
-        self._ana_log.pack(fill="x")
+                iou_section.pack_forget()
+            self._refresh_analysis_report_notice()
 
         self._ana_input_var.trace_add("write", refresh_input)
         refresh_input()
@@ -5823,6 +6226,8 @@ class CellMatchrLauncher:
             analyzed = int(summary["analyzed"])
             skipped = int(summary["skipped_missing_channel"])
             errors = int(summary["errors"])
+            excluded = int(summary.get("excluded_unreviewed", 0))
+            partial = int(summary.get("partial_samples", 0))
             output_error = bool(summary.get("output_error"))
         except (OSError, ValueError, KeyError, TypeError):
             return "Analysis complete.", GREEN
@@ -5835,6 +6240,8 @@ class CellMatchrLauncher:
         no_iou_samples = summary.get("iou_no_match_samples")
         if analyzed and isinstance(no_iou_samples, list) and len(no_iou_samples) == analyzed:
             status += " No IoU found."
+        if excluded or partial:
+            status += f" {excluded} excluded by review scope, {partial} analyzed with unavailable outputs."
         if output_error:
             status += " Excel output warning; see report in log."
         elif skipped or errors:
@@ -5842,7 +6249,7 @@ class CellMatchrLauncher:
         color = YELLOW if skipped or errors or output_error else GREEN
         return status, color
 
-    def _run_analysis_step(self) -> None:
+    def _run_analysis_step(self, *, legacy=False) -> None:
         """Run analysis from the Analysis step card."""
         if self._is_running("Analysis"):
             if hasattr(self, "_ana_status"):
@@ -5850,44 +6257,45 @@ class CellMatchrLauncher:
             return
         self._sync_vars_to_config()
 
-        # Sync channel selections from dropdowns
-        if self._ana_coi_chan_var:
-            ch = self._ana_coi_chan_var.get().replace("Channel ", "").strip()
-            if ch.isdigit():
-                self.config["ana_red_channel"] = ch
-                self._vars["ana_red_channel"].set(ch)
-        if self._ana_pm_chan_var:
-            ch = self._ana_pm_chan_var.get().replace("Channel ", "").strip()
-            if ch.isdigit():
-                self.config["ana_pv_channel"] = ch
-                self._vars["ana_pv_channel"].set(ch)
-        self.config["ana_coloc_enabled"] = bool(self._vars["ana_coloc_enabled"].get())
-
         proj = self.config.get("project_output_folder", "").strip()
         if not proj:
             if hasattr(self, "_ana_status"):
                 self._ana_status.config(text="⚠  No project folder set. Go to Step 1.", fg=RED)
             return
 
-        seg_sub = self._choose_analysis_run()
+        available_runs = self._find_variants(SUBFOLDER["seg"])
+        seg_sub = self._choose_analysis_run() if available_runs else ""
         if seg_sub is None:
             if hasattr(self, "_ana_status"):
                 self._ana_status.config(text="Choose a segmentation run first.", fg=YELLOW)
             return
-        if not self._pair_roi_masks_with_run(seg_sub, confirm_unknown=True):
+        if seg_sub and not self._pair_roi_masks_with_run(seg_sub, confirm_unknown=True):
             return
-        ana_input = os.path.join(proj, seg_sub)
+        ana_input = os.path.join(proj, seg_sub) if seg_sub else ""
 
-        if not os.path.isdir(ana_input):
+        if seg_sub and not os.path.isdir(ana_input):
             if hasattr(self, "_ana_status"):
                 self._ana_status.config(
                     text=f"⚠  Segmentation output not found: {seg_sub}", fg=RED)
             return
-        if not self._resolve_channel_inclusions(ana_input):
+        if seg_sub and (not self._resolve_channel_inclusions(ana_input)
+                        or not self._confirm_legacy_roi_matches(ana_input)):
             return
-        if not self._confirm_legacy_roi_matches(ana_input):
-            return
-
+        if not legacy:
+            if not self._analysis_inputs(seg_sub):
+                self._ana_status.config(text="Choose a run with prediction masks or import images first.", fg=YELLOW)
+                return
+            try:
+                iou = (load_iou_reports(self.config.get("ana_iou_report"))
+                       if len(self._ana_predicted) > 1 else [])
+            except ValueError as exc:
+                self._ana_status.config(text=str(exc), fg=YELLOW)
+                return
+            problem = ("" if iou and self.config.get("ana_measurements") == [] else
+                       self._analysis_measurement_problem(self._ana_predicted, self._ana_original))
+            if problem:
+                self._ana_status.config(text=problem, fg=YELLOW)
+                return
         prepared = self._prepare_analysis_output(seg_sub)
         if prepared is None:
             return
@@ -5895,6 +6303,7 @@ class CellMatchrLauncher:
 
         self.config["ana_microsam_output_root"] = ana_input
         self.config["output_root_folder"] = out
+        self.config["ana_measurement_output"] = not legacy
         try:
             save_config(self.config)
             save_project_config(self.config)
@@ -5912,6 +6321,9 @@ class CellMatchrLauncher:
 
         if hasattr(self, "_ana_status"):
             self._ana_status.config(text="Starting…", fg=ACCENT)
+        report_directory = Path(out)
+        self._ana_ready_reports.discard(report_directory)
+        self._refresh_analysis_report_notice()
         if hasattr(self, "_ana_progress"):
             self._ana_progress.pack(fill="x", after=self._ana_status, pady=(4, 0))
             self._ana_progress.start(12)
@@ -5944,7 +6356,8 @@ class CellMatchrLauncher:
         def _thread():
             try:
                 proc = subprocess.Popen(
-                    [sys.executable, script, "--config", CONFIG_PATH, "--use-saved-reviews"],
+                    [sys.executable, script, "--config", CONFIG_PATH, "--use-saved-reviews",
+                     "--legacy-output" if legacy else "--measurement-output"],
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, bufsize=1,
                 )
@@ -5983,6 +6396,9 @@ class CellMatchrLauncher:
                             status, color = self._analysis_run_status(out)
                             if hasattr(self, "_ana_status") and self._ana_status.winfo_exists():
                                 self._ana_status.config(text=status, fg=color)
+                            if (report_directory / "analysis_report.html").is_file():
+                                self._ana_ready_reports.add(report_directory)
+                                self._refresh_analysis_report_notice(reveal=report_directory)
                         else:
                             if hasattr(self, "_ana_status") and self._ana_status.winfo_exists():
                                 self._ana_status.config(

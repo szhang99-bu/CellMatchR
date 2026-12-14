@@ -12,18 +12,30 @@ from skimage.draw import polygon as sk_polygon
 
 if __package__:
     from .channel_checks import blocked_samples
+    from .analysis_inputs import (DRAWN_MASK_MISSING, DRAWN_MASK_NAME,
+                                  analysis_samples, fully_reviewed, image_channels, imported_tissue_mask,
+                                  sample_output_subfolder)
+    from .analysis_measurements import (METRICS, combine_rois, default_measurements,
+                                        iou_input_channels, load_iou_reports, load_measurements, measure_regions, roi_title)
+    from .analysis_report import add_output_hyperlinks, composite_preview, relative_output_link, write_project_report
     from .slide_signal import read_run_progress, run_is_brightfield
+    from .slide_roi_preview import is_drawn_slide_crop, slide_crop_mask, slide_roi_for_sample
     from .roi_mask_matching import (chosen_roi_path, normalize_name_for_matching, roi_choice_context,
-                                    roi_mask_files, roi_mask_plane, roi_match_candidates,
-                                    saved_roi_alignment)
+                                    roi_mask_files, roi_mask_plane, roi_match_candidates, saved_roi_alignment)
     from .file_paths import filesystem_path, matching_paths, prediction_channel, read_tiff
     from .validation_state import get_change_state, get_validation_tsv_path
 else:
     from channel_checks import blocked_samples
+    from analysis_inputs import (DRAWN_MASK_MISSING, DRAWN_MASK_NAME,
+                                 analysis_samples, fully_reviewed, image_channels, imported_tissue_mask,
+                                 sample_output_subfolder)
+    from analysis_measurements import (METRICS, combine_rois, default_measurements,
+                                       iou_input_channels, load_iou_reports, load_measurements, measure_regions, roi_title)
+    from analysis_report import add_output_hyperlinks, composite_preview, relative_output_link, write_project_report
     from slide_signal import read_run_progress, run_is_brightfield
+    from slide_roi_preview import is_drawn_slide_crop, slide_crop_mask, slide_roi_for_sample
     from roi_mask_matching import (chosen_roi_path, normalize_name_for_matching, roi_choice_context,
-                                   roi_mask_files, roi_mask_plane, roi_match_candidates,
-                                   saved_roi_alignment)
+                                   roi_mask_files, roi_mask_plane, roi_match_candidates, saved_roi_alignment)
     from file_paths import filesystem_path, matching_paths, prediction_channel, read_tiff
     from validation_state import get_change_state, get_validation_tsv_path
 
@@ -63,6 +75,12 @@ APPLY_PARTIAL_VALIDATION = False
 # run carries the completion marker for that channel.  Gates auto-filtering so
 # we never filter a channel that is only partially validated across images.
 CHANNEL_FULLY_VALIDATED = {}
+MEASUREMENT_PLAN = None
+MEASUREMENT_OUTPUT_DEFAULT = False
+ANALYSIS_PROJECT = ""
+IMPORTED_INPUTS = []
+REVIEWED_ONLY = False
+IOU_REPORT = None
 
 ANALYSIS_SUBFOLDER_NAME = "colocalization_analysis"
 
@@ -144,6 +162,19 @@ def _missing_channel_inputs(project_folder):
         if not _matching_files(project_folder, PRED_TIFF_PATTERN.format(ch=channel)):
             absent.append("prediction mask")
         if not _matching_files(project_folder, SPLIT_TIFF_PATTERN.format(ch=channel)):
+            absent.append("raw channel image")
+        if absent:
+            missing[channel] = absent
+    return missing
+
+
+def _missing_measurement_channels(project_folder, predictions, intensity):
+    missing = {}
+    for channel in sorted(predictions | intensity):
+        absent = []
+        if channel in predictions and not _matching_files(project_folder, PRED_TIFF_PATTERN.format(ch=channel)):
+            absent.append("prediction mask")
+        if channel in intensity and not _matching_files(project_folder, SPLIT_TIFF_PATTERN.format(ch=channel)):
             absent.append("raw channel image")
         if absent:
             missing[channel] = absent
@@ -487,7 +518,7 @@ def greedy_one_to_one_iou_matching(iou_df, source_col, target_col, iou_threshold
         return pd.DataFrame(columns=columns)
 
     candidates = iou_df[iou_df["iou"] >= iou_threshold].copy()
-    candidates = candidates.sort_values("iou", ascending=False)
+    candidates = candidates.sort_values(["iou", source_col, target_col], ascending=[False, True, True])
 
     used_source = set()
     used_target = set()
@@ -684,6 +715,62 @@ def roi_overlay_preview(image_path, shape, mask=None, *, reference=None):
 # PROJECT ANALYSIS
 # =============================================================================
 
+def apply_saved_review(project_folder, label_img, channel, ch_token, mask_path, *, use_saved_reviews):
+    change_state = get_change_state(project_folder, channel, mask_path)
+    if change_state["status"] == "unknown":
+        reason = change_state["reason"] or "validation needs review"
+        print(f"  {ch_token}: {reason} — validation filtering skipped")
+        return label_img, None, "validation_review_required"
+
+    tsv_path = get_validation_tsv_path(project_folder, channel)
+    val_data = read_validation_tsv(project_folder, channel, tsv_path=tsv_path) if tsv_path else None
+    if val_data is None:
+        print(f"  {ch_token}: no validation TSV — all detected cells included")
+        return label_img, None, "none"
+
+    if change_state["status"] == "pending":
+        pending = set(change_state["pending_ids"])
+        val_data = {
+            key: ({label: decision for label, decision in value.items()
+                   if label not in pending} if isinstance(value, dict)
+                  else value - pending)
+            for key, value in val_data.items()
+        }
+        print(f"  {ch_token}: {len(pending)} changed cell(s) need review")
+
+    complete = is_validation_complete(project_folder, channel)
+    if use_saved_reviews:
+        if not val_data["label_decisions"] and not complete:
+            status = "validation_review_required" if change_state["status"] == "pending" else "none"
+            return label_img, None, status
+        if not complete and os.path.basename(tsv_path) == "roi_verification_results.tsv":
+            predictions = _matching_files(project_folder, PRED_TIFF_PATTERN.format(ch="*"))
+            if len({prediction_channel(path) for path in predictions}) > 1:
+                print(f"  {ch_token}: legacy decisions have no channel assignment — review required")
+                return label_img, None, "validation_review_required"
+    channel_done = CHANNEL_FULLY_VALIDATED.get(channel, False)
+    if (not channel_done or change_state["status"] == "pending") \
+            and not (use_saved_reviews or APPLY_PARTIAL_VALIDATION):
+        n_reviewed = len(val_data["label_decisions"])
+        print(f"  {ch_token}: [PARTIAL — channel not fully validated across all "
+              f"images; {n_reviewed} reviewed here] filter NOT applied — "
+              "enable 'apply_partial_validation' to override")
+        return label_img, val_data, "partial_skipped"
+
+    artifacts = val_data["artifact_labels"]
+    if artifacts:
+        label_img = label_img.copy()
+        label_img[np.isin(label_img, list(artifacts))] = 0
+
+    status = "complete" if complete else "partial_applied"
+    tag = "[COMPLETE ✓]" if complete else "[PARTIAL ~ applied]"
+    print(f"  {ch_token}: {tag} "
+          f"{len(val_data['yes_labels'])} YES  "
+          f"{len(val_data['no_labels'])} NO  "
+          f"{len(val_data['maybe_labels'])} MAYBE  "
+          f"{len(artifacts)} ARTIFACT removed")
+    return label_img, val_data, status
+
 def analyze_project_folder(project_folder, *, use_saved_reviews=False):
     project_name = os.path.basename(project_folder)
     print(f"\n--- Analyzing: {project_name} ---")
@@ -728,65 +815,6 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
     coi_ch = f"channel_{COI_CHANNEL}"
     pm_ch  = f"channel_{PM_CHANNEL}"
 
-    # ── Validation — per-channel artifact filtering ───────────────────────────
-    # The app uses saved decisions per image. Existing CLI calls keep the
-    # run-wide completion policy unless they opt in to partial filtering.
-    def _apply_val(label_img, channel, ch_token, mask_path):
-        change_state = get_change_state(project_folder, channel, mask_path)
-        if change_state["status"] == "unknown":
-            reason = change_state["reason"] or "validation needs review"
-            print(f"  {ch_token}: {reason} — validation filtering skipped")
-            return label_img, None, "validation_review_required"
-
-        tsv_path = get_validation_tsv_path(project_folder, channel)
-        val_data = read_validation_tsv(project_folder, channel, tsv_path=tsv_path) if tsv_path else None
-        if val_data is None:
-            print(f"  {ch_token}: no validation TSV — all detected cells included")
-            return label_img, None, "none"
-
-        if change_state["status"] == "pending":
-            pending = set(change_state["pending_ids"])
-            val_data = {
-                key: ({label: decision for label, decision in value.items()
-                       if label not in pending} if isinstance(value, dict)
-                      else value - pending)
-                for key, value in val_data.items()
-            }
-            print(f"  {ch_token}: {len(pending)} changed cell(s) need review")
-
-        complete = is_validation_complete(project_folder, channel)
-        if use_saved_reviews:
-            if not val_data["label_decisions"] and not complete:
-                status = "validation_review_required" if change_state["status"] == "pending" else "none"
-                return label_img, None, status
-            if not complete and os.path.basename(tsv_path) == "roi_verification_results.tsv":
-                predictions = _matching_files(project_folder, PRED_TIFF_PATTERN.format(ch="*"))
-                if len({prediction_channel(path) for path in predictions}) > 1:
-                    print(f"  {ch_token}: legacy decisions have no channel assignment — review required")
-                    return label_img, None, "validation_review_required"
-        channel_done = CHANNEL_FULLY_VALIDATED.get(channel, False)
-        if (not channel_done or change_state["status"] == "pending") \
-                and not (use_saved_reviews or APPLY_PARTIAL_VALIDATION):
-            n_reviewed = len(val_data["label_decisions"])
-            print(f"  {ch_token}: [PARTIAL — channel not fully validated across all "
-                  f"images; {n_reviewed} reviewed here] filter NOT applied — "
-                  "enable 'apply_partial_validation' to override")
-            return label_img, val_data, "partial_skipped"
-
-        artifacts = val_data["artifact_labels"]
-        if artifacts:
-            label_img = label_img.copy()
-            label_img[np.isin(label_img, list(artifacts))] = 0
-
-        status = "complete" if complete else "partial_applied"
-        tag = "[COMPLETE ✓]" if complete else "[PARTIAL ~ applied]"
-        print(f"  {ch_token}: {tag} "
-              f"{len(val_data['yes_labels'])} YES  "
-              f"{len(val_data['no_labels'])} NO  "
-              f"{len(val_data['maybe_labels'])} MAYBE  "
-              f"{len(artifacts)} ARTIFACT removed")
-        return label_img, val_data, status
-
     have_roi = roi_mask is not None
 
     def _add_val_columns(summary, ch_token, val_status, val_data, props):
@@ -820,8 +848,8 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
             summary[f"{ch_token}_validation_no_in_roi"]          = None
             summary[f"{ch_token}_validation_maybe_in_roi"]       = None
 
-    coi_labels, coi_val_data, coi_val_status = _apply_val(
-        coi_labels, COI_CHANNEL, coi_ch, coi_label_path)
+    coi_labels, coi_val_data, coi_val_status = apply_saved_review(
+        project_folder, coi_labels, COI_CHANNEL, coi_ch, coi_label_path, use_saved_reviews=use_saved_reviews)
     if len(_analysis_channels()) == 1:
         props = get_label_props(coi_labels, raw_img=coi_raw, roi_mask=roi_mask,
                                 channel_name=f"cell_of_interest_CH{COI_CHANNEL}")
@@ -873,8 +901,8 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
         raise ValueError(
             f"COI/PM label shapes do not match: {coi_labels.shape} vs {pm_labels.shape}"
         )
-    pm_labels,  pm_val_data,  pm_val_status  = _apply_val(
-        pm_labels, PM_CHANNEL, pm_ch, pm_label_path)
+    pm_labels,  pm_val_data,  pm_val_status  = apply_saved_review(
+        project_folder, pm_labels, PM_CHANNEL, pm_ch, pm_label_path, use_saved_reviews=use_saved_reviews)
 
     # ── Per-object tables ────────────────────────────────────────────────────
     coi_props = get_label_props(
@@ -1048,9 +1076,227 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
 # MAIN
 # =============================================================================
 
+def _measurement_summary(project_name, plan):
+    row = {"project_name": project_name, "roi_cell_counting_rule": ROI_CELL_RULE,
+           "roi_mask_file": "", "roi_area_pixels": None}
+    for spec in plan:
+        row[f"{spec.key}_count"] = None
+        row[f"{spec.key}_in_roi_count"] = None
+        for metric in spec.metrics:
+            for column in METRICS[metric][1]:
+                row[f"{spec.key}_average_{column}"] = None
+                row[f"{spec.key}_in_roi_average_{column}"] = None
+    return row
+
+
+def _iou_output(project_folder, predictions, report, prefix, summary, original):
+    first, second = report.channels
+    left, right = f"ch{first}", f"ch{second}"
+    masks = predictions[first], predictions[second]
+    if masks[0].shape != masks[1].shape:
+        raise ValueError("The masks for the IoU report have different dimensions.")
+    candidates = compute_iou_pairs(*masks, left, right)
+    pairs = greedy_one_to_one_iou_matching(candidates, f"{left}_label", f"{right}_label", report.threshold)
+    summary[f"{report.key}_threshold"] = report.threshold
+    summary[f"{report.key}_matched_pair_count"] = len(pairs)
+    summary[f"{report.key}_result"] = NO_IOU_FOUND if pairs.empty else "Matches found"
+    for channel, mask, token in zip(report.channels, masks, (left, right)):
+        summary[f"{report.key}_{token}_roi_count"] = int(np.count_nonzero(np.unique(mask)))
+        summary[f"{report.key}_{token}_matched_roi_count"] = len(pairs)
+        specs = list(report.measurements_for(channel))
+        if not specs:
+            continue
+        label_col = f"{token}_label"
+        keep = np.where(np.isin(mask, pairs[label_col].to_numpy()), mask, 0) if not pairs.empty else None
+        for spec in specs:
+            columns = report.matched_columns(channel, spec)
+            raw_channel = spec.intensity_channel
+            for column in columns.values():
+                pairs[column] = np.nan
+            if keep is not None and (raw_channel is None or raw_channel in original):
+                raw = (read_tiff(find_one_file(project_folder, SPLIT_TIFF_PATTERN.format(ch=raw_channel)))
+                       if raw_channel is not None else None)
+                values = measure_regions(keep, raw, None, ROI_CELL_RULE, spec).set_index("roi_id")
+                for source, column in columns.items():
+                    pairs[column] = pairs[label_col].map(values[source])
+            for column in columns.values():
+                summary[f"{report.key}_{column}"] = pd.to_numeric(pairs[column], errors="coerce").mean()
+    pairs.to_csv(filesystem_path(f"{prefix}_{report.key}_matches.csv"), index=False)
+    print(f"  IoU ≥ {report.threshold:g} between Channels {first} and {second}: "
+          f"{NO_IOU_FOUND if pairs.empty else f'{len(pairs)} matched pairs'}.")
+    return pairs
+
+
+def _drawn_analysis_region(project_folder, name, shape, primary):
+    if not primary:
+        saved = os.path.join(project_folder, DRAWN_MASK_NAME)
+        if os.path.isfile(filesystem_path(saved)):
+            mask = read_tiff(saved) > 0
+            if mask.shape != shape or not mask.any():
+                raise ValueError("The imported drawn slide ROI does not match this crop.")
+            return saved, mask, "imported drawn ROI"
+        requires_roi = os.path.isfile(filesystem_path(os.path.join(project_folder, DRAWN_MASK_MISSING)))
+        if is_drawn_slide_crop(name) and not requires_roi:
+            key = os.path.basename(os.path.dirname(os.path.dirname(project_folder)))
+            source = next((item.get("source_run") for item in IMPORTED_INPUTS
+                           if isinstance(item, dict) and item.get("folder") == key), None)
+            if source:
+                requires_roi = True
+                known = slide_roi_for_sample(name, run=source)
+                if known:
+                    mask, alignment = slide_crop_mask(known, shape)
+                    if not mask.any():
+                        raise ValueError("The drawn slide ROI has no pixels inside this crop.")
+                    return known, mask, alignment
+    else:
+        saved = slide_roi_for_sample(name, run=MICROSAM_OUTPUT_ROOT)
+        if saved:
+            mask, alignment = slide_crop_mask(saved, shape)
+            if not mask.any():
+                raise ValueError("The drawn slide ROI has no pixels inside this crop.")
+            return saved, mask, alignment
+        requires_roi = is_drawn_slide_crop(name)
+    if requires_roi:
+        raise ValueError("Drawn slide ROI missing or ambiguous. Restore the converter ROI mask for this crop.")
+    return None, None, ""
+
+
+def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(), primary_input=True,
+                         report_preview=None):
+    name = os.path.basename(project_folder)
+    print(f"\n--- Analyzing: {name} ---")
+    output = _measurement_output_folder(project_folder, primary_input)
+    ensure_dir(output)
+    prefix = os.path.join(output, name)
+    summary = _measurement_summary(name, plan)
+    predictions = {}
+    needed = {ch for spec in plan for ch in spec.channels}
+    needed.update(ch for report in iou for ch in report.channels)
+    for channel in sorted(needed):
+        path = find_one_file(project_folder, PRED_TIFF_PATTERN.format(ch=channel))
+        labels, review, status = apply_saved_review(
+            project_folder, read_tiff(path), channel, f"channel_{channel}", path,
+            use_saved_reviews=use_saved_reviews)
+        predictions[channel] = labels
+        summary[f"channel_{channel}_validation_status"] = status
+        summary[f"channel_{channel}_artifacts_removed"] = (
+            len(review["artifact_labels"]) if review and status in ("partial_applied", "complete") else 0)
+
+    shape = next(iter(predictions.values())).shape
+    drawn_path, drawn_mask, alignment = _drawn_analysis_region(project_folder, name, shape, primary_input)
+    if drawn_mask is not None:
+        for channel, labels in predictions.items():
+            if labels.shape != shape:
+                raise ValueError("Predicted channels do not share the drawn crop dimensions.")
+            predictions[channel] = np.where(drawn_mask, labels, 0)
+        summary.update(analysis_region="drawn slide ROI", drawn_roi_alignment=alignment,
+                       roi_mask_file=os.path.basename(drawn_path), roi_area_pixels=int(drawn_mask.sum()))
+        print(f"  Analysis restricted to the drawn slide ROI ({alignment}).")
+    else:
+        summary["analysis_region"] = "whole image"
+
+    mask_path = (find_roi_mask_for_project(name, ROI_MASK_FOLDER) if primary_input
+                 else imported_tissue_mask(project_folder))
+    tissue_mask = None
+    if mask_path and (not drawn_path or os.path.realpath(mask_path) != os.path.realpath(drawn_path)):
+        choice = ROI_MASK_CHOICES.get(name) if primary_input else None
+        reference = find_one_file(project_folder, SPLIT_TIFF_PATTERN.format(ch=min(predictions)),
+                                  required=False)
+        alignment = saved_roi_alignment(choice, mask_path, reference, shape) if reference else None
+        try:
+            if isinstance(choice, dict) and alignment is None:
+                raise ValueError("The mask or image has changed since alignment review. Review it in Step 5.")
+            tissue_mask, mask_info = load_roi_mask_from_file(mask_path, shape, alignment=alignment)
+            summary.update(tissue_mask_file=os.path.basename(mask_path), **mask_info)
+            if drawn_mask is None:
+                summary.update(roi_mask_file=os.path.basename(mask_path), roi_area_pixels=int(tissue_mask.sum()))
+        except (OSError, ValueError, ImportError, IndexError) as error:
+            print(f"  [WARNING] ROI mask for {name}: {error}. Using the available image area.")
+    region = drawn_mask if drawn_mask is not None else tissue_mask
+    if region is not None:
+        tifffile.imwrite(filesystem_path(f"{prefix}_roi_mask_resized.tif"),
+                         region.astype(np.uint8) * 255)
+
+    tables = []
+    grouped = {}
+    for spec in plan:
+        grouped.setdefault(spec.source, []).append(spec)
+    raw_channel = None
+    raw = None
+    for (operation, channels), specs in grouped.items():
+        labels = combine_rois([predictions[ch] for ch in channels], operation)
+        preview = None
+        for spec in specs:
+            channel = spec.intensity_channel
+            if channel is not None and channel != raw_channel:
+                raw = read_tiff(find_one_file(project_folder, SPLIT_TIFF_PATTERN.format(ch=channel)))
+                raw_channel = channel
+            intensity = raw if channel is not None else None
+            table = measure_regions(labels, intensity, tissue_mask, ROI_CELL_RULE, spec)
+            if drawn_mask is not None and tissue_mask is None:
+                table["inside_roi"] = True
+            tables.append(table)
+            summary[f"{spec.key}_count"] = len(table)
+            inside = None
+            if tissue_mask is not None:
+                inside = table.loc[table["inside_roi"].eq(True)]
+                summary[f"{spec.key}_in_roi_count"] = len(inside)
+            elif drawn_mask is not None:
+                inside = table
+                summary[f"{spec.key}_in_roi_count"] = len(table)
+            for metric in spec.metrics:
+                for column in METRICS[metric][1]:
+                    summary[f"{spec.key}_average_{column}"] = pd.to_numeric(table[column]).mean()
+                    if inside is not None:
+                        summary[f"{spec.key}_in_roi_average_{column}"] = pd.to_numeric(inside[column]).mean()
+            print(f"  {roi_title(*spec.source)}: {len(table)} regions"
+                  + (f", measured on Channel {channel}" if channel is not None else ""))
+            if SAVE_QC_PNG and preview is None and intensity is not None:
+                preview = robust_uint8(intensity)
+
+        if SAVE_QC_PNG:
+            if preview is None:
+                path = find_one_file(project_folder, SPLIT_TIFF_PATTERN.format(ch=channels[0]), required=False)
+                preview = robust_uint8(read_tiff(path)) if path is not None else np.zeros(labels.shape, dtype=np.uint8)
+            rgb = np.repeat(preview[..., None], 3, axis=-1)
+            if region is not None:
+                rgb[thicken_boundary(find_boundaries(region), ROI_BORDER_THICKNESS_PX)] = (0, 220, 255)
+            rgb[find_boundaries(labels, mode="inner", background=0)] = (255, 210, 70)
+            tifffile.imwrite(filesystem_path(f"{prefix}_{specs[0].source_key}_QC_overlay.tif"),
+                             rgb, photometric="rgb")
+
+    if tables:
+        pd.concat(tables, ignore_index=True).to_csv(filesystem_path(f"{prefix}_measurements.csv"), index=False)
+    matches = []
+    original = image_channels(project_folder)[1] if iou or report_preview is not None else set()
+    for report in iou:
+        pairs = _iou_output(project_folder, predictions, report, prefix, summary, original)
+        if report_preview is not None:
+            matches.append((report.channels, pairs))
+    if report_preview is not None:
+        def read_original(channel):
+            path = find_one_file(project_folder, SPLIT_TIFF_PATTERN.format(ch=channel), required=False)
+            return read_tiff(path) if path is not None else None
+
+        try:
+            image, legend, channels = composite_preview(predictions, original, read_original, matches, drawn_mask)
+            report_preview.update(image=image, legend=legend, channels=channels)
+        except (OSError, ValueError) as exc:
+            print(f"  [WARNING] First-image composite unavailable: {exc}")
+    table = pd.DataFrame([summary])
+    table.to_csv(filesystem_path(f"{prefix}_summary.csv"), index=False)
+    return table
+
+
+def _measurement_output_folder(sample, primary):
+    subfolder = sample_output_subfolder(ANALYSIS_SUBFOLDER_NAME, primary,
+                                        os.path.basename(MICROSAM_OUTPUT_ROOT))
+    return os.path.join(sample, subfolder)
+
+
 def _write_run_report(out_dir, total, analyzed, skipped, failures,
                       workbook_written, output_error, output_error_traceback,
-                      *, no_iou_samples=()):
+                      *, no_iou_samples=(), excluded=0, partial=0):
     """Write a readable log and a small status file for the launcher."""
     report_path = os.path.abspath(os.path.join(out_dir, "analysis_errors.log"))
     summary_path = os.path.join(out_dir, "analysis_run_summary.json")
@@ -1062,6 +1308,8 @@ def _write_run_report(out_dir, total, analyzed, skipped, failures,
             f"{len(skipped)} skipped (missing channel), "
             f"{len(failures)} {'error' if len(failures) == 1 else 'errors'}\n\n"
         )
+        if excluded or partial:
+            report.write(f"{excluded} excluded by review filter, {partial} analyzed with unavailable outputs.\n\n")
         if not skipped and not failures and not output_error:
             report.write("No skipped samples or errors.\n")
         if ROI_MASK_FOLDER:
@@ -1097,6 +1345,8 @@ def _write_run_report(out_dir, total, analyzed, skipped, failures,
         "total_samples": total,
         "analyzed": analyzed,
         "skipped_missing_channel": len(skipped),
+        "excluded_unreviewed": excluded,
+        "partial_samples": partial,
         "errors": len(failures),
         "skipped_samples": skipped,
         "error_samples": [
@@ -1114,12 +1364,20 @@ def _write_run_report(out_dir, total, analyzed, skipped, failures,
     return report_path
 
 
-def main(*, use_saved_reviews=False):
-    project_folders = get_project_folders(MICROSAM_OUTPUT_ROOT)
+def main(*, use_saved_reviews=False, measurement_output=False, legacy_output=False):
+    configured_outputs = not legacy_output and (measurement_output or MEASUREMENT_OUTPUT_DEFAULT)
+    inventory = {}
+    if configured_outputs:
+        sources = analysis_samples(ANALYSIS_PROJECT, MICROSAM_OUTPUT_ROOT, IMPORTED_INPUTS)
+        inventory = {path: image_channels(path) for _, path, _ in sources}
+        project_folders = [path for _, path, _ in sources if inventory[path][0]]
+    else:
+        project_folders = get_project_folders(MICROSAM_OUTPUT_ROOT)
+        sources = []
     if not project_folders:
         message = f"No project folders found in: {MICROSAM_OUTPUT_ROOT}"
         print(f"[ERROR] {message}")
-        out_dir = ANALYSIS_OUTPUT_ROOT or MICROSAM_OUTPUT_ROOT
+        out_dir = ANALYSIS_OUTPUT_ROOT or MICROSAM_OUTPUT_ROOT or "."
         ensure_dir(out_dir)
         report_path = _write_run_report(
             out_dir, 0, 0, [], [], False, message, "",
@@ -1130,19 +1388,28 @@ def main(*, use_saved_reviews=False):
         )
         return
 
+    plan = None
+    iou = []
+    if configured_outputs:
+        predicted = set().union(*(masks for masks, _ in inventory.values()))
+        plan = default_measurements(predicted) if MEASUREMENT_PLAN is None else load_measurements(MEASUREMENT_PLAN)
+        iou = load_iou_reports(IOU_REPORT) if len(predicted) > 1 else []
+        if not plan and not iou:
+            raise ValueError("No ROI measurements are configured, or the run has no prediction masks.")
     print(f"Found {len(project_folders)} project folder(s).")
-    if len(_analysis_channels()) == 1:
+    if plan is None and len(_analysis_channels()) == 1:
         print(f"Single-channel analysis on channel {COI_CHANNEL}.")
 
-    missing_inputs = {
-        pf: _missing_channel_inputs(pf) for pf in project_folders
-    }
+    missing_inputs = {pf: _missing_channel_inputs(pf) for pf in project_folders} if plan is None else {}
 
     # A channel is auto-filtered only when EVERY image in the run is validated
     # for it; otherwise filtering is skipped (unless APPLY_PARTIAL_VALIDATION).
     global CHANNEL_FULLY_VALIDATED
     CHANNEL_FULLY_VALIDATED = {}
-    for ch in _analysis_channels():
+    review_channels = _analysis_channels() if plan is None else sorted({ch for spec in plan for ch in spec.channels})
+    if iou:
+        review_channels = sorted(set(review_channels) | {ch for report in iou for ch in report.channels})
+    for ch in review_channels:
         CHANNEL_FULLY_VALIDATED[ch] = bool(project_folders) and all(
             is_validation_complete(pf, ch) for pf in project_folders
         )
@@ -1162,10 +1429,53 @@ def main(*, use_saved_reviews=False):
     skipped = []
     failures = []
     analyzed = 0
+    excluded = partial = 0
+    first = None
+    out_dir = ANALYSIS_OUTPUT_ROOT or MICROSAM_OUTPUT_ROOT
+    source_info = {path: (title, primary) for title, path, primary in sources}
+    base_summary = _measurement_summary("", plan) if plan is not None else {}
+    metric_columns = [key for key in base_summary if key not in (
+        "project_name", "roi_cell_counting_rule", "roi_mask_file", "roi_area_pixels")]
+    metric_columns.extend(column for report in iou for column in report.summary_columns())
+
+    def incomplete_row(name, status, channels="", error=""):
+        if plan is None:
+            return _incomplete_summary_row(name, status, channels, error)
+        return dict(_measurement_summary(name, plan), analysis_status=status,
+                    missing_channels=channels, error=error)
 
     for project_folder in tqdm(project_folders, desc="Analyzing projects"):
         project_name = os.path.basename(project_folder)
-        missing = missing_inputs[project_folder]
+        missing = missing_inputs.get(project_folder, {})
+        selected_plan = plan
+        selected_iou = iou
+        missing_outputs = []
+        if plan is not None:
+            predicted, raw = inventory[project_folder]
+            title, primary = source_info[project_folder]
+            if REVIEWED_ONLY and not fully_reviewed(project_folder, predicted):
+                excluded += 1
+                row = incomplete_row(project_name, "excluded_unreviewed")
+                all_summaries.append(pd.DataFrame([dict(row, source_project=title)]))
+                continue
+            selected_plan = [
+                spec for spec in plan if set(spec.channels) <= predicted
+                and (spec.intensity_channel is None or spec.intensity_channel in raw)]
+            missing_outputs = [spec.key for spec in plan if spec not in selected_plan]
+            selected_iou = []
+            for report in iou:
+                masks, intensity = iou_input_channels(report)
+                if masks <= predicted:
+                    selected_iou.append(report)
+                    if absent := sorted(intensity - raw):
+                        missing_outputs.append(f"{report.key} intensity on {', '.join(f'ch{ch}' for ch in absent)}")
+                else:
+                    missing_outputs.append("IoU report" if report.legacy_name else report.key)
+            if not selected_plan and not selected_iou:
+                masks = {ch for report in iou for ch in report.channels}
+                masks.update(ch for spec in plan for ch in spec.channels)
+                intensity = {spec.intensity_channel for spec in plan if spec.intensity_channel is not None}
+                missing = _missing_measurement_channels(project_folder, masks, intensity)
         if missing:
             channels = ", ".join(f"ch{ch}" for ch in missing)
             reason = "; ".join(
@@ -1176,16 +1486,38 @@ def main(*, use_saved_reviews=False):
                 "sample": project_name, "path": project_folder,
                 "missing_channels": channels, "reason": reason,
             })
-            all_summaries.append(pd.DataFrame([_incomplete_summary_row(
-                project_name, "skipped_missing_channel", channels, reason
-            )]))
+            row = incomplete_row(project_name, "skipped_missing_channel", channels, reason)
+            if plan is not None:
+                row.update(source_project=title, unavailable_outputs=", ".join(missing_outputs))
+            all_summaries.append(pd.DataFrame([row]))
             continue
         try:
-            summary_df = analyze_project_folder(project_folder, use_saved_reviews=use_saved_reviews)
+            preview = {} if plan is not None and first is None else None
+            if plan is None:
+                summary_df = analyze_project_folder(project_folder, use_saved_reviews=use_saved_reviews)
+            else:
+                summary_df = analyze_measurements(project_folder, selected_plan, use_saved_reviews=use_saved_reviews,
+                                                  iou=selected_iou, primary_input=primary, report_preview=preview)
+                out = _measurement_output_folder(project_folder, primary)
+                prefix = os.path.join(out, project_name)
+                summary_df["source_project"] = title
+                summary_df["unavailable_outputs"] = ", ".join(missing_outputs)
+                summary_df["segmentation_output_folder"] = relative_output_link(out, out_dir)
+                summary_df["individual_objects_file"] = (
+                    relative_output_link(f"{prefix}_measurements.csv", out_dir) if selected_plan else "")
+                for report in selected_iou:
+                    summary_df[f"{report.key}_matched_objects_file"] = relative_output_link(
+                        f"{prefix}_{report.key}_matches.csv", out_dir)
+                if missing_outputs:
+                    partial += 1
+                    print(f"  [PARTIAL] Unavailable outputs: {', '.join(missing_outputs)}")
             summary_df["analysis_status"] = "analyzed"
             summary_df["missing_channels"] = ""
             summary_df["error"] = ""
             all_summaries.append(summary_df)
+            if preview is not None:
+                first = (summary_df.iloc[0].to_dict(), preview.get("image"),
+                         preview.get("legend", []), preview.get("channels", []))
             analyzed += 1
         except Exception as exc:
             print(f"\n[ERROR] Failed project: {project_name}\n{exc}")
@@ -1194,9 +1526,10 @@ def main(*, use_saved_reviews=False):
                 "type": type(exc).__name__, "message": str(exc),
                 "traceback": traceback.format_exc(),
             })
-            all_summaries.append(pd.DataFrame([_incomplete_summary_row(
-                project_name, "error", error=f"{type(exc).__name__}: {exc}"
-            )]))
+            row = incomplete_row(project_name, "error", error=f"{type(exc).__name__}: {exc}")
+            if plan is not None:
+                row.update(source_project=title)
+            all_summaries.append(pd.DataFrame([row]))
 
     combined = pd.concat(all_summaries, ignore_index=True)
     no_iou_samples = (
@@ -1206,7 +1539,6 @@ def main(*, use_saved_reviews=False):
 
     # Combined outputs go to ANALYSIS_OUTPUT_ROOT (the Analysis folder),
     # not MICROSAM_OUTPUT_ROOT (the Segmentation folder).
-    out_dir = ANALYSIS_OUTPUT_ROOT or MICROSAM_OUTPUT_ROOT
     ensure_dir(out_dir)
 
     workbook_written = False
@@ -1214,8 +1546,19 @@ def main(*, use_saved_reviews=False):
     output_error_traceback = ""
     try:
         excel_path = os.path.join(out_dir, "combined_analysis_summary.xlsx")
+        if plan is not None:
+            for column in metric_columns:
+                if column not in combined:
+                    combined[column] = None
         with pd.ExcelWriter(filesystem_path(excel_path), engine="openpyxl") as writer:
             combined.to_excel(writer, sheet_name="Summary", index=False)
+            if plan is not None:
+                pd.DataFrame([{
+                    "measurement": spec.key, "roi_source": roi_title(*spec.source),
+                    "intensity_channel": spec.intensity_channel,
+                    "metrics": ", ".join(METRICS[key][0] for key in spec.metrics),
+                } for spec in plan]).to_excel(writer, sheet_name="Measurement plan", index=False)
+                add_output_hyperlinks(writer.sheets["Summary"], combined)
 
             # Format the colocalization-percentage columns as real Excel
             # percentages: stored as fractions (0.3221) so they show as 32.21%
@@ -1233,6 +1576,13 @@ def main(*, use_saved_reviews=False):
                 letter = ws.cell(row=1, column=col_idx).column_letter
                 for row_idx in range(2, ws.max_row + 1):
                     ws[f"{letter}{row_idx}"].number_format = "0.00%"
+        if plan is not None:
+            write_project_report(out_dir, combined, metric_columns, first, {
+                "Images found": len(project_folders), "Analyzed": analyzed,
+                "Partially analyzed": partial, "Excluded by review filter": excluded,
+                "Skipped for missing channels": len(skipped), "Errors": len(failures),
+            }, iou=iou)
+            print(f"  Report: {os.path.join(out_dir, 'analysis_report.html')}")
         print(f"\nExcel summary: {excel_path}")
         workbook_written = True
     except ImportError as exc:
@@ -1248,6 +1598,7 @@ def main(*, use_saved_reviews=False):
         out_dir, len(project_folders), analyzed, skipped, failures,
         workbook_written, output_error, output_error_traceback,
         no_iou_samples=no_iou_samples,
+        excluded=excluded, partial=partial,
     )
     print(
         f"\nComplete — {analyzed} analyzed, "
@@ -1264,14 +1615,21 @@ def _apply_config(config_path: str) -> None:
     import json
     global MICROSAM_OUTPUT_ROOT, ANALYSIS_OUTPUT_ROOT, ROI_MASK_FOLDER, ROI_MASK_CHOICES
     global COI_CHANNEL, PM_CHANNEL, IOU_THRESHOLD, COLOCALIZE
-    global ROI_CELL_RULE, ANALYSIS_SUBFOLDER_NAME, SAVE_QC_PNG
+    global ROI_CELL_RULE, ANALYSIS_SUBFOLDER_NAME, SAVE_QC_PNG, MEASUREMENT_PLAN, MEASUREMENT_OUTPUT_DEFAULT
+    global ANALYSIS_PROJECT, IMPORTED_INPUTS, REVIEWED_ONLY, IOU_REPORT
 
     with open(filesystem_path(config_path)) as f:
         cfg = json.load(f)
+    MEASUREMENT_PLAN = cfg.get("ana_measurements")
+    MEASUREMENT_OUTPUT_DEFAULT = bool(cfg.get("ana_measurement_output", MEASUREMENT_PLAN is not None))
+    ANALYSIS_PROJECT = str(cfg.get("project_output_folder") or "")
+    IMPORTED_INPUTS = cfg.get("ana_imports") or []
+    REVIEWED_ONLY = bool(cfg.get("ana_reviewed_only"))
+    IOU_REPORT = cfg.get("ana_iou_report")
 
     # MICROSAM_OUTPUT_ROOT = segmentation folder (project sub-dirs live here)
     seg_root = cfg.get("ana_microsam_output_root", "").strip()
-    if seg_root:
+    if seg_root or IMPORTED_INPUTS:
         MICROSAM_OUTPUT_ROOT = seg_root
 
     # ANALYSIS_OUTPUT_ROOT = Analysis folder (combined CSV/Excel go here)
@@ -1341,7 +1699,11 @@ if __name__ == "__main__":
         "--use-saved-reviews", action="store_true",
         help="Use saved individual decisions per image, including incomplete reviews",
     )
+    _output = _parser.add_mutually_exclusive_group()
+    _output.add_argument("--measurement-output", action="store_true", help="Export the selected ROI measurements")
+    _output.add_argument("--legacy-output", action="store_true", help="Export the original object matching report")
     _args, _ = _parser.parse_known_args()
     if os.path.exists(_args.config):
         _apply_config(_args.config)
-    main(use_saved_reviews=_args.use_saved_reviews)
+    main(use_saved_reviews=_args.use_saved_reviews, measurement_output=_args.measurement_output,
+         legacy_output=_args.legacy_output)

@@ -1,0 +1,197 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+import numpy as np
+import pandas as pd
+from openpyxl import load_workbook
+import tifffile
+from PIL import Image
+
+from cellmatchr.analysis_inputs import import_external_images, import_project_run
+from cellmatchr.analysis_report import CHANNEL_COLORS, IOU_COLORS, composite_preview
+
+
+class AnalysisInputReportTests(unittest.TestCase):
+    def test_imports_review_scope_iou_and_report_links(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            destination = root / "destination"
+            source = root / "source" / "Segmentation"
+            sample = source / "reviewed"
+            review = sample / "ROI Validation Results"
+            review.mkdir(parents=True)
+            first = np.zeros((6, 6), np.uint16)
+            second = np.zeros_like(first)
+            first[1:4, 1:4] = 5
+            first[5, 5] = 8
+            second[1:4, 2:5] = 14
+            raw = np.arange(36, dtype=np.uint16).reshape(6, 6)
+            for ch, mask in ((1, first), (2, second)):
+                tifffile.imwrite(sample / f"reviewed_predict_original_ch{ch}.tif", mask)
+                tifffile.imwrite(sample / f"reviewed_split_ch{ch}.tif", raw)
+                (review / f"_validation_complete_ch{ch}").touch()
+            tifffile.imwrite(sample / "reviewed_split_ch3.tif", raw)
+            imported = import_project_run(destination, source, "Reviewed source")
+
+            original = root / "external.tif"
+            mask = root / "binary.tif"
+            tifffile.imwrite(original, raw)
+            binary = np.zeros_like(raw)
+            binary[0, 0] = binary[5, 5] = 255
+            tifffile.imwrite(mask, binary)
+            external = import_external_images(destination, [(original, mask, None)], binary=True, mask_channel=0)
+            out = destination / "Analysis"
+            settings = root / "config.json"
+            config = {
+                "project_output_folder": str(destination), "ana_imports": [imported, external],
+                "ana_reviewed_only": True, "ana_measurement_output": True,
+                "ana_iou_report": {"channels": [1, 2], "threshold": .35, "intensity": 3},
+                "ana_subfolder_name": "analysis_results", "output_root_folder": str(out), "ana_save_qc": False,
+            }
+            script = Path(__file__).resolve().parents[1] / "cellmatchr" / "analysis.py"
+
+            def analyze():
+                settings.write_text(json.dumps(config))
+                result = subprocess.run(
+                    [sys.executable, str(script), "--config", str(settings), "--use-saved-reviews"],
+                    check=True, text=True, capture_output=True)
+                status = json.loads((out / "analysis_run_summary.json").read_text())
+                self.assertTrue(status["workbook_written"], result.stdout)
+                return status
+
+            status = analyze()
+            self.assertEqual((status["analyzed"], status["excluded_unreviewed"]), (1, 1))
+            path = out / "combined_analysis_summary.xlsx"
+            table = pd.read_excel(path).set_index("project_name")
+            row = table.loc["reviewed"]
+            self.assertEqual((row.iou_ch1_roi_count, row.iou_ch2_roi_count, row.iou_matched_pair_count), (2, 1, 1))
+            self.assertEqual(row.iou_ch1_matched_mean_intensity_ch3, raw[1:4, 1:4].mean())
+            matches = out / row.iou_matched_objects_file
+            self.assertAlmostEqual(pd.read_csv(matches).loc[0, "iou"], .5)
+            self.assertTrue((out / row.individual_objects_file).is_file())
+            workbook = load_workbook(path)
+            sheet = workbook["Summary"]
+            self.assertTrue(sheet.cell(2, list(table.reset_index()).index("individual_objects_file") + 1).hyperlink)
+            self.assertTrue((out / "project_analysis_summary.xlsx").is_file())
+            self.assertIn("Individual-image analysis outputs are in the Segmentation folder",
+                          (out / "analysis_report.html").read_text())
+            self.assertTrue((out / "analysis_first_image.png").is_file())
+
+            config["ana_reviewed_only"] = False
+            status = analyze()
+            self.assertEqual(status["analyzed"], 2)
+            table = pd.read_excel(path).set_index("project_name")
+            external_row = table.loc["external"]
+            self.assertEqual(external_row.channel_0_roi_intensity_ch0_count, 2)
+            self.assertIn("IoU report", external_row.unavailable_outputs)
+            self.assertFalse((sample / "analysis_results").exists())
+
+            config["ana_imports"] = [external]
+            status = analyze()
+            self.assertEqual(status["analyzed"], 1)
+            self.assertNotIn("IoU 1 &amp; 2", (out / "analysis_report.html").read_text())
+            self.assertNotIn("iou_matched_pair_count", pd.read_excel(path))
+
+    def test_drawn_polygon_limits_all_measurements_and_multiple_iou_reports(self):
+        with TemporaryDirectory() as directory:
+            project = Path(directory)
+            run = project / "Segmentation"
+            name = "Slide_slice01_roi01_FULLRES_test"
+            sample = run / name
+            sample.mkdir(parents=True)
+            converter = project / "VSI_Converted_TIFF"
+            masks = converter / "DONOTDELETE-MASK_FOR_VSI"
+            masks.mkdir(parents=True)
+            metadata = converter / "intermediate_files"
+            metadata.mkdir()
+            (run / "_run_progress.json").write_text(json.dumps(
+                {"input_sources": {"converter_run": converter.name}}))
+            (metadata / "Slide_slice01_overview_meta.json").write_text(json.dumps({
+                "scale_overview_per_full": 1, "overview_size_wh": [8, 8], "full_size_wh": [8, 8],
+            }))
+            inside = np.indices((8, 8)).sum(axis=0) <= 7
+            tifffile.imwrite(masks / "Slide_slice01_roi01_test_mask_overview.tif", inside.astype(np.uint8))
+            (masks / "Slide_slice01_roi01_test_overview.geojson").write_text(json.dumps({
+                "features": [{"properties": {"vsi_base": "Slide", "slice_one_indexed": 1},
+                              "geometry": {"coordinates": [[[0, 0], [7, 0], [0, 7], [0, 0]]]}}],
+            }))
+            raw = np.arange(64, dtype=np.uint16).reshape((8, 8))
+            for channel in range(4):
+                tifffile.imwrite(sample / f"{name}_split_ch{channel}.tif", raw * (channel + 1))
+                if channel:
+                    labels = np.zeros((8, 8), np.uint16)
+                    labels[1:3, 1:3] = 10 * channel
+                    labels[7, 7] = 10 * channel + 1
+                    if channel < 3:
+                        labels[3:5, 3:5] = 10 * channel + 2
+                    tifffile.imwrite(sample / f"{name}_predict_original_ch{channel}.tif", labels)
+            out = project / "Analysis"
+            cfg = project / "config.json"
+            settings = {"project_output_folder": str(project), "ana_microsam_output_root": str(run),
+                        "output_root_folder": str(out), "ana_measurement_output": True,
+                        "ana_subfolder_name": "analysis_results", "ana_save_qc": False,
+                        "ana_iou_report": [
+                            {"channels": [1, 2], "threshold": .35, "intensity_channels": [2, 3],
+                             "metrics": ["mean", "min_max", "area"]},
+                            {"channels": [2, 3], "threshold": .35, "intensity_channels": ["own"],
+                             "metrics": ["mean"]}]}
+            cfg.write_text(json.dumps(settings))
+            script = Path(__file__).resolve().parents[1] / "cellmatchr" / "analysis.py"
+            result = subprocess.run([sys.executable, str(script), "--config", str(cfg)],
+                                    check=True, text=True, capture_output=True)
+            status = json.loads((out / "analysis_run_summary.json").read_text())
+            self.assertEqual(status["analyzed"], 1, result.stdout)
+            row = pd.read_excel(out / "combined_analysis_summary.xlsx").iloc[0]
+            self.assertEqual((row.iou_ch1_ch2_matched_pair_count, row.iou_ch2_ch3_matched_pair_count), (2, 1))
+            self.assertEqual(row.channel_1_roi_intensity_ch1_count, 2)
+            self.assertEqual(row.drawn_roi_alignment, "saved polygon")
+            pairs = pd.read_csv(out / row.iou_ch1_ch2_matched_objects_file).set_index("ch1_label")
+            self.assertEqual(pairs.loc[12, "ch1_matched_area_px"], 3)
+            self.assertEqual(pairs.loc[12, "ch1_matched_max_intensity_ch3"], raw[4, 3] * 4)
+            self.assertIn("ch2_matched_min_intensity_ch2", pairs)
+            self.assertTrue((out / row.iou_ch2_ch3_matched_objects_file).is_file())
+            html = (out / "analysis_report.html").read_text()
+            self.assertLess(html.index("Project-wide measurements"), html.index("First analyzed image"))
+            self.assertIn("Channel 1 ROI", html)
+            self.assertIn("IoU 2 &amp; 3", html)
+            self.assertIn("Source channels 0, 1, 2, 3", html)
+            self.assertNotIn("Channel 0 ROI", html)
+            self.assertNotIn("href=", html)
+            with Image.open(out / "analysis_first_image.png") as image:
+                self.assertEqual(image.mode, "RGB")
+
+            (masks / "Slide_slice01_roi01_test_mask_overview.tif").unlink()
+            result = subprocess.run([sys.executable, str(script), "--config", str(cfg)],
+                                    check=True, text=True, capture_output=True)
+            status = json.loads((out / "analysis_run_summary.json").read_text())
+            self.assertEqual(status["analyzed"], 0, result.stdout)
+            self.assertIn("Drawn slide ROI missing", status["error_samples"][0]["message"])
+
+    def test_preview_keeps_source_signal_inside_thick_roi_and_iou_outlines(self):
+        first = np.zeros((48, 48), np.uint16)
+        second = np.zeros_like(first)
+        first[10:36, 10:36] = 1
+        second[18:34, 16:44] = 2
+        predictions = {1: first, 2: second}
+        empty = np.zeros_like(first)
+        source_only = empty.copy()
+        source_only[0:8] = 200
+        background = np.arange(48 * 48, dtype=np.uint16).reshape(first.shape)
+        raw = {0: source_only, 1: background, 2: empty}
+        pair = pd.DataFrame({"ch1_label": [1], "ch2_label": [2]})
+        plain, _, _ = composite_preview({1: empty, 2: empty}, raw.keys(), raw.get, [])
+        overlay, _, sources = composite_preview(predictions, raw.keys(), raw.get, [((1, 2), pair)])
+        self.assertEqual(sources, [0, 1, 2])
+        self.assertGreater(overlay[3, 4, 2], overlay[3, 4, 0])
+        np.testing.assert_array_equal(overlay[24, 24], plain[24, 24])
+        np.testing.assert_array_equal(overlay[13, 13], plain[13, 13])
+        np.testing.assert_array_equal(overlay[8:11, 25], [CHANNEL_COLORS[1]] * 3)
+        self.assertTrue(np.any(np.all(overlay[16:19, 22:30] == IOU_COLORS[0], axis=-1)))
+
+
+if __name__ == "__main__":
+    unittest.main()

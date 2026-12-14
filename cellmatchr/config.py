@@ -90,6 +90,11 @@ DEFAULT_CONFIG: dict = {
 
     # --- Analysis ---
     "ana_enabled": True,
+    "ana_measurements": None,
+    "ana_measurement_output": False,   # true for the ROI measurement workflow
+    "ana_imports": [],
+    "ana_reviewed_only": False,
+    "ana_iou_report": None,
     "ana_coloc_enabled": True,
     "ana_red_channel": "1",
     "ana_pv_channel": "3",

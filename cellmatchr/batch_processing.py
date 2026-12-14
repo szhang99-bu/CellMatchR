@@ -9,6 +9,8 @@ import re
 import sys
 import tempfile
 
+from .analysis_measurements import (default_measurements, load_iou_reports, load_measurements,
+                                    measurement_plan_problem)
 from .config import PROJECT_CONFIG_FILE, channel_model_groups
 from .file_paths import filesystem_path, scan_image_files
 from .legacy_cellpose import segmentation_command
@@ -109,15 +111,41 @@ def batch_settings_issue(config):
             return 2, "Locate the trained model or choose a built-in model."
 
     try:
-        primary = 0 if brightfield else int(config.get("ana_red_channel", ""))
-        compare = len(channels) > 1 and not brightfield and config.get("ana_coloc_enabled")
-        marker = int(config.get("ana_pv_channel", "")) if compare else None
-        iou = float(config.get("ana_iou_threshold", "")) if compare else 0
-        if (primary not in channels or (compare and (marker not in channels or marker == primary))
-                or not (math.isfinite(iou) and 0 <= iou <= 1)):
-            raise ValueError
-    except (TypeError, ValueError):
-        return 4, "Set the measurement channel and any colocalization settings in Analysis."
+        model_groups = channel_model_groups(config) or [(channels, config)]
+    except (TypeError, ValueError, KeyError):
+        return 2, "Choose a segmentation backend and model."
+    for _, profile in model_groups:
+        backend = profile.get("seg_backend")
+        if backend not in checkpoint_key:
+            return 2, "Choose a segmentation backend and model."
+        key = checkpoint_key[backend]
+        checkpoint = str(profile.get(key) or "").strip() if key else ""
+        if checkpoint and not Path(checkpoint).expanduser().exists():
+            return 2, "Locate the trained model or choose a built-in model."
+
+    if config.get("ana_measurement_output"):
+        try:
+            records = config.get("ana_measurements")
+            plan = default_measurements(channels) if records is None else load_measurements(records)
+            iou = load_iou_reports(config.get("ana_iou_report")) if len(channels) > 1 else []
+            problem = measurement_plan_problem(plan, channels) if plan or not iou else ""
+            if any(not set(report.channels) <= set(channels) for report in iou):
+                problem = "Choose two predicted channels for the IoU report."
+        except ValueError as exc:
+            problem = str(exc)
+        if problem:
+            return 4, problem
+    else:
+        try:
+            primary = 0 if brightfield else int(config.get("ana_red_channel", ""))
+            compare = len(channels) > 1 and not brightfield and config.get("ana_coloc_enabled")
+            marker = int(config.get("ana_pv_channel", "")) if compare else None
+            iou = float(config.get("ana_iou_threshold", "")) if compare else 0
+            if (primary not in channels or (compare and (marker not in channels or marker == primary))
+                    or not (math.isfinite(iou) and 0 <= iou <= 1)):
+                raise ValueError
+        except (TypeError, ValueError):
+            return 4, "Set the measurement channel and any colocalization settings in Analysis."
 
     subfolder = str(config.get("ana_subfolder_name") or "").strip()
     if (not subfolder or subfolder in (".", "..") or Path(subfolder).name != subfolder
@@ -198,6 +226,7 @@ def run_batch(config, targets, folder, *, run_stage, stopped, on_update, log,
                        seg_test_run=False, seg_dry_run=False, seg_resume=False,
                        seg_skip_subdirs=_direct_only(image_root, config), val_main_folder="",
                        ana_enabled=True, ana_roi_mask_folder=str(masks or ""), ana_roi_mask_choices={},
+                       ana_imports=[], ana_reviewed_only=False,
                        ana_microsam_output_root=str(seg), output_root_folder=str(ana))
             for key in ("seg_step_run", "seg_new_run_name", "seg_draft_settings"):
                 job.pop(key, None)
@@ -234,8 +263,9 @@ def run_batch(config, targets, folder, *, run_stage, stopped, on_update, log,
                 _write_json(output / PROJECT_CONFIG_FILE, job)
 
             status(index, "analyzing")
+            report = "--measurement-output" if job.get("ana_measurement_output") else "--legacy-output"
             result = run_stage([sys.executable, str(scripts / "analysis.py"), "--config",
-                                str(output / PROJECT_CONFIG_FILE), "--use-saved-reviews"], None)
+                                str(output / PROJECT_CONFIG_FILE), "--use-saved-reviews", report], None)
             if stopped():
                 status(index, "cancelled")
                 break

@@ -784,75 +784,93 @@ and segmentation outputs are not changed by retraining.
 
 ## Step 5: Analyze results
 
-### Input
+### Images to analyze
 
-Choose the **Segmentation run**. Step 4 shares this selection, so check it
-after switching between models. For whole-image measurements on directly read
-images, leave the **ROI mask folder** blank. For measurements inside regions,
-use full-size `.tif` or `.tiff` masks or Fiji `.roi` files with matching image
-names. For converted slide scans, CellMatchR selects masks from the converter
-run that produced the crops by default.
+Choose a **Segmentation run**. This selection is shared with Step 4. The
+input card shows how many segmented images are available and how many have
+completed individual object review on every predicted channel. **All images**
+is the default. Choose **Fully reviewed images only** to exclude partial and
+unreviewed images. Analysis applies saved mask corrections and excludes
+objects marked **ARTIFACT** when using valid saved decisions.
 
-Open **ROI options** to set the **Cell inclusion rule**. `centroid` counts a
-cell whose center is inside the ROI. `any_pixel` counts a cell that touches
-the ROI. A TIFF with a matching name and pixel dimensions is used
-automatically. When dimensions differ or the filename match is ambiguous,
-CellMatchR shows the ROI over the image and explains the proposed alignment.
-Choose **Use this alignment**, **Use whole image**, or **Import another
-mask…**. **Review ROI mask alignment** lets you revisit a decision. Whole-image
-analysis leaves the ROI columns blank and keeps the whole-image measurements.
-An evaluated ROI records zero cells if none are present and zero matches if
-none meet the threshold in that region.
-Mean area and intensity are blank when there are no cells. With cells in the
-ROI and zero matches, colocalization is 0%. With no cells in the ROI, the
-percentage is blank.
+For a slide-scanner crop exported from a drawn ROI, measurements and IoU
+are restricted to that region by default. An object crossing the outline
+contributes only pixels inside the drawn region. CellMatchR uses the saved
+polygon when available and can align an older overview mask to the crop.
+If a drawn crop's ROI cannot be found, the report flags that image.
 
-A manual TIFF preview scales its entire canvas, including the background.
-A converter overview preview maps the ROI bounds onto its exported crop.
-Command-line analysis uses the whole image when a mismatched mask has no
-saved approval.
+**Import another CellMatchR project** lets you choose its project file and a
+segmentation run. The app copies the masks, original split channels, and
+review records into this project's `Analysis_Inputs` folder. The import is a
+snapshot and updates the image counts when it finishes.
 
-### Measurements
+**Import external Fiji or TIFF masks** opens a separate window for choosing
+original TIFF images, matching them by filename to object masks, and
+correcting those matches manually. Use a Fiji `.roi` or ROI ZIP, a labeled
+TIFF, or a binary TIFF. Binary foreground is split into connected objects.
+The mask and image must use the same pixel coordinates.
 
-Choose the **Channel to measure**. For colocalization, turn on **Compare with
-another channel (colocalization)**, choose a **Protein marker channel**, and
-set **Minimum overlap (IoU)** from `0` to `1`. The comparison uses two distinct
-segmented channels. Brightfield uses **Channel 0** and automatically runs as
-single-channel analysis.
+The same window has a **Tissue ROIs for the current run** tab. Tissue masks
+classify an existing object as inside the tissue region when its center lies
+inside the outline or when any pixel touches it. They also preserve the
+whole-image statistics. Use **Review filename matches** to resolve ambiguous
+names. If the filename match is ambiguous or the dimensions differ, review
+the overlay before using the alignment. You can use the whole image or
+choose a replacement mask. Older review decisions without channel
+assignments may also require confirmation before analysis.
 
-When a comparison finds no pairs at the selected threshold, Analysis shows
-**No IoU found** in the report and the Excel IoU result column. Match counts
-remain numeric, and the match CSV contains column headers with zero rows.
+### Selected outputs
 
-Open **Review status** to check progress for the channels you selected.
-Analysis reads the masks with any saved Bulk Review edits. It applies saved
-individual decisions from both complete and partial reviews, and skips
-decisions that need re-review. **ARTIFACT** removes a
-detection from the analysis. **YES** and **NO** are cell labels. An image with
-no individual decisions is measured from its active mask alone. Check the
-validation status in the output when comparing fully and partially reviewed
-images. An incomplete review from an older project may need confirmation if
-its decisions have no channel assignment and the image has multiple predicted
-channels.
+Choose an ROI source and the measurements. Intersections use pixels shared by
+all selected predicted channels. Unions use pixels present in any selected
+channel. Each connected region is measured separately. Single-channel ROIs
+retain their original object IDs.
 
-### Run Analysis
+The intensity channel can be any original split channel. For example,
+**Channel 1 ROI** with **Channel 4** measures Channel 4 values inside
+Channel 1 objects. **Add or update output** adds the selection to the
+full-width table. Double-click a row to edit it. **Use defaults** restores
+area and mean, minimum, and maximum intensity for each predicted channel
+measured on its own image.
 
-Open **Output options** to change the per-image analysis subfolder name or
-turn QC overlay images on or off. Click **Run Analysis** to write per-image
-object CSV tables and `combined_analysis_summary.xlsx`. The workbook includes
-counts, object size, intensity, and configured colocalization summaries. An
-image missing a selected channel is skipped and its summary row identifies the
-missing channel. The completion line reports how many images were analyzed,
-skipped for missing channels, and failed. The **Analysis log** stays visible
-below the run controls and shows progress and messages.
-`analysis_errors.log` in the analysis output folder has file-specific details.
+### IoU object-matching report
 
-Analysis measures the saved split channel TIFFs. New splits retain the source
-dtype and pixel values after any Z projection. Model and display adjustments
-leave the measurement pixels in their original units. RGB brightfield
-continues to use its derived grayscale brightness channel. If an older split
-lost negative, fractional, or high-range values, start a new segmentation run
-from the original TIFF and analyze that run.
+This section appears when at least two channels have predictions. Choose
+two predicted channels and a minimum IoU, then click **Add or update
+IoU pair**. Add other pairs to include them in the same run. IoU is shared
+pixels divided by union pixels. Within each pair of channels, objects match
+once, in order of highest qualifying IoU. Each pair reports total and matched
+ROI counts and the number of matched pairs. Select one or more original image
+channels and measurements such as mean, minimum, maximum, or area. Intensity
+is measured inside each matched object's own mask using the chosen channels.
+When no pairs meet a threshold, the report and workbook show **No IoU found**.
+
+### Reports and output locations
+
+Click **Run Analysis**. When the report is ready, follow the green arrow
+to **Open analysis report**. The report includes an overall summary first,
+followed by a composite of all available source
+channels in the first analyzed image and its statistics. The legend
+identifies the outlines of analyzed ROIs and the overlap outlines of
+accepted IoU pairs. When some
+outputs need channels an image lacks, the report records those outputs as
+unavailable and retains the outputs that can be calculated.
+
+- The Analysis folder includes `project_analysis_summary.xlsx` for project
+  totals and averages. The averages give each image equal weight.
+- `combined_analysis_summary.xlsx` has one row per image, with clickable
+  links to the sample folder, object table, and IoU matches where available.
+- **Individual-image analysis outputs are in the Segmentation folder** for
+  each input. Look inside the sample's analysis subfolder. Imported samples
+  have their own Segmentation folders inside `Analysis_Inputs`.
+- `analysis_report.html` shows the full workbook and output paths as text.
+  The Analysis log stays visible below the run controls. It and
+  `analysis_errors.log` describe skipped images and errors.
+
+Analysis measures original split pixel values after any Z projection. Model
+and display adjustments leave those values unchanged. RGB brightfield uses a
+derived grayscale brightness channel. If an older run truncated the source
+values, regenerate its splits by starting a new segmentation run.
 
 If results already exist for that run, CellMatchR asks **Replace analysis
 results?**. **No** cancels and preserves them. **Yes** backs up that run's

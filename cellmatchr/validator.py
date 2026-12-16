@@ -639,7 +639,8 @@ class RoiVerifierApp:
         guidance = tk.Label(
             notice, text="Use ARTIFACT for incorrect predictions.\n"
                          "Use NO for correctly segmented cells that fall outside the classification "
-                         "criteria you defined.",
+                         "criteria you defined.\n"
+                         "Use “Edit decision buttons…” at any time to rename labels for your study.",
             bg=background, fg="#fff0b8", font=("Arial", 12), justify="left", anchor="w",
             width=1, padx=0, borderwidth=0, wraplength=130,
         )

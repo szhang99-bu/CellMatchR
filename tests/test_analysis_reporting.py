@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
@@ -45,6 +45,24 @@ class AnalysisReportingTests(unittest.TestCase):
             patcher = patch.object(analysis, key, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def test_report_notice_waits_for_a_segmentation_run(self):
+        launcher = object.__new__(CellMatchrLauncher)
+        launcher.config = {"project_output_folder": str(self.root)}
+        launcher._ana_input_var = Mock()
+        launcher._ana_report_notice = Mock()
+        launcher._ana_status = Mock()
+        launcher._ana_ready_reports = {self.out_root}
+        (self.out_root / "analysis_report.html").touch()
+
+        launcher._ana_input_var.get.return_value = ""
+        launcher._refresh_analysis_report_notice()
+        launcher._ana_report_notice.pack_forget.assert_called_once()
+        launcher._ana_report_notice.pack.assert_not_called()
+
+        launcher._ana_input_var.get.return_value = "Segmentation"
+        launcher._refresh_analysis_report_notice()
+        launcher._ana_report_notice.pack.assert_called_once()
 
     def make_sample(self, name, *, missing=(), shape_mismatch=False):
         sample = self.seg_root / name

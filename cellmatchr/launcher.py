@@ -5847,10 +5847,16 @@ class CellMatchrLauncher:
             webbrowser.open(path.resolve().as_uri())
 
     def _refresh_analysis_report_notice(self, reveal=None):
-        notice = self._ana_report_notice
-        if self._ana_input_var is None or not notice.winfo_exists():
+        if self._ana_input_var is None:
             return
-        directory = Path(self._analysis_output_dir(self._ana_input_var.get()))
+        notice = self._ana_report_notice
+        if not notice.winfo_exists():
+            return
+        run = self._ana_input_var.get()
+        if not run:
+            notice.pack_forget()
+            return
+        directory = Path(self._analysis_output_dir(run))
         if directory not in self._ana_ready_reports or not (directory / "analysis_report.html").is_file():
             notice.pack_forget()
             return

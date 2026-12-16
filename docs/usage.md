@@ -784,8 +784,9 @@ update the progress list after closing the review window.
 Hold **Z** to hide the ROI outlines in every view. Release **Z** to restore
 the previous visibility. In the Notes box, **Z** types normally.
 
-The **Notice** above the decision buttons explains when to use **ARTIFACT**
-and **NO**. Use **Hide** to collapse it for the current session.
+Use **ARTIFACT** for incorrect predictions. Use **NO** for correctly segmented
+cells that fall outside the classification criteria you defined. Click **Hide**
+in the **Notice** above the decision buttons to collapse it for the current session.
 
 If a prediction covers only part of a cell or extends too far, click **Edit
 Mask…**. The small napari window opens the same close-up from the reviewer.

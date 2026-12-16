@@ -586,7 +586,7 @@ class RoiVerifierApp:
 
         self._customize_lbl = ttk.Button(
             self.control_frame, text="Edit decision buttons…", command=self._open_customize_dialog)
-        self._customize_lbl.grid(row=row, column=0, sticky="e", pady=(2, 0)); row+=1
+        self._customize_lbl.grid(row=row, column=0, sticky="ew", pady=(2, 0)); row+=1
 
         self.decision_status_label = ttk.Label(self.control_frame, text="No decision made", font=("Arial", 10, "italic"), anchor="center")
         self.decision_status_label.grid(row=row, column=0, sticky="ew", pady=8); row+=1
@@ -594,7 +594,8 @@ class RoiVerifierApp:
 
         ttk.Label(self.control_frame, text="Notes:", font=("Arial", 12)).grid(row=row, column=0, sticky="w", pady=(0, 5)); row+=1
         self.notes_text = tk.Text(self.control_frame, height=8, width=20, wrap="word")
-        self.notes_text.grid(row=row, column=0, sticky="ew"); row+=1
+        self.control_frame.grid_rowconfigure(row, weight=1, minsize=32)
+        self.notes_text.grid(row=row, column=0, sticky="nsew"); row+=1
 
         self.edit_mask_btn = ttk.Button(self.control_frame, text="Edit Mask…",
                                         style="CtrlNav.TButton", command=self._open_mask_editor)
@@ -633,13 +634,17 @@ class RoiVerifierApp:
         notice = tk.Frame(self.control_frame, bg=background, padx=7, pady=3)
         notice.columnconfigure(0, weight=1)
         tk.Label(notice, text="Notice", bg=background, fg="#ffdd84",
-                 font=("Arial", 10, "bold")).grid(row=0, column=0, sticky="w")
+                 font=("Arial", 13, "bold")).grid(row=0, column=0, sticky="w")
+        # Let the buttons set the panel width. Wrap the notice to the space they leave.
         guidance = tk.Label(
-            notice, text="Use ARTIFACT for incorrect predictions. Use NO for correctly segmented cells "
-                         "outside your classification criteria.",
-            bg=background, fg="#fff0b8", font=("Arial", 9), justify="left", wraplength=196,
+            notice, text="Use ARTIFACT for incorrect predictions.\n"
+                         "Use NO for correctly segmented cells that fall outside the classification "
+                         "criteria you defined.",
+            bg=background, fg="#fff0b8", font=("Arial", 12), justify="left", anchor="w",
+            width=1, padx=0, borderwidth=0, wraplength=130,
         )
-        guidance.grid(row=1, column=0, columnspan=2, sticky="w")
+        guidance.grid(row=1, column=0, columnspan=2, sticky="ew")
+        guidance.bind("<Configure>", lambda event: guidance.configure(wraplength=event.width))
         ttk.Style(self.root).configure("Notice.TButton", font=("Arial", 9), padding=(5, 1))
 
         def update_notice():
@@ -654,7 +659,7 @@ class RoiVerifierApp:
             SHOW_DECISION_NOTICE = not SHOW_DECISION_NOTICE
             update_notice()
 
-        toggle = ttk.Button(notice, style="Notice.TButton", command=toggle_notice)
+        toggle = ttk.Button(notice, width=6, style="Notice.TButton", command=toggle_notice)
         toggle.grid(row=0, column=1, sticky="e")
         update_notice()
         return notice

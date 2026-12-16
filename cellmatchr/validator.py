@@ -641,7 +641,7 @@ class RoiVerifierApp:
         paragraphs = (
             "Use ARTIFACT for incorrect predictions.\n"
             "Use NO for correctly segmented cells that fall outside the classification criteria you defined.",
-            "Use “Edit decision buttons…” at any time to rename labels for your study.",
+            "Use “Edit decision buttons…” at any time to rename labels to match your study design.",
         )
         for index, text in enumerate(paragraphs):
             label = tk.Label(

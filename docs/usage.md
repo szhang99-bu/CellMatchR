@@ -797,8 +797,8 @@ the edit, or use **Artifact** in the reviewer to reject the whole prediction.
 
 The default keys are **Left = YES**, **Right = NO**, **Up = MAYBE**,
 **Shift = ARTIFACT**, and **Down = Save & Next**. Click **Edit decision buttons…**
-at any time to add or rename labels for your study. You can customize up to six
-labels. **ARTIFACT** stays fixed. Enter the label, click its key button, then
+at any time to add or rename labels to match your study design. You can customize
+up to six labels. **ARTIFACT** stays fixed. Enter the label, click its key button, then
 press the shortcut. Shift, Down, and Z are reserved. If
 an existing decision used Z, you can click the decision button or assign a new
 shortcut. Your button names and shortcuts carry over to other images and

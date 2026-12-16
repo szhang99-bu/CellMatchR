@@ -636,16 +636,20 @@ class RoiVerifierApp:
         tk.Label(notice, text="Notice", bg=background, fg="#ffdd84",
                  font=("Arial", 13, "bold")).grid(row=0, column=0, sticky="w")
         # Let the buttons set the panel width. Wrap the notice to the space they leave.
-        guidance = tk.Label(
-            notice, text="Use ARTIFACT for incorrect predictions.\n"
-                         "Use NO for correctly segmented cells that fall outside the classification "
-                         "criteria you defined.\n"
-                         "Use “Edit decision buttons…” at any time to rename labels for your study.",
-            bg=background, fg="#fff0b8", font=("Arial", 12), justify="left", anchor="w",
-            width=1, padx=0, borderwidth=0, wraplength=130,
-        )
+        guidance = tk.Frame(notice, bg=background)
         guidance.grid(row=1, column=0, columnspan=2, sticky="ew")
-        guidance.bind("<Configure>", lambda event: guidance.configure(wraplength=event.width))
+        paragraphs = (
+            "Use ARTIFACT for incorrect predictions.\n"
+            "Use NO for correctly segmented cells that fall outside the classification criteria you defined.",
+            "Use “Edit decision buttons…” at any time to rename labels for your study.",
+        )
+        for index, text in enumerate(paragraphs):
+            label = tk.Label(
+                guidance, text=text, bg=background, fg="#fff0b8", font=("Arial", 12),
+                justify="left", anchor="w", width=1, padx=0, borderwidth=0, wraplength=130,
+            )
+            label.pack(fill="x", pady=(5 if index else 0, 0))
+            label.bind("<Configure>", lambda event: event.widget.configure(wraplength=event.width))
         ttk.Style(self.root).configure("Notice.TButton", font=("Arial", 9), padding=(5, 1))
 
         def update_notice():

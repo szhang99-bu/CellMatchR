@@ -132,7 +132,7 @@ VAL_BUTTONS_FILE = os.path.expanduser("~/.cellmatchr/validator_buttons.json")
 DEFAULT_DECISIONS = [
     {"word": "YES",   "key": "Left"},
     {"word": "NO",    "key": "Right"},
-    {"word": "MAYBE", "key": "Up"},
+    {"word": "MAYBE", "key": "Up", "review_default": True},
 ]
 ARTIFACT_WORD = "ARTIFACT"
 FIXED_DECISION_KEYS = {"Shift", "Shift_L", "Shift_R", "Down"}
@@ -140,6 +140,7 @@ ROI_HIDE_KEYS = ("z", "Z")
 RESERVED_KEYS = FIXED_DECISION_KEYS.union(ROI_HIDE_KEYS)
 MAX_DECISIONS = 6
 DECISION_COLORS = ["#40a02b", "#d20f39", "#fe640b", "#1e88e5", "#8e44ad", "#b8860b"]
+SHOW_DECISION_NOTICE = True
 
 
 def load_decisions():
@@ -147,15 +148,26 @@ def load_decisions():
     try:
         if os.path.exists(VAL_BUTTONS_FILE):
             with open(VAL_BUTTONS_FILE) as f:
-                cats = json.load(f).get("categories", [])
+                profile = json.load(f)
             out = []
-            for c in cats[:MAX_DECISIONS]:
+            for c in profile.get("categories", [])[:MAX_DECISIONS]:
                 w = str(c.get("word", "")).strip()
                 k = str(c.get("key", "")).strip()
                 # Keep buttons with a legacy Z assignment available by mouse.
                 if w and k and w.upper() != ARTIFACT_WORD and k not in FIXED_DECISION_KEYS:
                     out.append({"word": w, "key": k})
             if out:
+                if "review_default" in profile:
+                    preferred = next((c for c in out if c["word"] == profile["review_default"]), None)
+                else:
+                    # Older profiles only saved the word and shortcut.
+                    preferred = next((c for c in out if c["word"].upper() == "MAYBE"), None)
+                    if preferred is None:
+                        preferred = next((c for c in out if c["key"] == "Up"), None)
+                    if preferred is None and len(out) >= 3:
+                        preferred = out[2]
+                if preferred is not None:
+                    preferred["review_default"] = True
                 for i, c in enumerate(out):
                     c["color"] = DECISION_COLORS[i % len(DECISION_COLORS)]
                 return out
@@ -172,8 +184,10 @@ def save_decisions(cats):
     try:
         os.makedirs(os.path.dirname(VAL_BUTTONS_FILE), exist_ok=True)
         with open(VAL_BUTTONS_FILE, "w") as f:
-            json.dump({"categories": [{"word": c["word"], "key": c["key"]} for c in cats]},
-                      f, indent=2)
+            json.dump({
+                "categories": [{"word": c["word"], "key": c["key"]} for c in cats],
+                "review_default": next((c["word"] for c in cats if c.get("review_default")), ""),
+            }, f, indent=2)
     except Exception as e:
         print(f"[validator] Could not save decision buttons: {e}")
 
@@ -214,7 +228,8 @@ def get_channel_validation_status(project_folder, channel):
     val_dir = os.path.join(project_folder, VALIDATION_FOLDER_NAME)
     if os.path.exists(os.path.join(val_dir, get_completion_marker(channel))):
         return "complete"
-    if os.path.exists(os.path.join(val_dir, "_validation_complete")):
+    if (os.path.exists(os.path.join(val_dir, "_validation_complete"))
+            and (channel is None or len(get_predicted_channels(project_folder)) <= 1)):
         return "complete"  # legacy channel-unaware marker
     tsv_path = os.path.join(val_dir, get_output_filename(channel))
     if not os.path.exists(tsv_path):
@@ -336,6 +351,12 @@ def setup_dark_theme(root):
     s.configure('TButton', background='#3c3c3c', foreground=FG_COLOR, font=("Arial", 11, "bold"), padding=10)
     s.map('TButton', background=[('active', HIGHLIGHT)], foreground=[('active', 'white')])
     s.configure('TEntry', fieldbackground='#3c3c3c', foreground=FG_COLOR, insertcolor=FG_COLOR)
+    s.map('FolderPath.TEntry', fieldbackground=[('readonly', '#3c3c3c')],
+          foreground=[('readonly', '#f4f4f4')])
+    s.map('ReviewLabel.TCombobox', fieldbackground=[('readonly', '#3c3c3c')],
+          foreground=[('readonly', '#f4f4f4')], background=[('readonly', '#566273')],
+          arrowcolor=[('readonly', '#ffffff')], selectbackground=[('readonly', HIGHLIGHT)],
+          selectforeground=[('readonly', '#ffffff')])
     s.configure('TLabelFrame', background=DARK_BG, foreground=FG_COLOR)
     s.configure('TLabelFrame.Label', background=DARK_BG, foreground=FG_COLOR, font=("Arial", 11, "bold"))
     root.option_add('*Listbox.background', '#3c3c3c')
@@ -438,19 +459,9 @@ class RoiVerifierApp:
         self.root.grid_rowconfigure(0, weight=1)
         self.root.grid_columnconfigure(0, weight=1)
 
-        guidance = tk.Label(
-            self.main_frame,
-            text='Use ARTIFACT for incorrect predictions. Use NO for correctly segmented cells '
-                 'that do not meet your classification criteria.',
-            bg="#55262f", fg="#ffe2e5", highlightbackground="#f07480", highlightthickness=1,
-            font=("Arial", 13, "bold"), justify="left", anchor="w", padx=12, pady=8,
-        )
-        guidance.grid(row=0, column=0, columnspan=2, sticky="ew", padx=5, pady=(0, 5))
-        self.main_frame.bind("<Configure>", lambda event: guidance.config(wraplength=max(1, event.width - 36)))
-
         # --- Plots Container ---
         self.plot_container = ttk.Frame(self.main_frame)
-        self.plot_container.grid(row=1, column=0, sticky="nsew", padx=5, pady=5)
+        self.plot_container.grid(row=0, column=0, sticky="nsew", padx=5, pady=5)
         
         # 1. Slider Frame (Left)
         self.slider_frame = ttk.Frame(self.plot_container, width=90)
@@ -536,8 +547,8 @@ class RoiVerifierApp:
 
         # --- Controls Frame (Right Side of GUI) ---
         self.control_frame = ttk.Frame(self.main_frame, padding=10)
-        self.control_frame.grid(row=1, column=1, sticky="ns", padx=5, pady=5)
-        self.main_frame.grid_rowconfigure(1, weight=1)
+        self.control_frame.grid(row=0, column=1, sticky="ns", padx=5, pady=5)
+        self.main_frame.grid_rowconfigure(0, weight=1)
         self.main_frame.grid_columnconfigure(0, weight=1)
         self.main_frame.grid_columnconfigure(1, minsize=220, weight=0)
         
@@ -560,6 +571,7 @@ class RoiVerifierApp:
         self.info_label.grid(row=row, column=0, pady=10, sticky="ew"); row+=1
         ttk.Separator(self.control_frame).grid(row=row, column=0, sticky="ew", pady=10); row+=1
 
+        self._build_decision_notice().grid(row=row, column=0, sticky="ew", pady=(0, 7)); row+=1
         ttk.Label(self.control_frame, text="Decision:", font=("Arial", 12)).grid(row=row, column=0, sticky="w", pady=(0, 5)); row+=1
         self.decision_var = tk.StringVar()
 
@@ -615,6 +627,37 @@ class RoiVerifierApp:
         self.root.protocol("WM_DELETE_WINDOW", self._close_review)
 
         self.load_data()
+
+    def _build_decision_notice(self):
+        background = "#483c26"
+        notice = tk.Frame(self.control_frame, bg=background, padx=7, pady=3)
+        notice.columnconfigure(0, weight=1)
+        tk.Label(notice, text="Notice", bg=background, fg="#ffdd84",
+                 font=("Arial", 10, "bold")).grid(row=0, column=0, sticky="w")
+        guidance = tk.Label(
+            notice, text="Use ARTIFACT for incorrect predictions. Use NO for correctly segmented cells "
+                         "outside your classification criteria.",
+            bg=background, fg="#fff0b8", font=("Arial", 9), justify="left", wraplength=196,
+        )
+        guidance.grid(row=1, column=0, columnspan=2, sticky="w")
+        ttk.Style(self.root).configure("Notice.TButton", font=("Arial", 9), padding=(5, 1))
+
+        def update_notice():
+            if SHOW_DECISION_NOTICE:
+                guidance.grid()
+            else:
+                guidance.grid_remove()
+            toggle.config(text="Hide" if SHOW_DECISION_NOTICE else "Show")
+
+        def toggle_notice():
+            global SHOW_DECISION_NOTICE
+            SHOW_DECISION_NOTICE = not SHOW_DECISION_NOTICE
+            update_notice()
+
+        toggle = ttk.Button(notice, style="Notice.TButton", command=toggle_notice)
+        toggle.grid(row=0, column=1, sticky="e")
+        update_notice()
+        return notice
 
     def _typing_in_notes(self) -> bool:
         """True when keyboard focus is inside the Notes text box."""
@@ -761,10 +804,10 @@ class RoiVerifierApp:
                 row["remove"].grid(row=index, column=2, pady=2)
             add_btn.config(state=tk.NORMAL if len(cust_rows) < MAX_DECISIONS else tk.DISABLED)
 
-        def add_row(word="", key=""):
+        def add_row(word="", key="", review_default=False):
             if len(cust_rows) >= MAX_DECISIONS:
                 return
-            row = {"word": tk.StringVar(dlg, value=word), "key": key}
+            row = {"word": tk.StringVar(dlg, value=word), "key": key, "review_default": review_default}
             row["entry"] = ttk.Entry(table, textvariable=row["word"], width=18)
             row["button"] = ttk.Button(table, text=key_text(key), width=14,
                                        command=lambda: start_capture(row))
@@ -787,7 +830,7 @@ class RoiVerifierApp:
 
         add_btn = ttk.Button(dlg, text="＋  Add button", command=lambda: add_row())
         for c in self.decisions:
-            add_row(c["word"], "" if c["key"] in RESERVED_KEYS else c["key"])
+            add_row(c["word"], "" if c["key"] in RESERVED_KEYS else c["key"], c.get("review_default", False))
 
         ttk.Label(table, text="ARTIFACT", foreground="#8e44ad", font=("Arial", 10, "bold")).grid(
             row=MAX_DECISIONS + 1, column=0, pady=(6, 0), sticky="w")
@@ -813,7 +856,7 @@ class RoiVerifierApp:
                 if k.lower() in seen_k:
                     messagebox.showwarning("Duplicate key", f"Key '{k}' is used more than once.", parent=dlg); return
                 seen_w.add(w.upper()); seen_k.add(k.lower())
-                cats.append({"word": w, "key": k})
+                cats.append({"word": w, "key": k, "review_default": row["review_default"]})
             if not (1 <= len(cats) <= MAX_DECISIONS):
                 messagebox.showwarning("Count", f"Use between 1 and {MAX_DECISIONS} buttons.", parent=dlg); return
             for i, c in enumerate(cats):
@@ -1430,6 +1473,7 @@ class ProjectChooser:
         self.main_folder = ""
         self.projects = []
         self.label_review_queue = deque()
+        self._label_picker = None
         
         # --- BIND CLOSE EVENT TO CLEAN EXIT ---
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -1438,9 +1482,11 @@ class ProjectChooser:
         f_frame = ttk.Frame(self.main_frame); f_frame.pack(fill=tk.X, pady=5)
         ttk.Label(f_frame, text="Main Folder:").pack(side=tk.LEFT)
         self.path_var = tk.StringVar(value="Loading...")
-        ttk.Entry(f_frame, textvariable=self.path_var, state="readonly").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+        ttk.Entry(f_frame, textvariable=self.path_var, state="readonly", style="FolderPath.TEntry").pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=5)
         ttk.Button(f_frame, text="Browse", command=self.browse).pack(side=tk.LEFT)
-        self.listbox = tk.Listbox(self.main_frame, height=15); self.listbox.pack(fill=tk.BOTH, expand=True, pady=5)
+        self.listbox = tk.Listbox(self.main_frame, height=15, exportselection=False)
+        self.listbox.pack(fill=tk.BOTH, expand=True, pady=5)
         self.listbox.bind('<Double-1>', self.launch)
         self.listbox.bind('<<ListboxSelect>>', self._update_selected_actions)
         actions = ttk.Frame(self.main_frame)
@@ -1459,10 +1505,10 @@ class ProjectChooser:
         )
         self.review_labels_btn.pack(side=tk.LEFT)
         menu = tk.Menu(root)
-        review_menu = tk.Menu(menu, tearoff=False)
-        review_menu.add_command(label="Review completed labels across images…",
-                                command=lambda: self.review_completed_labels(across_images=True))
-        menu.add_cascade(label="Review", menu=review_menu)
+        self.review_menu = tk.Menu(menu, tearoff=False)
+        self.review_menu.add_command(label="Review completed labels across images…", state=tk.DISABLED,
+                                     command=lambda: self.review_completed_labels(across_images=True))
+        menu.add_cascade(label="Review", menu=self.review_menu)
         root.config(menu=menu)
         self.root.geometry("800x500"); self.load_last()
 
@@ -1486,6 +1532,7 @@ class ProjectChooser:
             except: pass
 
     def browse(self):
+        self._close_label_picker()
         self.root.lift()
         self.root.attributes("-topmost", True)
         f = filedialog.askdirectory(parent=self.root)
@@ -1498,6 +1545,7 @@ class ProjectChooser:
         self.projects = []
         self.btn.config(state=tk.DISABLED)
         self.review_labels_btn.config(state=tk.DISABLED)
+        self.review_menu.entryconfigure(0, state=tk.DISABLED)
 
         if not os.path.isdir(self.main_folder):
             return
@@ -1540,13 +1588,19 @@ class ProjectChooser:
             parts = []
             for ch in predicted_chs or [None]:
                 rows = saved_review_rows(p, ch)
-                project["label_counts"][ch] = Counter(row["Decision"] for row in rows.values())
-                status = f"{len(rows)} labeled" if rows or get_channel_validation_status(p, ch) == "complete" else "–"
+                complete = get_channel_validation_status(p, ch) == "complete"
+                if complete and (CONFIGURED_VAL_CHANNEL not in predicted_chs or ch == CONFIGURED_VAL_CHANNEL):
+                    project["label_counts"][ch] = Counter(row["Decision"] for row in rows.values())
+                status = f"{len(rows)} labeled" if rows or complete else "–"
+                if rows and not complete:
+                    status += " · review incomplete"
                 parts.append((f"ch{ch}: " if ch is not None else "") + status)
             self.projects.append(project)
             self.listbox.insert(tk.END, f"{d}  [{'   '.join(parts)}]")
             if previous and previous["path"] == p:
                 self.listbox.selection_set(tk.END)
+        if any(any(project["label_counts"].values()) for project in self.projects):
+            self.review_menu.entryconfigure(0, state=tk.NORMAL)
         self._update_selected_actions()
 
 
@@ -1555,7 +1609,9 @@ class ProjectChooser:
         return self.projects[sel[0]] if sel and sel[0] < len(self.projects) else None
 
 
-    def _update_selected_actions(self, _event=None):
+    def _update_selected_actions(self, event=None):
+        if event is not None:
+            self._close_label_picker()
         project = self._selected_sample()
         self.btn.config(state=tk.NORMAL if project else tk.DISABLED)
         has_labels = project and any(project["label_counts"].values())
@@ -1607,8 +1663,14 @@ class ProjectChooser:
         dlg.wait_window()
         return result[0]
 
-    def _select_review_label(self, projects):
-        labels = {item["word"].casefold(): item["word"] for item in load_decisions()}
+    def _close_label_picker(self):
+        if self._label_picker is not None:
+            self._label_picker.destroy()
+            self._label_picker = None
+
+    def _show_review_label_picker(self, projects, *, on_start):
+        decisions = load_decisions()
+        labels = {item["word"].casefold(): item["word"] for item in decisions}
         labels[ARTIFACT_WORD.casefold()] = ARTIFACT_WORD
         totals = Counter()
         for project in projects:
@@ -1618,60 +1680,71 @@ class ProjectChooser:
                     labels.setdefault(word.casefold(), word)
                     totals[word.casefold()] += count
         if not totals:
-            messagebox.showinfo("Review completed labels", "No saved labels found.", parent=self.root)
-            return None
+            messagebox.showinfo("Review completed labels", "No saved labels from completed reviews.", parent=self.root)
+            return
 
         dlg = tk.Toplevel(self.root)
+        self._label_picker = dlg
         dlg.title("Review completed labels")
         dlg.configure(bg=DARK_BG)
-        dlg.transient(self.root)
         dlg.resizable(False, False)
-        dlg.grab_set()
+        dlg.protocol("WM_DELETE_WINDOW", self._close_label_picker)
 
         ttk.Label(dlg, text="Choose a saved label to review", font=("Arial", 12, "bold")).pack(
             anchor="w", padx=16, pady=(14, 6))
-        default = "maybe" if totals["maybe"] else next(key for key in labels if totals[key])
-        selection = tk.StringVar(dlg, value=labels[default])
-        picker = ttk.Combobox(dlg, textvariable=selection, values=tuple(labels.values()), state="readonly")
+        default = next((item["word"] for item in decisions if item.get("review_default")), None)
+        if default is None:
+            default = next(word for key, word in labels.items() if totals[key])
+        selection = tk.StringVar(dlg, value=default)
+        picker = ttk.Combobox(dlg, textvariable=selection, values=tuple(labels.values()),
+                              state="readonly", style="ReviewLabel.TCombobox", width=28)
         picker.pack(fill="x", padx=16)
         count_label = ttk.Label(dlg)
         count_label.pack(anchor="w", padx=16, pady=(6, 0))
         actions = ttk.Frame(dlg)
         actions.pack(anchor="e", padx=16, pady=(8, 14))
-        result = None
 
         def start():
-            nonlocal result
-            if totals[selection.get().casefold()]:
-                result = selection.get()
-                dlg.destroy()
+            label = selection.get()
+            if totals[label.casefold()]:
+                self._close_label_picker()
+                on_start(label)
 
-        ttk.Button(actions, text="Cancel", command=dlg.destroy).pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text="Cancel", command=self._close_label_picker).pack(side="left", padx=(0, 6))
         review = ttk.Button(actions, text="Start review", command=start)
         review.pack(side="left")
 
         def update_count(*_):
             count = totals[selection.get().casefold()]
-            count_label.config(text=f"{count} saved objects")
+            count_label.config(text=f"{count} saved {'object' if count == 1 else 'objects'}")
             review.config(state=tk.NORMAL if count else tk.DISABLED)
 
         picker.bind("<<ComboboxSelected>>", update_count)
-        dlg.bind("<Escape>", lambda _event: dlg.destroy())
+        dlg.bind("<Escape>", lambda _event: self._close_label_picker())
         update_count()
+        dlg.lift()
         picker.focus_set()
-        dlg.wait_window()
-        return result
 
     def review_completed_labels(self, *, across_images=False):
+        if self._label_picker is not None:
+            self._label_picker.lift()
+            return
         projects = self.projects if across_images else [self._selected_sample()]
         if not projects or projects[0] is None:
             return
-        label = self._select_review_label(projects)
-        if label is None:
-            return
+        self._show_review_label_picker(projects, on_start=lambda label: self._start_label_review(
+            projects, label, across_images=across_images))
+
+    def _start_label_review(self, projects, label, *, across_images):
         label_key = label.casefold()
         matches = [(project, ch) for project in projects for ch, counts in project["label_counts"].items()
-                   if any(word.casefold() == label_key for word in counts)]
+                   if any(word.casefold() == label_key for word in counts)
+                   and get_channel_validation_status(project["path"], ch) == "complete"]
+        if not matches:
+            self.find()
+            messagebox.showinfo("Review completed labels", f"No completed reviews with the label {label}.",
+                                parent=self.root)
+            return
         channels = sorted({ch for _, ch in matches if ch is not None})
         if across_images and channels:
             if CONFIGURED_VAL_CHANNEL in channels:
@@ -1697,6 +1770,7 @@ class ProjectChooser:
         sel = self.listbox.curselection()
         if not sel:
             return
+        self._close_label_picker()
         proj = self.projects[sel[0]]
 
         predicted_chs = proj["channels"]

@@ -784,8 +784,8 @@ update the progress list after closing the review window.
 Hold **Z** to hide the ROI outlines in every view. Release **Z** to restore
 the previous visibility. In the Notes box, **Z** types normally.
 
-Use **ARTIFACT** for incorrect predictions. Use **NO** for a correctly
-segmented cell that does not meet your classification criteria.
+The **Notice** above the decision buttons explains when to use **ARTIFACT**
+and **NO**. Use **Hide** to collapse it for the current session.
 
 If a prediction covers only part of a cell or extends too far, click **Edit
 Mask…**. The small napari window opens the same close-up from the reviewer.
@@ -805,10 +805,11 @@ object. Decisions save as TSV files alongside the prediction files.
 
 To revisit saved decisions, select an image and click **Review completed labels
 (e.g. Maybe)…**. To review a channel across the run, use **Review → Review
-completed labels across images…**. Choose a label from the dropdown. It lists
-your current decision buttons and any earlier labels saved in the selected
-images. The sample chooser shows the number of labeled objects by channel,
-with a dash for unreviewed images. Use **Save & Next** to keep or change each label.
+completed labels across images…**. Finish individual review for the channel
+before reopening its labels. The dropdown starts on **MAYBE** or the name you
+gave that button, and includes earlier labels saved in completed reviews.
+The sample chooser shows the number of labeled objects by channel, with a
+dash for unreviewed images. Use **Save & Next** to keep or change each label.
 
 For training, **YES**, **NO**, and **MAYBE** are cell labels and are targets by
 default. **ARTIFACT** marks an incorrect prediction. You can choose one or

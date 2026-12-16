@@ -3,7 +3,7 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from matplotlib.figure import Figure
 from matplotlib.path import Path as PlotPath
@@ -13,10 +13,39 @@ import tifffile
 from cellmatchr.cell_mask_editor import merge_cell_crop
 from cellmatchr.roi_editor import _prediction_baseline_path
 from cellmatchr.validation_state import get_change_state, get_review_decision, save_review_decision
+from cellmatchr import validator
 from cellmatchr.validator import RoiVerifierApp, _build_review_axes, _roi_contour_xy
 
 
 class ValidatorLayoutTests(unittest.TestCase):
+    def test_review_default_survives_renaming_and_rebinding_maybe(self):
+        with TemporaryDirectory() as folder, patch.object(
+            validator, "VAL_BUTTONS_FILE", str(Path(folder) / "buttons.json"),
+        ):
+            decisions = validator.load_decisions()
+            default, = (item for item in decisions if item.get("review_default"))
+            self.assertEqual(default["word"], "MAYBE")
+            default.update(word="Dim cell", key="d")
+            validator.save_decisions(decisions)
+            saved_default, = (item for item in validator.load_decisions() if item.get("review_default"))
+            self.assertEqual((saved_default["word"], saved_default["key"]), ("Dim cell", "d"))
+
+    def test_legacy_marker_cannot_complete_an_ambiguous_channel(self):
+        with TemporaryDirectory() as folder:
+            sample = Path(folder)
+            review = sample / "ROI Validation Results"
+            review.mkdir()
+            (review / "roi_verification_results_ch0.tsv").write_text("ROI_ID\tDecision\tNote\n1\tMAYBE\t\n")
+            (sample / "sample_predict_original_ch0.tif").touch()
+            self.assertEqual(validator.get_channel_validation_status(folder, 0), "partial")
+
+            (review / "_validation_complete").touch()
+            self.assertEqual(validator.get_channel_validation_status(folder, 0), "complete")
+            (sample / "sample_predict_original_ch1.tif").touch()
+            self.assertEqual(validator.get_channel_validation_status(folder, 0), "partial")
+            (review / "_validation_complete_ch0").touch()
+            self.assertEqual(validator.get_channel_validation_status(folder, 0), "complete")
+
     def test_image_and_context_axes_exist_with_one_or_many_channels(self):
         for count in (1, 2, 4):
             with self.subTest(channels=count):

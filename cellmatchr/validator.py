@@ -1,5 +1,5 @@
 import os
-from collections import deque
+from collections import Counter, deque
 import re
 import json
 from pathlib import Path
@@ -24,7 +24,7 @@ if __package__:
     from .file_paths import matching_paths, prediction_channel, read_tiff
     from .validation_state import (
         begin_review, finalize_if_ready, get_change_state,
-        get_review_decision, revise_saved_decision, saved_maybe_rows, saved_review_rows,
+        get_review_decision, revise_saved_decision, saved_review_rows,
         save_edited_mask, save_review_decision,
     )
 else:
@@ -33,7 +33,7 @@ else:
     from file_paths import matching_paths, prediction_channel, read_tiff
     from validation_state import (
         begin_review, finalize_if_ready, get_change_state,
-        get_review_decision, revise_saved_decision, saved_maybe_rows, saved_review_rows,
+        get_review_decision, revise_saved_decision, saved_review_rows,
         save_edited_mask, save_review_decision,
     )
 
@@ -386,7 +386,7 @@ def _roi_contour_xy(mask, top, left):
 class RoiVerifierApp:
     def __init__(self, root, project_path, filtered_mask_path, channel_file_paths, output_file_path,
                  channel_configs=None, on_close_callback=None, val_channel=None, *,
-                 on_maybe_finished=None, on_repair_finished=None):
+                 review_label=None, on_label_review_finished=None, on_repair_finished=None):
         self.root = root
         ch_suffix = f" — Channel {val_channel}" if val_channel is not None else ""
         self.root.title(f"ROI Verifier - {os.path.basename(project_path)}{ch_suffix}")
@@ -405,10 +405,11 @@ class RoiVerifierApp:
         self.current_roi_index = 0
         self.focused_review = False
         self.repair_review = False
-        self.on_maybe_finished = on_maybe_finished
+        self.review_label = review_label
+        self.on_label_review_finished = on_label_review_finished
         self.on_repair_finished = on_repair_finished
-        self._maybe_rows = {}
-        self._edited_maybe_ids = set()
+        self._saved_label_rows = {}
+        self._edited_label_ids = set()
         self._mask_editor = None
         
         # Paths
@@ -437,9 +438,19 @@ class RoiVerifierApp:
         self.root.grid_rowconfigure(0, weight=1)
         self.root.grid_columnconfigure(0, weight=1)
 
+        guidance = tk.Label(
+            self.main_frame,
+            text='Use ARTIFACT for incorrect predictions. Use NO for correctly segmented cells '
+                 'that do not meet your classification criteria.',
+            bg="#55262f", fg="#ffe2e5", highlightbackground="#f07480", highlightthickness=1,
+            font=("Arial", 13, "bold"), justify="left", anchor="w", padx=12, pady=8,
+        )
+        guidance.grid(row=0, column=0, columnspan=2, sticky="ew", padx=5, pady=(0, 5))
+        self.main_frame.bind("<Configure>", lambda event: guidance.config(wraplength=max(1, event.width - 36)))
+
         # --- Plots Container ---
         self.plot_container = ttk.Frame(self.main_frame)
-        self.plot_container.grid(row=0, column=0, sticky="nsew", padx=5, pady=5)
+        self.plot_container.grid(row=1, column=0, sticky="nsew", padx=5, pady=5)
         
         # 1. Slider Frame (Left)
         self.slider_frame = ttk.Frame(self.plot_container, width=90)
@@ -525,8 +536,8 @@ class RoiVerifierApp:
 
         # --- Controls Frame (Right Side of GUI) ---
         self.control_frame = ttk.Frame(self.main_frame, padding=10)
-        self.control_frame.grid(row=0, column=1, sticky="ns", padx=5, pady=5)
-        self.main_frame.grid_rowconfigure(0, weight=1)
+        self.control_frame.grid(row=1, column=1, sticky="ns", padx=5, pady=5)
+        self.main_frame.grid_rowconfigure(1, weight=1)
         self.main_frame.grid_columnconfigure(0, weight=1)
         self.main_frame.grid_columnconfigure(1, minsize=220, weight=0)
         
@@ -626,10 +637,10 @@ class RoiVerifierApp:
 
     def make_decision(self, decision):
         self.decision_var.set(decision)
-        cmap = {c["word"]: c["color"] for c in self.decisions}
+        cmap = {c["word"].upper(): c["color"] for c in self.decisions}
         cmap[ARTIFACT_WORD] = "#8e44ad"
         self.decision_status_label.config(
-            text=f"Marked as {decision}", foreground=cmap.get(decision, FG_COLOR))
+            text=f"Marked as {decision}", foreground=cmap.get(decision.upper(), FG_COLOR))
 
     # ── Customizable decision buttons ────────────────────────────────────────
     def _build_decision_buttons(self):
@@ -691,8 +702,8 @@ class RoiVerifierApp:
             dlg, justify="left", font=("Arial", 10),
             text=("Enter each decision word, then click its key and press a shortcut.\n"
                   "Use a letter, number, or the Left, Right, or Up arrow.\n\n"
-                  "Shift is reserved for Artifact. Down is reserved for Save & Next.\n"
-                  "Hold Z to hide ROI outlines."),
+                  "Reserved shortcuts: Shift for Artifact, Down for Save & Next,\n"
+                  "and Z (hold) to hide ROI outlines."),
         ).grid(row=0, column=0, columnspan=3, padx=14, pady=(14, 8), sticky="w")
 
         table = ttk.Frame(dlg)
@@ -1020,8 +1031,8 @@ class RoiVerifierApp:
         self.filtered_mask = new_mask
         self._mask_identity = self._prediction_identity()
         self.focused_review = state["status"] == "pending"
-        if self.on_maybe_finished:
-            self._edited_maybe_ids.add(roi_id)
+        if self.review_label is not None:
+            self._edited_label_ids.add(roi_id)
         roi.update({"bbox-0": y + int(rows.min()), "bbox-1": x + int(cols.min()),
                     "bbox-2": y + int(rows.max()) + 1, "bbox-3": x + int(cols.max()) + 1})
         self.update_roi_display(recalc_roi=False)
@@ -1046,8 +1057,8 @@ class RoiVerifierApp:
 
     def finish_session(self):
         """Called when all ROIs are done."""
-        if self.on_maybe_finished:
-            self.on_maybe_finished()
+        if self.on_label_review_finished:
+            self.on_label_review_finished()
             return
         if self.repair_review:
             state = finalize_if_ready(self.project_path, self.val_channel, self.filtered_mask_path)
@@ -1105,11 +1116,11 @@ class RoiVerifierApp:
             print("Calculating ROI properties...")
             props_df = pd.DataFrame(regionprops_table(self.filtered_mask, properties=('label', 'bbox')))
 
-            if self.on_maybe_finished:
-                self._maybe_rows = saved_maybe_rows(
-                    self.project_path, self.val_channel, self.filtered_mask_path
+            if self.review_label is not None:
+                self._saved_label_rows = saved_review_rows(
+                    self.project_path, self.val_channel, self.filtered_mask_path, decision=self.review_label,
                 )
-                props_df = props_df[props_df["label"].isin(self._maybe_rows)]
+                props_df = props_df[props_df["label"].isin(self._saved_label_rows)]
             else:
                 change_state = get_change_state(
                     self.project_path, self.val_channel, self.filtered_mask_path
@@ -1144,9 +1155,9 @@ class RoiVerifierApp:
                         )
             self.props = props_df.to_dict('records')
             self.total_rois = len(self.props)
-            if not self.total_rois and not (self.on_maybe_finished or self.repair_review):
+            if not self.total_rois and self.review_label is None and not self.repair_review:
                 raise ValueError("No ROIs found.")
-            if (self.on_maybe_finished or self.repair_review) and not self.total_rois:
+            if not self.total_rois:
                 self.finish_session()
                 return
             
@@ -1172,7 +1183,7 @@ class RoiVerifierApp:
             for s in self.slider_widgets:
                 s.config(from_=slider_max, to=0)
 
-            if self.on_maybe_finished:
+            if self.review_label is not None:
                 self.update_roi_display(recalc_roi=True)
                 return
             if not os.path.exists(self.output_file_path):
@@ -1199,8 +1210,11 @@ class RoiVerifierApp:
             return
         
         self.is_updating = True 
-        kind = "MAYBE ROI" if self.on_maybe_finished else ("New ROI" if self.repair_review else "ROI")
-        self.info_label.config(text=f"{kind} {self.current_roi_index + 1} / {self.total_rois}")
+        kind = "New ROI" if self.repair_review else "ROI"
+        info = f"{kind} {self.current_roi_index + 1} / {self.total_rois}"
+        if self.review_label is not None:
+            info += f"\n{self.review_label}"
+        self.info_label.config(text=info)
         
         roi = self.props[self.current_roi_index]
         roi_label = roi['label']
@@ -1318,9 +1332,9 @@ class RoiVerifierApp:
             self.decision_var.set("")
             self.decision_status_label.config(text="No decision made", foreground=FG_COLOR)
             self.notes_text.delete("1.0", tk.END)
-            if self.on_maybe_finished:
-                saved = self._maybe_rows[self.props[self.current_roi_index]["label"]]
-                self.make_decision(saved["Decision"].upper())
+            if self.review_label is not None:
+                saved = self._saved_label_rows[self.props[self.current_roi_index]["label"]]
+                self.make_decision(saved["Decision"])
                 self.notes_text.insert("1.0", saved["Note"])
 
     def save_and_next(self, event=None):
@@ -1332,16 +1346,16 @@ class RoiVerifierApp:
             return
         roi_id = self.props[self.current_roi_index]['label']
         notes = self.notes_text.get("1.0", tk.END).strip().replace("\n", " ").replace("\t", " ")
-        if self.on_maybe_finished:
+        if self.review_label is not None:
             try:
                 if self._prediction_identity() != self._mask_identity:
-                    raise ValueError("The mask changed in another window. Reopen Review all MAYBE.")
-                self._maybe_rows[roi_id] = revise_saved_decision(
+                    raise ValueError("The mask changed in another window. Reopen Review completed labels.")
+                self._saved_label_rows[roi_id] = revise_saved_decision(
                     self.project_path, self.val_channel, self.filtered_mask_path,
-                    self._maybe_rows[roi_id], decision, notes,
-                    mask_edited_here=roi_id in self._edited_maybe_ids,
+                    self._saved_label_rows[roi_id], decision, notes,
+                    mask_edited_here=roi_id in self._edited_label_ids,
                 )
-                self._edited_maybe_ids.discard(roi_id)
+                self._edited_label_ids.discard(roi_id)
             except (OSError, ValueError, RuntimeError) as exc:
                 messagebox.showerror("Could not save decision", str(exc), parent=self.root)
                 return
@@ -1371,7 +1385,7 @@ class RoiVerifierApp:
             return
         if self.current_roi_index > 0:
             self.current_roi_index -= 1
-            if self.on_maybe_finished:
+            if self.review_label is not None:
                 self.update_roi_display(recalc_roi=True)
                 return
             if self.focused_review:
@@ -1415,7 +1429,7 @@ class ProjectChooser:
         setup_dark_theme(self.root)
         self.main_folder = ""
         self.projects = []
-        self.maybe_queue = deque()
+        self.label_review_queue = deque()
         
         # --- BIND CLOSE EVENT TO CLEAN EXIT ---
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -1433,19 +1447,21 @@ class ProjectChooser:
         actions.pack(fill=tk.X)
         style = ttk.Style(root)
         style.configure("ChooseSample.TButton", font=("Arial", 13, "bold"), padding=(14, 10))
-        style.configure("ReviewMaybe.TButton")
-        style.map("ReviewMaybe.TButton",
+        style.map("ReviewLabels.TButton",
                   foreground=[("disabled", "#838383"), ("active", "white")],
                   background=[("disabled", "#343434"), ("active", HIGHLIGHT)])
         self.btn = ttk.Button(actions, text="Choose this image to analyze", style="ChooseSample.TButton",
                               command=self.launch, state=tk.DISABLED)
         self.btn.pack(side=tk.RIGHT)
-        self.maybe_btn = ttk.Button(actions, text="Review MAYBE", style="ReviewMaybe.TButton",
-                                    command=self.review_selected_maybe, state=tk.DISABLED)
-        self.maybe_btn.pack(side=tk.LEFT)
+        self.review_labels_btn = ttk.Button(
+            actions, text="Review completed labels (e.g. Maybe)…", style="ReviewLabels.TButton",
+            command=self.review_completed_labels, state=tk.DISABLED,
+        )
+        self.review_labels_btn.pack(side=tk.LEFT)
         menu = tk.Menu(root)
         review_menu = tk.Menu(menu, tearoff=False)
-        review_menu.add_command(label="Review all MAYBE across images…", command=self.review_all_maybe)
+        review_menu.add_command(label="Review completed labels across images…",
+                                command=lambda: self.review_completed_labels(across_images=True))
         menu.add_cascade(label="Review", menu=review_menu)
         root.config(menu=menu)
         self.root.geometry("800x500"); self.load_last()
@@ -1481,7 +1497,7 @@ class ProjectChooser:
         self.listbox.delete(0, tk.END)
         self.projects = []
         self.btn.config(state=tk.DISABLED)
-        self.maybe_btn.config(state=tk.DISABLED)
+        self.review_labels_btn.config(state=tk.DISABLED)
 
         if not os.path.isdir(self.main_folder):
             return
@@ -1520,16 +1536,13 @@ class ProjectChooser:
                 out = os.path.join(validation_dir, OUTPUT_FILENAME)
                 project = {"path": p, "mask": predicted_mask_path, "out": out, "channels": None}
 
-            counts = {}
+            project["label_counts"] = {}
+            parts = []
             for ch in predicted_chs or [None]:
                 rows = saved_review_rows(p, ch)
-                counts[ch] = (sum(row["Decision"].upper() == "MAYBE" for row in rows.values())
-                              if rows or get_channel_validation_status(p, ch) == "complete" else None)
-            project["maybe_counts"] = counts
-            parts = [
-                (f"ch{ch}: " if ch is not None else "") + (f"{count} MAYBE" if count is not None else "–")
-                for ch, count in counts.items()
-            ]
+                project["label_counts"][ch] = Counter(row["Decision"] for row in rows.values())
+                status = f"{len(rows)} labeled" if rows or get_channel_validation_status(p, ch) == "complete" else "–"
+                parts.append((f"ch{ch}: " if ch is not None else "") + status)
             self.projects.append(project)
             self.listbox.insert(tk.END, f"{d}  [{'   '.join(parts)}]")
             if previous and previous["path"] == p:
@@ -1545,8 +1558,8 @@ class ProjectChooser:
     def _update_selected_actions(self, _event=None):
         project = self._selected_sample()
         self.btn.config(state=tk.NORMAL if project else tk.DISABLED)
-        has_maybe = project and any(project["maybe_counts"].values())
-        self.maybe_btn.config(state=tk.NORMAL if has_maybe else tk.DISABLED)
+        has_labels = project and any(project["label_counts"].values())
+        self.review_labels_btn.config(state=tk.NORMAL if has_labels else tk.DISABLED)
 
     def _select_channel_dialog(self, project_path, channels):
         """Prompt user to pick which channel to validate. Returns channel number or None."""
@@ -1594,43 +1607,91 @@ class ProjectChooser:
         dlg.wait_window()
         return result[0]
 
-    def review_selected_maybe(self):
-        project = self._selected_sample()
-        if project is None:
-            return
-        self.maybe_queue = deque((project, ch) for ch in project["channels"] or [None]
-                                 if saved_maybe_rows(project["path"], ch))
-        if not self.maybe_queue:
-            self.find()
-            return
-        self._open_next_maybe()
+    def _select_review_label(self, projects):
+        labels = {item["word"].casefold(): item["word"] for item in load_decisions()}
+        labels[ARTIFACT_WORD.casefold()] = ARTIFACT_WORD
+        totals = Counter()
+        for project in projects:
+            for counts in project["label_counts"].values():
+                for word, count in counts.items():
+                    # Previously saved labels remain selectable after renaming a button.
+                    labels.setdefault(word.casefold(), word)
+                    totals[word.casefold()] += count
+        if not totals:
+            messagebox.showinfo("Review completed labels", "No saved labels found.", parent=self.root)
+            return None
 
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Review completed labels")
+        dlg.configure(bg=DARK_BG)
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        dlg.grab_set()
 
-    def review_all_maybe(self):
-        channels = sorted({ch for project in self.projects for ch, count in project["maybe_counts"].items()
-                           if count and ch is not None})
-        channel = CONFIGURED_VAL_CHANNEL if CONFIGURED_VAL_CHANNEL in channels else None
-        if channel is None and channels:
-            channel = channels[0] if len(channels) == 1 else self._select_channel_dialog(None, channels)
+        ttk.Label(dlg, text="Choose a saved label to review", font=("Arial", 12, "bold")).pack(
+            anchor="w", padx=16, pady=(14, 6))
+        default = "maybe" if totals["maybe"] else next(key for key in labels if totals[key])
+        selection = tk.StringVar(dlg, value=labels[default])
+        picker = ttk.Combobox(dlg, textvariable=selection, values=tuple(labels.values()), state="readonly")
+        picker.pack(fill="x", padx=16)
+        count_label = ttk.Label(dlg)
+        count_label.pack(anchor="w", padx=16, pady=(6, 0))
+        actions = ttk.Frame(dlg)
+        actions.pack(anchor="e", padx=16, pady=(8, 14))
+        result = None
+
+        def start():
+            nonlocal result
+            if totals[selection.get().casefold()]:
+                result = selection.get()
+                dlg.destroy()
+
+        ttk.Button(actions, text="Cancel", command=dlg.destroy).pack(side="left", padx=(0, 6))
+        review = ttk.Button(actions, text="Start review", command=start)
+        review.pack(side="left")
+
+        def update_count(*_):
+            count = totals[selection.get().casefold()]
+            count_label.config(text=f"{count} saved objects")
+            review.config(state=tk.NORMAL if count else tk.DISABLED)
+
+        picker.bind("<<ComboboxSelected>>", update_count)
+        dlg.bind("<Escape>", lambda _event: dlg.destroy())
+        update_count()
+        picker.focus_set()
+        dlg.wait_window()
+        return result
+
+    def review_completed_labels(self, *, across_images=False):
+        projects = self.projects if across_images else [self._selected_sample()]
+        if not projects or projects[0] is None:
+            return
+        label = self._select_review_label(projects)
+        if label is None:
+            return
+        label_key = label.casefold()
+        matches = [(project, ch) for project in projects for ch, counts in project["label_counts"].items()
+                   if any(word.casefold() == label_key for word in counts)]
+        channels = sorted({ch for _, ch in matches if ch is not None})
+        if across_images and channels:
+            if CONFIGURED_VAL_CHANNEL in channels:
+                channel = CONFIGURED_VAL_CHANNEL
+            else:
+                channel = channels[0] if len(channels) == 1 else self._select_channel_dialog(None, channels)
             if channel is None:
                 return
-        self.maybe_queue = deque((project, channel) for project in self.projects
-                                 if project["maybe_counts"].get(channel)
-                                 and saved_maybe_rows(project["path"], channel))
-        if self.maybe_queue:
-            self._open_next_maybe()
-        else:
-            self.find()
-            messagebox.showinfo("Review all MAYBE", "No saved MAYBE decisions found.", parent=self.root)
+            matches = [(project, ch) for project, ch in matches if ch == channel]
+        self.label_review_queue = deque(matches)
+        self._open_next_label_review(label)
 
-    def _open_next_maybe(self):
-        if not self.maybe_queue:
+    def _open_next_label_review(self, label):
+        if not self.label_review_queue:
             self.root.deiconify()
             self.find()
-            messagebox.showinfo("Review all MAYBE", "Review queue complete.", parent=self.root)
+            messagebox.showinfo("Review completed labels", f"Finished reviewing {label}.", parent=self.root)
             return
-        project, channel = self.maybe_queue.popleft()
-        self._open_project(project, channel, maybe_only=True)
+        project, channel = self.label_review_queue.popleft()
+        self._open_project(project, channel, review_label=label)
 
     def launch(self, e=None):
         sel = self.listbox.curselection()
@@ -1651,7 +1712,7 @@ class ProjectChooser:
                 return
         self._open_project(proj, val_channel)
 
-    def _open_project(self, proj, val_channel, *, maybe_only=False):
+    def _open_project(self, proj, val_channel, *, review_label=None):
         channel_configs = detect_channel_configs(proj["path"])
         if proj["channels"] is None:
             mask_path = proj["mask"]
@@ -1669,7 +1730,7 @@ class ProjectChooser:
                 and "unfiltered" not in os.path.basename(m).lower()
             ]
             if not mask_candidates:
-                self.maybe_queue.clear()
+                self.label_review_queue.clear()
                 self.root.deiconify()
                 messagebox.showerror("Error", f"No predicted mask found for channel {val_channel}.", parent=self.root)
                 return
@@ -1697,14 +1758,14 @@ class ProjectChooser:
         top.after(600, lambda: top.attributes("-topmost", False))
 
         def on_app_close():
-            self.maybe_queue.clear()
+            self.label_review_queue.clear()
             top.destroy()
             self.root.deiconify()
             self.find()
 
-        def on_maybe_finished():
+        def on_label_review_finished():
             top.after_idle(top.destroy)
-            self.root.after_idle(self._open_next_maybe)
+            self.root.after_idle(self._open_next_label_review, review_label)
 
         top.protocol("WM_DELETE_WINDOW", on_app_close)
 
@@ -1714,7 +1775,8 @@ class ProjectChooser:
                 channel_configs=channel_configs,
                 on_close_callback=on_app_close,
                 val_channel=val_channel,
-                on_maybe_finished=on_maybe_finished if maybe_only else None,
+                review_label=review_label,
+                on_label_review_finished=on_label_review_finished if review_label is not None else None,
             )
         except Exception as exc:
             on_app_close()

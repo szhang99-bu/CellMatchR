@@ -353,7 +353,7 @@ def get_validation_tsv_path(project_folder: str, channel: int | None) -> str | N
         return None
 
 
-def _maybe_review_tsv(project_folder: str, channel: int | None, state: dict) -> str | None:
+def _saved_review_tsv(project_folder: str, channel: int | None, state: dict) -> str | None:
     if state["status"] == "unknown":
         return None
     path = get_validation_tsv_path(project_folder, channel)
@@ -364,16 +364,15 @@ def _maybe_review_tsv(project_folder: str, channel: int | None, state: dict) -> 
 
 
 def saved_review_rows(project_folder: str, channel: int | None,
-                      mask_path: str | None = None) -> dict[int, dict]:
+                      mask_path: str | None = None, *, decision: str | None = None) -> dict[int, dict]:
+    """Read current saved decisions, optionally restricted to one label."""
     state = get_change_state(project_folder, channel, mask_path,
                              verify_hash=mask_path is not None)
-    return _read_rows(_maybe_review_tsv(project_folder, channel, state))
-
-
-def saved_maybe_rows(project_folder: str, channel: int | None,
-                     mask_path: str | None = None) -> dict[int, dict]:
-    return {roi_id: row for roi_id, row in saved_review_rows(project_folder, channel, mask_path).items()
-            if row["Decision"].upper() == "MAYBE"}
+    rows = _read_rows(_saved_review_tsv(project_folder, channel, state))
+    if decision is None:
+        return rows
+    label = decision.casefold()
+    return {roi_id: row for roi_id, row in rows.items() if row["Decision"].casefold() == label}
 
 
 def revise_saved_decision(project_folder: str, channel: int | None, mask_path: str,
@@ -383,11 +382,11 @@ def revise_saved_decision(project_folder: str, channel: int | None, mask_path: s
     state = get_change_state(project_folder, channel, mask_path, verify_hash=False)
     roi_id = expected["ROI_ID"]
     updated = {"ROI_ID": roi_id, "Decision": decision, "Note": note}
-    path = _maybe_review_tsv(project_folder, channel, state)
+    path = _saved_review_tsv(project_folder, channel, state)
     rows = _read_external_rows_strict(path) if path else {}
     edited = mask_edited_here and roi_id in state["pending_ids"]
     if not edited and rows.get(roi_id) != expected:
-        raise ValueError("This cell's saved review has changed. Reopen Review all MAYBE.")
+        raise ValueError("This cell's saved review has changed. Reopen Review completed labels.")
     if not edited and updated == expected:
         return updated
     if state["status"] == "pending":

@@ -22,7 +22,7 @@ from cellmatchr.retraining import (available_channels, collect_examples,
                                   _focus_training_pairs, _prepare_tiles,
                                   _train_stardist)
 from cellmatchr.validation_state import (finalize_if_ready, get_change_state,
-                                         revise_saved_decision, saved_maybe_rows,
+                                         revise_saved_decision, saved_review_rows,
                                          save_edited_mask, save_review_decision)
 
 
@@ -230,19 +230,19 @@ class ReviewedTrainingDataTests(unittest.TestCase):
                     self.assertEqual(bool(staged[1, 1]), 1 in expected)
                     self.assertEqual(bool(staged[5, 5]), 2 in expected)
 
-    def test_revisiting_maybe_preserves_other_labels_after_later_mask_edit(self):
+    def test_revisiting_a_custom_label_preserves_other_labels_after_later_mask_edit(self):
         sample = self.sample("reviewed", decisions="1\tMAYBE\n2\tARTIFACT\n")
         mask_path = sample / "reviewed_predict_original_ch1_method.tif"
         first_mask = tifffile.imread(mask_path)
         updated_mask = first_mask.copy()
         updated_mask[1, 3] = 1
         save_edited_mask(str(mask_path), 1, first_mask, updated_mask)
-        save_review_decision(str(sample), 1, str(mask_path), 1, "MAYBE", "original note")
-        saved = saved_maybe_rows(str(sample), 1, str(mask_path))
-        self.assertEqual(saved, {1: {"ROI_ID": 1, "Decision": "MAYBE", "Note": "original note"}})
+        save_review_decision(str(sample), 1, str(mask_path), 1, "Dim cell", "original note")
+        saved = saved_review_rows(str(sample), 1, str(mask_path), decision="DIM CELL")
+        self.assertEqual(saved, {1: {"ROI_ID": 1, "Decision": "Dim cell", "Note": "original note"}})
         revise_saved_decision(str(sample), 1, str(mask_path), saved[1], "YES", "rechecked")
         self.assertEqual(get_change_state(str(sample), 1, str(mask_path))["status"], "current")
-        self.assertFalse(saved_maybe_rows(str(sample), 1, str(mask_path)))
+        self.assertFalse(saved_review_rows(str(sample), 1, str(mask_path), decision="Dim cell"))
         edited = updated_mask.copy()
         edited[5, 7] = 2
         self.assertEqual(save_edited_mask(str(mask_path), 1, updated_mask, edited)["pending_ids"], [2])

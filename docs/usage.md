@@ -784,6 +784,9 @@ update the progress list after closing the review window.
 Hold **Z** to hide the ROI outlines in every view. Release **Z** to restore
 the previous visibility. In the Notes box, **Z** types normally.
 
+Use **ARTIFACT** for incorrect predictions. Use **NO** for a correctly
+segmented cell that does not meet your classification criteria.
+
 If a prediction covers only part of a cell or extends too far, click **Edit
 Mask…**. The small napari window opens the same close-up from the reviewer.
 Use **Paint** or **Erase** to reshape the selected mask, then click **Save
@@ -796,14 +799,16 @@ The default keys are **Left = YES**, **Right = NO**, **Up = MAYBE**,
 on the right to customize up to six options. Enter the decision word, click
 its key button, then press the shortcut. Shift, Down, and Z are reserved. If
 an existing decision used Z, you can click the decision button or assign a new
-shortcut. Use notes and **Go Back** if you need to revise an earlier object.
-Decisions save as TSV files alongside the prediction files.
+shortcut. Your button names and shortcuts carry over to other images and
+sessions on the same machine. Use notes and **Go Back** to revise an earlier
+object. Decisions save as TSV files alongside the prediction files.
 
-To revisit uncertain cells, open **Review Individual Objects**. The sample
-chooser shows the saved MAYBE count by channel, with a dash for unreviewed
-images. Select an image and click **Review MAYBE** to review its uncertain
-cells, or choose **Review → Review all MAYBE across images…** to review a
-channel across the run. Use **Save & Next** to keep or change each label.
+To revisit saved decisions, select an image and click **Review completed labels
+(e.g. Maybe)…**. To review a channel across the run, use **Review → Review
+completed labels across images…**. Choose a label from the dropdown. It lists
+your current decision buttons and any earlier labels saved in the selected
+images. The sample chooser shows the number of labeled objects by channel,
+with a dash for unreviewed images. Use **Save & Next** to keep or change each label.
 
 For training, **YES**, **NO**, and **MAYBE** are cell labels and are targets by
 default. **ARTIFACT** marks an incorrect prediction. You can choose one or

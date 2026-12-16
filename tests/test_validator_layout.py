@@ -42,7 +42,7 @@ class ValidatorLayoutTests(unittest.TestCase):
             decisions.write_text("ROI_ID\tDecision\tNote\n11\tYES\tprior decision\n")
 
             reviewer = RoiVerifierApp.__new__(RoiVerifierApp)
-            reviewer.on_maybe_finished = None
+            reviewer.review_label = None
             reviewer.filtered_mask_path = str(mask_path)
             reviewer.filtered_mask = reviewer._read_prediction()
             reviewer.props = [{"label": 900}]
@@ -110,7 +110,7 @@ class ValidatorLayoutTests(unittest.TestCase):
             source[71:77, 7005] = 82
             tifffile.imwrite(path, source)
             app = RoiVerifierApp.__new__(RoiVerifierApp)
-            app.on_maybe_finished = None
+            app.review_label = None
             app.filtered_mask_path = str(path)
             app.filtered_mask = app._read_prediction()
             app.props = [{"label": 31}]

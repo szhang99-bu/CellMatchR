@@ -1537,6 +1537,7 @@ class VSINapariROIApp:
             coords_xy = [[float(x), float(y)] for y, x in poly]
             if coords_xy[0] != coords_xy[-1]:
                 coords_xy.append(coords_xy[0])
+            crop_xywh = self._roi_bbox_full_from_polygon(poly)
             geojson = {
                 "type": "FeatureCollection",
                 "features": [{
@@ -1546,6 +1547,7 @@ class VSINapariROIApp:
                         "slice_one_indexed": int(slice_idx),
                         "roi_one_indexed": int(i + 1),
                         "suffix": suffix,
+                        "fullres_crop_xywh": crop_xywh,
                         "space": "overview_pixels"
                     },
                     "geometry": {"type": "Polygon", "coordinates": [coords_xy]}
@@ -1569,8 +1571,7 @@ class VSINapariROIApp:
 
             if not sources[i]:
                 mask_path = prefix + "_mask_fullres.tif"
-                write_fullres_roi_mask(mask_path, poly, self.scale_overview_per_full,
-                                       self._roi_bbox_full_from_polygon(poly))
+                write_fullres_roi_mask(mask_path, poly, self.scale_overview_per_full, crop_xywh)
 
             debug(f"Saved ROI {i+1}: {os.path.basename(mask_path)}")
             saved.append({"roi_idx": i, "mask_path": mask_path})

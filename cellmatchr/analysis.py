@@ -15,11 +15,12 @@ if __package__:
     from .analysis_inputs import (DRAWN_MASK_MISSING, DRAWN_MASK_NAME,
                                   analysis_samples, fully_reviewed, image_channels, imported_tissue_mask,
                                   sample_output_subfolder)
-    from .analysis_measurements import (METRICS, combine_rois, default_measurements,
+    from .analysis_measurements import (METRICS, SLIDE_AXES, add_slide_coordinates, combine_rois, default_measurements,
                                         iou_input_channels, load_iou_reports, load_measurements, measure_regions, roi_title)
     from .analysis_report import add_output_hyperlinks, composite_preview, relative_output_link, write_project_report
     from .slide_signal import read_run_progress, run_is_brightfield
-    from .slide_roi_preview import is_drawn_slide_crop, slide_crop_mask, slide_roi_for_sample
+    from .slide_roi_preview import (IMPORTED_CROP, is_drawn_slide_crop, slide_crop_mask,
+                                    slide_crop_xywh, slide_roi_for_sample, slide_vector_for_sample)
     from .roi_mask_matching import (SLIDE_MASK_SUFFIXES, chosen_roi_path, normalize_name_for_matching, roi_choice_context,
                                     roi_mask_files, roi_mask_plane, roi_match_candidates, saved_roi_alignment)
     from .file_paths import filesystem_path, matching_paths, prediction_channel, read_tiff
@@ -29,11 +30,12 @@ else:
     from analysis_inputs import (DRAWN_MASK_MISSING, DRAWN_MASK_NAME,
                                  analysis_samples, fully_reviewed, image_channels, imported_tissue_mask,
                                  sample_output_subfolder)
-    from analysis_measurements import (METRICS, combine_rois, default_measurements,
+    from analysis_measurements import (METRICS, SLIDE_AXES, add_slide_coordinates, combine_rois, default_measurements,
                                        iou_input_channels, load_iou_reports, load_measurements, measure_regions, roi_title)
     from analysis_report import add_output_hyperlinks, composite_preview, relative_output_link, write_project_report
     from slide_signal import read_run_progress, run_is_brightfield
-    from slide_roi_preview import is_drawn_slide_crop, slide_crop_mask, slide_roi_for_sample
+    from slide_roi_preview import (IMPORTED_CROP, is_drawn_slide_crop, slide_crop_mask,
+                                   slide_crop_xywh, slide_roi_for_sample, slide_vector_for_sample)
     from roi_mask_matching import (SLIDE_MASK_SUFFIXES, chosen_roi_path, normalize_name_for_matching, roi_choice_context,
                                    roi_mask_files, roi_mask_plane, roi_match_candidates, saved_roi_alignment)
     from file_paths import filesystem_path, matching_paths, prediction_channel, read_tiff
@@ -870,6 +872,7 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
             **roi_info,
         })
         _add_val_columns(summary, coi_ch, coi_val_status, coi_val_data, props)
+        add_slide_coordinates(props, _slide_origin(project_folder, coi_labels.shape, True, summary))
         summary_df = pd.DataFrame([summary])
         prefix = os.path.join(analysis_folder, project_name)
         summary_df.to_csv(filesystem_path(f"{prefix}_summary.csv"), index=False)
@@ -1012,6 +1015,9 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
 
     _add_val_columns(summary, coi_ch, coi_val_status, coi_val_data, coi_props)
     _add_val_columns(summary, pm_ch,  pm_val_status,  pm_val_data,  pm_props)
+    origin = _slide_origin(project_folder, coi_labels.shape, True, summary)
+    add_slide_coordinates(coi_props, origin)
+    add_slide_coordinates(pm_props, origin)
 
     if roi_info:
         summary.update(roi_info)
@@ -1091,7 +1097,7 @@ def _measurement_summary(project_name, plan):
     return row
 
 
-def _iou_output(project_folder, predictions, report, prefix, summary, original):
+def _iou_output(project_folder, predictions, report, prefix, summary, original, slide_origin=None):
     first, second = report.channels
     left, right = f"ch{first}", f"ch{second}"
     masks = predictions[first], predictions[second]
@@ -1111,14 +1117,15 @@ def _iou_output(project_folder, predictions, report, prefix, summary, original):
         label_col = f"{token}_label"
         keep = np.where(np.isin(mask, pairs[label_col].to_numpy()), mask, 0) if not pairs.empty else None
         for spec in specs:
-            columns = report.matched_columns(channel, spec)
+            columns = report.matched_columns(channel, spec, slide=slide_origin is not None)
             raw_channel = spec.intensity_channel
             for column in columns.values():
                 pairs[column] = np.nan
             if keep is not None and (raw_channel is None or raw_channel in original):
                 raw = (read_tiff(find_one_file(project_folder, SPLIT_TIFF_PATTERN.format(ch=raw_channel)))
                        if raw_channel is not None else None)
-                values = measure_regions(keep, raw, None, ROI_CELL_RULE, spec).set_index("roi_id")
+                values = measure_regions(keep, raw, None, ROI_CELL_RULE, spec,
+                                         slide_origin=slide_origin).set_index("roi_id")
                 for source, column in columns.items():
                     pairs[column] = pairs[label_col].map(values[source])
             for column in columns.values():
@@ -1127,6 +1134,44 @@ def _iou_output(project_folder, predictions, report, prefix, summary, original):
     print(f"  IoU threshold {report.threshold:g} for Channels {first} and {second}: "
           f"{NO_IOU_FOUND if pairs.empty else f'{len(pairs)} matched pairs'}.")
     return pairs
+
+
+def _import_source(project_folder):
+    key = os.path.basename(os.path.dirname(os.path.dirname(project_folder)))
+    return next((item.get("source_run") for item in IMPORTED_INPUTS
+                 if isinstance(item, dict) and item.get("folder") == key), None)
+
+
+def _primary_slide_mask(name):
+    saved = slide_roi_for_sample(name, run=MICROSAM_OUTPUT_ROOT)
+    if not saved and is_drawn_slide_crop(name) and ROI_MASK_FOLDER:
+        # Large batches can point directly to an external converter folder.
+        candidate = find_roi_mask_for_project(name, ROI_MASK_FOLDER)
+        if (candidate and os.path.basename(os.path.dirname(candidate)) == "DONOTDELETE-MASK_FOR_VSI"
+                and candidate.lower().endswith(SLIDE_MASK_SUFFIXES)):
+            saved = candidate
+    return saved
+
+
+def _slide_origin(project_folder, shape, primary, summary):
+    """Resolve the original scene even when 'Use whole image' bypasses ROI clipping."""
+    name = os.path.basename(project_folder)
+    if not is_drawn_slide_crop(name):
+        return None
+    if primary:
+        path = slide_vector_for_sample(name, MICROSAM_OUTPUT_ROOT) or _primary_slide_mask(name)
+    else:
+        path = os.path.join(project_folder, IMPORTED_CROP)
+        if not os.path.isfile(filesystem_path(path)):
+            path = slide_vector_for_sample(name, _import_source(project_folder))
+    crop = slide_crop_xywh(path, shape)
+    if crop is None:
+        summary["slide_coordinate_status"] = "Unavailable (missing or inconsistent crop metadata)"
+        print(f"  [WARNING] {name}: cannot verify the slide origin. Whole-slice coordinates left blank.")
+        return None, None
+    x, y, _, _ = crop
+    summary.update(slide_coordinate_status="Full-resolution slice pixels", slide_origin_x=x, slide_origin_y=y)
+    return x, y
 
 
 def _drawn_analysis_region(project_folder, name, shape, primary):
@@ -1139,9 +1184,7 @@ def _drawn_analysis_region(project_folder, name, shape, primary):
             return saved, mask, "imported drawn ROI"
         requires_roi = os.path.isfile(filesystem_path(os.path.join(project_folder, DRAWN_MASK_MISSING)))
         if is_drawn_slide_crop(name) and not requires_roi:
-            key = os.path.basename(os.path.dirname(os.path.dirname(project_folder)))
-            source = next((item.get("source_run") for item in IMPORTED_INPUTS
-                           if isinstance(item, dict) and item.get("folder") == key), None)
+            source = _import_source(project_folder)
             if source:
                 requires_roi = True
                 known = slide_roi_for_sample(name, run=source)
@@ -1151,13 +1194,7 @@ def _drawn_analysis_region(project_folder, name, shape, primary):
                         raise ValueError("The drawn slide ROI has no pixels inside this crop.")
                     return known, mask, alignment
     else:
-        saved = slide_roi_for_sample(name, run=MICROSAM_OUTPUT_ROOT)
-        if not saved and is_drawn_slide_crop(name) and ROI_MASK_FOLDER:
-            # Large batches can point directly to an external converter folder.
-            candidate = find_roi_mask_for_project(name, ROI_MASK_FOLDER)
-            if (candidate and os.path.basename(os.path.dirname(candidate)) == "DONOTDELETE-MASK_FOR_VSI"
-                    and candidate.lower().endswith(SLIDE_MASK_SUFFIXES)):
-                saved = candidate
+        saved = _primary_slide_mask(name)
         if saved:
             mask, alignment = slide_crop_mask(saved, shape)
             if not mask.any():
@@ -1245,6 +1282,13 @@ def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(
 
     shape = next(iter(predictions.values())).shape
     boundary, tissue_mask = _measurement_regions(project_folder, name, shape, primary_input, summary)
+    positions = any(col in SLIDE_AXES for spec in (*plan, *iou)
+                    for key in spec.metrics for col in METRICS[key][1])
+    slide_origin = None
+    if positions:
+        # A common offset is safe only when every requested mask is on the same grid.
+        crop_shape = shape if all(mask.shape == shape for mask in predictions.values()) else ()
+        slide_origin = _slide_origin(project_folder, crop_shape, primary_input, summary)
     if boundary is not None:
         for channel, labels in predictions.items():
             if labels.shape != shape:
@@ -1271,7 +1315,8 @@ def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(
                 raw = read_tiff(find_one_file(project_folder, SPLIT_TIFF_PATTERN.format(ch=channel)))
                 raw_channel = channel
             intensity = raw if channel is not None else None
-            table = measure_regions(labels, intensity, tissue_mask, ROI_CELL_RULE, spec)
+            table = measure_regions(labels, intensity, tissue_mask, ROI_CELL_RULE, spec,
+                                    slide_origin=slide_origin)
             if boundary is not None and tissue_mask is None:
                 table["inside_roi"] = True
             tables.append(table)
@@ -1283,11 +1328,10 @@ def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(
             elif boundary is not None:
                 inside = table
                 summary[f"{spec.key}_in_roi_count"] = len(table)
-            for metric in spec.metrics:
-                for column in METRICS[metric][1]:
-                    summary[f"{spec.key}_average_{column}"] = pd.to_numeric(table[column]).mean()
-                    if inside is not None:
-                        summary[f"{spec.key}_in_roi_average_{column}"] = pd.to_numeric(inside[column]).mean()
+            for column in spec.columns(slide=slide_origin is not None):
+                summary[f"{spec.key}_average_{column}"] = pd.to_numeric(table[column]).mean()
+                if inside is not None:
+                    summary[f"{spec.key}_in_roi_average_{column}"] = pd.to_numeric(inside[column]).mean()
             print(f"  {roi_title(*spec.source)}: {len(table)} regions"
                   + (f", measured on Channel {channel}" if channel is not None else ""))
             if SAVE_QC_PNG and preview is None and intensity is not None:
@@ -1309,7 +1353,7 @@ def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(
     matches = []
     original = image_channels(project_folder)[1] if iou or report_preview is not None else set()
     for report in iou:
-        pairs = _iou_output(project_folder, predictions, report, prefix, summary, original)
+        pairs = _iou_output(project_folder, predictions, report, prefix, summary, original, slide_origin)
         if report_preview is not None:
             matches.append((report.channels, pairs))
     if report_preview is not None:

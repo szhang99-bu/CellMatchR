@@ -30,6 +30,18 @@ METRICS = {
     "kurtosis": ("Excess kurtosis", ("intensity_excess_kurtosis",), True),
 }
 DEFAULT_METRICS = ("area", "mean", "min_max")
+SLIDE_AXES = {"centroid_x": 0, "centroid_y": 1, "center_of_mass_x": 0,
+              "center_of_mass_y": 1, "left_x": 0, "top_y": 1}
+
+
+def add_slide_coordinates(table, origin):
+    """Translate positions only. An unknown slide origin leaves the extra fields blank."""
+    if origin is None:
+        return
+    for key, axis in SLIDE_AXES.items():
+        if key in table:
+            offset = origin[axis]
+            table[f"slide_{key}"] = table[key] + offset if offset is not None else None
 
 
 def roi_sources(channels):
@@ -78,6 +90,13 @@ class Measurement:
     def key(self):
         suffix = f"_intensity_ch{self.intensity_channel}" if self.intensity_channel is not None else ""
         return self.source_key + suffix
+
+    def columns(self, *, slide=False):
+        for metric in self.metrics:
+            for column in METRICS[metric][1]:
+                yield column
+                if slide and column in SLIDE_AXES:
+                    yield f"slide_{column}"
 
     def config(self):
         return {"operation": self.operation, "channels": list(self.channels),
@@ -156,7 +175,7 @@ def combine_rois(label_images, operation):
     return label(foreground, connectivity=2)
 
 
-def measure_regions(labels, intensity, tissue_mask, tissue_rule, spec):
+def measure_regions(labels, intensity, tissue_mask, tissue_rule, spec, *, slide_origin=None):
     import numpy as np
     import pandas as pd
     from skimage.measure import regionprops
@@ -177,7 +196,7 @@ def measure_regions(labels, intensity, tissue_mask, tissue_rule, spec):
         ids = None
 
     titles = ("measurement", "roi_source", "roi_id", "intensity_channel", "inside_roi")
-    columns = [column for metric in spec.metrics for column in METRICS[metric][1]]
+    columns = list(spec.columns())
     rows = []
     for region in regionprops(labels):
         inside = None
@@ -201,7 +220,9 @@ def measure_regions(labels, intensity, tissue_mask, tissue_rule, spec):
             else:
                 result.extend(_geometry_metric(metric, region))
         rows.append((spec.key, roi_title(*spec.source), roi_id, spec.intensity_channel, inside, *result))
-    return pd.DataFrame(rows, columns=(*titles, *columns))
+    table = pd.DataFrame(rows, columns=(*titles, *columns))
+    add_slide_coordinates(table, slide_origin)
+    return table
 
 
 def _geometry_metric(metric, region):
@@ -281,10 +302,10 @@ class IoUReport:
             for source in dict.fromkeys(channel if ch == "own" else ch for ch in self.intensity_channels):
                 yield measurement("channel", (channel,), source, intensity)
 
-    def matched_columns(self, channel, spec):
+    def matched_columns(self, channel, spec, *, slide=False):
         suffix = f"_ch{spec.intensity_channel}" if spec.intensity_channel is not None else ""
         return {column: f"ch{channel}_matched_{column}{suffix}"
-                for key in spec.metrics for column in METRICS[key][1]}
+                for column in spec.columns(slide=slide)}
 
     def summary_columns(self):
         yield f"{self.key}_matched_pair_count"

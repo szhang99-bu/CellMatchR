@@ -12,7 +12,7 @@ import numpy as np
 import tifffile
 
 from cellmatchr.roi_mask_matching import roi_mask_files, roi_match_candidates
-from cellmatchr.slide_roi_preview import slide_crop_mask, slide_outline, slide_roi_for_sample
+from cellmatchr.slide_roi_preview import slide_crop_mask, slide_crop_xywh, slide_outline, slide_roi_for_sample
 
 
 def _scene(name, *, mosaic=1, scanner=False):
@@ -149,10 +149,16 @@ class LifConverterRoutingTests(unittest.TestCase):
             path = slide_roi_for_sample(crop.stem, source=crop)
             self.assertEqual(path, masks[1]["mask_path"])
             expected = polygon2mask((33, 45), polygon * 4 - (4, 8))
+            self.assertEqual(slide_crop_xywh(path, expected.shape), (8, 4, 45, 33))
+            self.assertIsNone(slide_crop_xywh(path, (45, 33)))
             np.testing.assert_array_equal(tifffile.imread(path), expected.astype(np.uint8) * 255)
             with patch("cellmatchr.slide_roi_preview.read_tiff", side_effect=AssertionError):
                 self.assertTrue(slide_outline(path, (23, 17)).any())
+            # New exports carry the native bounds independently of the older overview metadata.
+            next(Path(directory).glob("intermediate_files/*_overview_meta.json")).unlink()
+            self.assertEqual(slide_crop_xywh(path, expected.shape), (8, 4, 45, 33))
             next(folder.glob("*_manual_overview.geojson")).unlink()
+            self.assertIsNone(slide_crop_xywh(path, expected.shape))
             mask, alignment = slide_crop_mask(path, expected.shape)
             self.assertEqual(alignment, "full-resolution mask")
             np.testing.assert_array_equal(mask, expected)

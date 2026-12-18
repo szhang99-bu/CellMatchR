@@ -878,6 +878,14 @@ assignments may also require confirmation before analysis.
 
 ### Selected outputs
 
+**Every output includes an object count automatically.** Keep the defaults
+to count objects on each predicted channel. After **Run Analysis**, open the
+**Summary** sheet in `Analysis/combined_analysis_summary.xlsx`. For example,
+`channel_1_roi_intensity_ch1_count` gives the number of Channel 1 objects
+in each image. The project workbook totals these counts across images.
+If you only have a mask, choose **Area** for a count and size per object
+without needing an intensity image.
+
 Click the circled **?** beside **What to extract** to open the **Analysis
 output guide**. Select a measurement to see its units, calculation, example
 and exported columns. You can keep the guide open while choosing outputs.
@@ -946,6 +954,30 @@ or slide crop. Y increases downward and X increases to the right. The
 **Centroid** gives each pixel equal weight. For two pixels at (4, 6) and
 (4, 7) the centroid is (4, 6.5). If their intensities are 1 and 3,
 **Center of mass** shifts toward the brighter pixel to (4, 6.75).
+
+**Slide scanner crops also include full-slice pixel positions** for the
+selected coordinate measurements. These share the same zero-based axes as
+the crop. Each scene has its own origin at the top left of the original
+full-resolution image. The values are in pixels, independent of the
+overview zoom or microscope stage position.
+
+| Measurement | Within the crop | Within the full slice |
+|---|---|---|
+| Centroid | `centroid_x`, `centroid_y` | `slide_centroid_x`, `slide_centroid_y` |
+| Center of mass | `center_of_mass_x`, `center_of_mass_y` | `slide_center_of_mass_x`, `slide_center_of_mass_y` |
+| Bounding rectangle corner | `left_x`, `top_y` | `slide_left_x`, `slide_top_y` |
+
+For example, if a crop starts at X = 1,590 and Y = 44,627, a local
+centroid at X = 50.5 and Y = 100 maps to X = 1,640.5 and Y = 44,727.
+Width and height stay the same. **Use whole image** measures the entire
+saved crop and still applies this offset. Matched-object tables include
+the same coordinates for each partner when requested.
+
+The image summary records `slide_origin_x`, `slide_origin_y` and
+`slide_coordinate_status`. Keep the converter's GeoJSON and overview
+metadata with older projects. If the origin is missing or the recorded
+crop dimensions disagree with the image, the full-slice positions stay
+blank. The original crop positions remain available.
 
 | Option | What the value means | Object CSV columns |
 |---|---|---|

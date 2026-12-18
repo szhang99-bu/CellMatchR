@@ -11,15 +11,15 @@ from uuid import uuid4
 
 if __package__:
     from .channel_checks import blocked_samples
-    from .file_paths import filesystem_path, prediction_channel, read_tiff
+    from .file_paths import filesystem_path, prediction_channel, read_tiff, write_json_atomically
     from .roi_mask_matching import roi_mask_files, roi_match_candidates
-    from .slide_roi_preview import is_drawn_slide_crop, slide_crop_mask, slide_roi_for_sample
+    from .slide_roi_preview import IMPORTED_CROP, is_drawn_slide_crop, slide_crop_mask, slide_crop_xywh, slide_roi_for_sample
     from .validation_state import get_change_state
 else:
     from channel_checks import blocked_samples
-    from file_paths import filesystem_path, prediction_channel, read_tiff
+    from file_paths import filesystem_path, prediction_channel, read_tiff, write_json_atomically
     from roi_mask_matching import roi_mask_files, roi_match_candidates
-    from slide_roi_preview import is_drawn_slide_crop, slide_crop_mask, slide_roi_for_sample
+    from slide_roi_preview import IMPORTED_CROP, is_drawn_slide_crop, slide_crop_mask, slide_crop_xywh, slide_roi_for_sample
     from validation_state import get_change_state
 
 
@@ -158,6 +158,7 @@ def import_project_run(project, source_run, name, tissue_folder="", choices=None
                     shape = tif.series[0].shape
                 clipped, _ = slide_crop_mask(drawn, shape)
                 tifffile.imwrite(filesystem_path(target / DRAWN_MASK_NAME), clipped.astype("uint8"))
+                write_json_atomically(target / IMPORTED_CROP, slide_crop_xywh(drawn, shape))
             elif is_drawn_slide_crop(sample.name):
                 (target / DRAWN_MASK_MISSING).touch()
             if tissue and drawn and Path(tissue).resolve() == Path(drawn).resolve():

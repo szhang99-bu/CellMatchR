@@ -7,15 +7,16 @@ import re
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 if __package__:
-    from .file_paths import read_tiff
+    from .file_paths import filesystem_path, read_tiff
     from .roi_mask_matching import FULLRES_MASK_SUFFIXES, SLIDE_MASK_SUFFIXES, roi_mask_files, roi_match_candidates
     from .slide_signal import read_run_progress
 else:
-    from file_paths import read_tiff
+    from file_paths import filesystem_path, read_tiff
     from roi_mask_matching import FULLRES_MASK_SUFFIXES, SLIDE_MASK_SUFFIXES, roi_mask_files, roi_match_candidates
     from slide_signal import read_run_progress
 
 MASK_FOLDER = "DONOTDELETE-MASK_FOR_VSI"
+IMPORTED_CROP = ".analysis_slide_crop.json"
 
 
 def is_drawn_slide_crop(sample):
@@ -23,58 +24,108 @@ def is_drawn_slide_crop(sample):
     return re.search(r"_slice\d+_roi\d+_FULLRES(?:_|$)", sample, re.IGNORECASE) is not None
 
 
-def slide_roi_for_sample(sample, *, run=None, source=None):
-    """Use the exact paired region. Older runs can match a unique export."""
+def _mask_folders(run, source=None):
     if source:
         folder = Path(source).parent
         exporter = folder.parent if folder.name == "exports" else folder
-        folders = [exporter / MASK_FOLDER]
-    elif run:
+        return [exporter / MASK_FOLDER]
+    if run:
         run = Path(run)
         inputs = read_run_progress(run).get("input_sources")
         converter = inputs.get("converter_run") if isinstance(inputs, dict) else None
         if converter == "":
-            return None
+            return []
         if isinstance(converter, str) and converter and Path(converter).name == converter:
-            folders = [run.parent / converter / MASK_FOLDER]
-        else:
-            folders = [path / MASK_FOLDER for path in run.parent.glob("VSI_Converted_TIFF*")]
-    else:
-        return None
+            return [run.parent / converter / MASK_FOLDER]
+        return [path / MASK_FOLDER for path in run.parent.glob("VSI_Converted_TIFF*")]
+    return []
+
+
+def slide_roi_for_sample(sample, *, run=None, source=None):
+    """Use the exact paired region. Older runs can match a unique export."""
+    folders = _mask_folders(run, source)
     masks = [mask for folder in folders for mask in roi_mask_files(folder)
              if mask.lower().endswith(SLIDE_MASK_SUFFIXES)]
     match, _ = roi_match_candidates(sample, masks)
     return match
 
 
+def slide_vector_for_sample(sample, run):
+    """Coordinates still apply in whole-image mode, independently of any clipping mask."""
+    prefix = re.sub(r"(_slice\d+_roi\d+)_FULLRES(?=_|$)", r"\1", sample, count=1, flags=re.I)
+    candidates = [Path(filesystem_path(folder / f"{prefix}_overview.geojson")) for folder in _mask_folders(run)]
+    matches = [path for path in candidates if path.is_file()]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _slide_feature(path):
+    mask = Path(path)
+    vector = mask if mask.suffix == ".geojson" else mask.with_name(
+        mask.name.rsplit("_mask_", 1)[0] + "_overview.geojson")
+    with open(filesystem_path(vector), encoding="utf-8") as source:
+        return json.load(source)["features"][0]
+
+
+def _polygon_geometry(path, feature):
+    """Reproduce the converter's two rounds of outward rounding and clipping."""
+    import numpy as np
+
+    properties = feature["properties"]
+    base, scene = properties["vsi_base"], int(properties["slice_one_indexed"])
+    if Path(base).name != base or scene < 1:
+        raise ValueError("Invalid slide name or scene")
+    meta = Path(path).parent.parent / "intermediate_files" / f"{base}_slice{scene:02d}_overview_meta.json"
+    with open(filesystem_path(meta), encoding="utf-8") as source:
+        geometry = json.load(source)
+    scale = float(geometry["scale_overview_per_full"])
+    vertices = np.asarray(feature["geometry"]["coordinates"][0], dtype=float)
+    if (not np.isfinite(scale) or scale <= 0 or vertices.ndim != 2 or vertices.shape[1] != 2
+            or len(vertices) < 3 or not np.isfinite(vertices).all()):
+        raise ValueError("Invalid slide coordinates")
+    for key in ("overview_size_wh", "full_size_wh"):
+        if len(geometry[key]) != 2 or any(type(v) is not int or v < 1 for v in geometry[key]):
+            raise ValueError("Invalid slide dimensions")
+    overview_limit = np.asarray(geometry["overview_size_wh"]) - 1
+    full_limit = np.asarray(geometry["full_size_wh"]) - 1
+    start = np.clip(np.floor(np.clip(np.floor(vertices.min(axis=0)), 0, overview_limit) / scale),
+                    0, full_limit)
+    end = np.clip(np.ceil(np.clip(np.ceil(vertices.max(axis=0)), 0, overview_limit) / scale),
+                  0, full_limit)
+    return vertices / scale, start, end - start + 1
+
+
+def slide_crop_xywh(path, shape):
+    """Return a verified full-resolution crop, never infer its origin from stained pixels."""
+    if not path:
+        return None
+    try:
+        if Path(path).name == IMPORTED_CROP:
+            with open(filesystem_path(path), encoding="utf-8") as source:
+                crop = json.load(source)
+        else:
+            feature = _slide_feature(path)
+            props = feature["properties"]
+            if "fullres_crop_xywh" in props:
+                crop = props["fullres_crop_xywh"]
+            else:
+                _, start, extent = _polygon_geometry(path, feature)
+                crop = [int(v) for v in (*start, *extent)]
+        if not isinstance(crop, list) or len(crop) != 4 or any(type(v) is not int or v < 0 for v in crop):
+            return None
+        x, y, w, h = crop
+        return (x, y, w, h) if (h, w) == tuple(shape) and w > 0 and h > 0 else None
+    except (OSError, ValueError, TypeError, IndexError, KeyError, OverflowError):
+        return None
+
+
 def _crop_vertices(path, size):
     """Map the saved polygon into the exact bounding crop used by the exporter."""
     import numpy as np
 
-    mask_path = Path(path)
-    vector_path = mask_path.with_name(mask_path.name.rsplit("_mask_", 1)[0] + "_overview.geojson")
     try:
-        with vector_path.open(encoding="utf-8") as source:
-            feature = json.load(source)["features"][0]
-        properties = feature["properties"]
-        base, scene = properties["vsi_base"], int(properties["slice_one_indexed"])
-        if Path(base).name != base:
-            raise ValueError("Invalid slide name")
-        meta = mask_path.parent.parent / "intermediate_files" / f"{base}_slice{scene:02d}_overview_meta.json"
-        with meta.open(encoding="utf-8") as source:
-            geometry = json.load(source)
-        scale = float(geometry["scale_overview_per_full"])
-        vertices = np.asarray(feature["geometry"]["coordinates"][0], dtype=float)
-        if scale <= 0 or vertices.ndim != 2 or vertices.shape[1] != 2 or not np.isfinite(vertices).all():
-            raise ValueError("Invalid slide coordinates")
-        overview_limit = np.asarray(geometry["overview_size_wh"]) - 1
-        full_limit = np.asarray(geometry["full_size_wh"]) - 1
-        start = np.clip(np.floor(np.clip(np.floor(vertices.min(axis=0)), 0, overview_limit) / scale),
-                        0, full_limit)
-        end = np.clip(np.ceil(np.clip(np.ceil(vertices.max(axis=0)), 0, overview_limit) / scale),
-                      0, full_limit)
-        return (vertices / scale - start) * np.asarray(size) / (end - start + 1)
-    except (OSError, ValueError, TypeError, IndexError, KeyError):
+        vertices, start, extent = _polygon_geometry(path, _slide_feature(path))
+        return (vertices - start) * np.asarray(size) / extent
+    except (OSError, ValueError, TypeError, IndexError, KeyError, OverflowError):
         return None
 
 

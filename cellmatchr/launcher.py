@@ -756,7 +756,7 @@ class _AnalysisGuide(tk.Toplevel):
         self.body.insert(tk.END, title + "\n", "title")
         for heading, text in sections:
             self.body.insert(tk.END, heading + "\n", "section")
-            self.body.insert(tk.END, text + "\n", "column" if heading == "Object CSV columns" else "body")
+            self.body.insert(tk.END, text + "\n", "column" if heading.endswith("CSV columns") else "body")
         self.body.configure(state="disabled")
         self.body.yview_moveto(0)
 
@@ -5671,8 +5671,8 @@ class CellMatchrLauncher:
         right.grid(row=0, column=1, sticky="nsew")
         tk.Label(left, text="ROI to analyze", bg=CARD, fg=FG, font=FONT_CARD_TITLE).pack(anchor="w")
         sources_list = list_panel(left, 6)
-        tk.Label(left, text="Intersections use shared pixels. Unions use pixels from any selected channel. "
-                            "Each connected region is measured separately.",
+        tk.Label(left, text="Intersections use shared pixels. Unions include pixels from any selected channel. "
+                            "Each output also reports an object count.",
                  bg=CARD, fg=SECONDARY_FG, font=FONT, wraplength=245, justify="left").pack(anchor="w")
 
         heading = tk.Label(right, text="What to extract", bg=CARD, fg=FG, font=FONT_CARD_TITLE)
@@ -5682,8 +5682,15 @@ class CellMatchrLauncher:
         help_button = tk.Canvas(right, name="measurement_help", bg=CARD, width=size, height=size,
                                 highlightthickness=0, takefocus=True, cursor="hand2")
         help_button.place(in_=heading, relx=1, x=6, rely=.5, anchor="w")
-        help_button.create_oval(1, 1, size - 1, size - 1, outline=ACCENT, width=2)
-        help_button.create_text(size / 2, size / 2, text="?", fill=ACCENT, font=FONT_BOLD)
+        # Use the same center for the ring and the mark, independent of font baselines.
+        stroke = size * .085
+        help_button.create_oval(1, 1, size - 1, size - 1, outline=ACCENT, width=stroke)
+        hook = (.37, .38, .37, .22, .63, .22, .63, .38,
+                .63, .49, .50, .48, .50, .59)
+        help_button.create_line(*(size * v for v in hook), smooth="raw", capstyle="round",
+                                fill=ACCENT, width=stroke)
+        help_button.create_oval(size * .45, size * .70, size * .55, size * .80,
+                                fill=ACCENT, outline="")
         help_button.bind("<FocusIn>", lambda _: help_button.configure(bg=ACTIVE))
         help_button.bind("<FocusOut>", lambda _: help_button.configure(bg=CARD))
         for sequence in ("<Button-1>", "<Return>", "<space>"):
@@ -5762,7 +5769,7 @@ class CellMatchrLauncher:
                 plan, problem = [], str(exc)
             displayed[:] = plan
             for index, spec in enumerate(plan):
-                labels = ", ".join(METRICS[key][0] for key in spec.metrics)
+                labels = "Count, " + ", ".join(METRICS[key][0] for key in spec.metrics)
                 intensity = f"Channel {spec.intensity_channel}" if spec.intensity_channel is not None else "—"
                 plan_list.insert("", tk.END, iid=str(index), values=(roi_title(*spec.source), intensity, labels))
             remove_button.config(state="disabled")

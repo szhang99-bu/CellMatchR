@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from .analysis_measurements import METRICS
+from .analysis_measurements import METRICS, SLIDE_AXES
 
 
 @dataclass(frozen=True)
@@ -150,6 +150,10 @@ MEASUREMENTS = {
 # Each topic has a navigation title and an ordered set of short sections.
 TOPICS = {
     "outputs": ("Choosing outputs", (
+        ("How do I count objects?",
+         "Every selected output includes a count automatically. Keep the defaults for a count per "
+         "predicted channel. Open the Summary sheet in combined_analysis_summary.xlsx and look "
+         "for the column ending in _count for that output."),
         ("Which pixels define an object?",
          "Channel 1 ROI uses each Channel 1 mask ID. Intersection keeps pixels present in every "
          "selected mask. Union keeps pixels present in at least one. In a combination, pixels "
@@ -205,6 +209,11 @@ TOPICS = {
          "accepted pairs. No IoU found means zero accepted pairs. Their measurements stay blank."),
     )),
     "files": ("Counts and files", (
+        ("Where is the count?",
+         "Open the Summary sheet in Analysis/combined_analysis_summary.xlsx. For Channel 1 ROI "
+         "measured on Channel 1, channel_1_roi_intensity_ch1_count gives the number of objects "
+         "in each image. The project workbook shows the total across images. For an area-only "
+         "output, look for channel_1_roi_count."),
         ("What counts as one object?",
          "Each remaining mask ID or connected region counts once per output. Saved ARTIFACT "
          "decisions exclude predictions when applied. YES, NO and MAYBE all remain in the count. "
@@ -233,10 +242,18 @@ def guide_sections(key):
     title, columns, intensity = METRICS[key]
     note = MEASUREMENTS[key]
     source = "Selected intensity channel" if intensity else "ROI geometry"
-    return title, (
+    sections = [
         (source, note.summary),
         ("Units", note.units),
         ("Calculation and interpretation", note.calculation),
         ("Example", note.example),
         ("Object CSV columns", "\n".join(columns)),
-    )
+    ]
+    positions = [f"slide_{col}" for col in columns if col in SLIDE_AXES]
+    if positions:
+        sections.append(("Slide scanner crops",
+                         "The original coordinates start at the crop’s top left. These additional columns "
+                         "start at the top left of the full-resolution slice. CellMatchR adds the crop "
+                         "offset to each position. If the offset cannot be verified, these fields stay blank."))
+        sections.append(("Whole-slice CSV columns", "\n".join(positions)))
+    return title, tuple(sections)

@@ -15,6 +15,8 @@ import pandas as pd
 import tifffile
 
 from cellmatchr import analysis
+from cellmatchr.analysis_inputs import import_project_run
+from cellmatchr.analysis_measurements import measurement
 from cellmatchr.launcher import CellMatchrLauncher, GREEN, YELLOW
 from cellmatchr.validation_state import save_edited_mask, save_review_decision
 
@@ -252,6 +254,83 @@ class AnalysisReportingTests(unittest.TestCase):
             self.assertIsNone(tissue)
             self.assertEqual(summary["roi_mask_file"], native.name)
             self.assertEqual(summary["roi_area_pixels"], 8)
+
+    def test_slide_positions_in_objects_iou_imports_and_whole_image(self):
+        name = "scan_slice02_roi01_FULLRES_cortex"
+        sample = self.make_sample(name)
+        converter = self.root / "VSI_Converted_TIFF"
+        masks = converter / "DONOTDELETE-MASK_FOR_VSI"
+        masks.mkdir(parents=True)
+        mask = masks / "scan_slice02_roi01_cortex_mask_fullres.tif"
+        tifffile.imwrite(mask, np.uint8(np.indices((8, 8))[1] < 4))
+        # Pre-existing exports use overview vertices. These round outwards to
+        # the full-resolution inclusive box X=3..10, Y=8..15.
+        metadata = converter / "intermediate_files"
+        metadata.mkdir()
+        (metadata / "scan_slice02_overview_meta.json").write_text(json.dumps({
+            "scale_overview_per_full": 0.6, "overview_size_wh": [12, 12], "full_size_wh": [20, 20],
+        }))
+        geo = masks / "scan_slice02_roi01_cortex_overview.geojson"
+        geo.write_text(json.dumps({"features": [{
+            "properties": {"vsi_base": "scan", "slice_one_indexed": 2},
+            "geometry": {"coordinates": [[[2.5, 5.2], [5.8, 5.2], [4, 8.4], [2.5, 5.2]]]},
+        }]}))
+        metrics = ["centroid", "center_of_mass", "bounds"]
+        plan = [measurement(op, channels, 1, metrics) for op, channels in (
+            ("channel", (1,)), ("intersection", (1, 3)), ("union", (1, 3)))]
+        iou = [{"channels": [1, 3], "threshold": 0.35, "metrics": metrics, "intensity_channels": [1]}]
+        with patch.multiple(analysis, MEASUREMENT_PLAN=[p.config() for p in plan], IOU_REPORT=iou,
+                            REGION_MODE="roi"):
+            table, status, output = self.run_analysis(measurement_output=True)
+        self.assertEqual(status["analyzed"], 1, output)
+        row = table.iloc[0]
+        self.assertEqual((row.slide_origin_x, row.slide_origin_y), (3, 8))
+        self.assertEqual(row.channel_1_roi_intensity_ch1_average_slide_centroid_x, 5.5)
+        objects = pd.read_csv(self.out_root / row.individual_objects_file)
+        self.assertEqual(len(objects), 3)
+        for obj in objects.itertuples():
+            self.assertEqual((obj.centroid_x, obj.centroid_y), (2.5, 3))
+            self.assertEqual((obj.slide_centroid_x, obj.slide_centroid_y), (5.5, 11))
+            self.assertEqual((obj.slide_center_of_mass_x, obj.slide_center_of_mass_y), (5.5, 11))
+            self.assertEqual((obj.slide_left_x, obj.slide_top_y, obj.width_px, obj.height_px), (5, 10, 2, 3))
+        pair = pd.read_csv(self.out_root / row.iou_ch1_ch3_matched_objects_file).iloc[0]
+        self.assertEqual(pair.ch1_matched_slide_centroid_x, 5.5)
+        self.assertEqual(pair.ch3_matched_slide_center_of_mass_y_ch1, 11)
+
+        imported = import_project_run(self.root, self.seg_root, "Snapshot")
+        copy = self.root / "Analysis_Inputs" / imported["folder"] / "Segmentation" / name
+        mask.unlink()
+        with patch.object(analysis, "REGION_MODE", "whole"):
+            whole = analysis.analyze_measurements(str(sample), plan).iloc[0]
+            self.assertEqual(whole.channel_1_roi_intensity_ch1_average_slide_centroid_x, 6)
+            geo.write_text(json.dumps({"features": [{"properties": {"fullres_crop_xywh": [5, 1, 7, 8]}}]}))
+            unavailable = analysis.analyze_measurements(str(sample), plan).iloc[0]
+            self.assertIn("Unavailable", unavailable.slide_coordinate_status)
+            self.assertTrue(pd.isna(unavailable.channel_1_roi_intensity_ch1_average_slide_centroid_x))
+            self.assertEqual(unavailable.channel_1_roi_intensity_ch1_average_centroid_x, 3)
+        geo.unlink()
+        snapshot = analysis.analyze_measurements(str(copy), plan, primary_input=False).iloc[0]
+        self.assertEqual(snapshot.channel_1_roi_intensity_ch1_average_slide_centroid_x, 5.5)
+
+    def test_legacy_centroids_and_ambiguous_converter_runs(self):
+        name = "scan_slice02_roi01_FULLRES_cortex"
+        sample = self.make_sample(name)
+        for index in (1, 2):
+            folder = self.root / f"VSI_Converted_TIFF_{index}" / "DONOTDELETE-MASK_FOR_VSI"
+            folder.mkdir(parents=True)
+            (folder / "scan_slice02_roi01_cortex_overview.geojson").write_text(json.dumps({
+                "features": [{"properties": {"fullres_crop_xywh": [10 * index, 40, 8, 8]}}]}))
+        path = sample / "analysis_results" / f"{name}_channel_1_object_table.csv"
+        self.run_analysis(legacy_output=True)
+        row = pd.read_csv(path).iloc[0]
+        self.assertTrue(pd.isna(row.slide_centroid_x))
+        self.assertEqual(row.centroid_x, 3)
+        (self.seg_root / "_run_progress.json").write_text(json.dumps({
+            "input_sources": {"converter_run": "VSI_Converted_TIFF_2"}}))
+        with patch.object(analysis, "COLOCALIZE", False):
+            self.run_analysis(legacy_output=True)
+        row = pd.read_csv(path).iloc[0]
+        self.assertEqual((row.slide_centroid_x, row.slide_centroid_y), (23, 43))
 
     def test_mismatched_tiff_requires_alignment_and_never_stretches_automatically(self):
         self.make_sample("sample")

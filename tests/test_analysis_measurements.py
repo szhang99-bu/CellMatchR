@@ -46,6 +46,21 @@ class MeasurementTests(unittest.TestCase):
         self.assertTrue(zero[["center_of_mass_y", "center_of_mass_x", "intensity_skewness",
                               "intensity_excess_kurtosis"]].isna().all())
 
+    def test_crop_positions_keep_zero_and_missing_values(self):
+        labels = np.array([[1, 1, 0], [0, 0, 2]], dtype=np.uint16)
+        raw = np.array([[1, 3, 0], [0, 0, 0]], dtype=np.uint16)
+        spec = measurement("channel", (1,), 4, ["centroid", "center_of_mass", "bounds"])
+        local = measure_regions(labels, raw, None, "centroid", spec)
+        slide = measure_regions(labels, raw, None, "centroid", spec, slide_origin=(12, 0))
+        pd.testing.assert_frame_equal(slide[local.columns], local)
+        self.assertFalse(any(key.startswith("slide_") for key in local))
+        self.assertEqual(set(slide) - set(local), {f"slide_{key}" for key in
+                         ("centroid_x", "centroid_y", "center_of_mass_x", "center_of_mass_y", "left_x", "top_y")})
+        self.assertEqual(slide.slide_center_of_mass_x.iloc[0], 12.75)
+        self.assertEqual(slide.slide_center_of_mass_y.iloc[0], 0)
+        self.assertTrue(pd.isna(slide.slide_center_of_mass_x.iloc[1]))
+        self.assertEqual(slide.slide_centroid_x.iloc[1], 14)
+
     def test_channel_options_are_ordered_and_defaults_follow_predictions(self):
         self.assertEqual(list(roi_sources([3, 1, 2])), [
             ("channel", (1,)), ("channel", (2,)), ("channel", (3,)),

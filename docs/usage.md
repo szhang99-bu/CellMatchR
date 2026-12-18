@@ -791,6 +791,24 @@ decision. This takes longer and gives you finer control over which objects to
 keep and how to label them. Open **Channel names and colors…** to customize the
 display, including reference channels you did not segment. Use **Refresh** to
 update the progress list after closing the review window.
+
+For slide crops, **Review inside ROI only** starts checked in the image chooser.
+It uses the same drawing as the cyan **Drawn slide region** outline in Bulk
+Review. A cell qualifies if even one pixel of its mask lies inside the ROI or
+on its boundary. You review the entire cell, including any part extending
+outside. The surrounding image stays visible for context.
+
+Uncheck the box to include cells completely outside the ROI in the saved crop.
+Switching back and forth preserves decisions by cell ID. The same setting
+applies to **Review completed labels**. If the drawn mask is missing or
+ambiguous, restore the matching mask or uncheck the box to review the whole
+crop. Ordinary images without a drawn slide region keep their usual workflow.
+
+**ROI ✓** indicates that all cells in the drawn region have been reviewed.
+For that crop, Step 5 accepts this status under **Fully reviewed images only**
+with **Auto** or **Use ROI**. Step 6 can use the completed labels for training
+within the drawn ROI. Outside cells retain their original review status.
+
 Hold **Z** to hide the ROI outlines in every view. Release **Z** to restore
 the previous visibility. In the Notes box, **Z** types normally.
 
@@ -843,6 +861,12 @@ completed individual object review on every predicted channel. **All images**
 is the default. Choose **Fully reviewed images only** to exclude partial and
 unreviewed images. Analysis applies saved mask corrections and excludes
 objects marked **ARTIFACT** when using valid saved decisions.
+
+The fully reviewed count includes **ROI only** images when you select
+**Auto** or **Use ROI**. With **Use whole image**, a yellow warning indicates
+how many images still have unreviewed cells outside the ROI. **Fully reviewed
+images only** skips those images. With **All images**, CellMatchR asks for
+confirmation before including unreviewed cells in whole-image analysis.
 
 **Region for all images** applies to the current run and imported images.
 You can combine any region choice with either review filter.
@@ -1273,6 +1297,12 @@ The before/after report also uses the project tile geometry.
 pixels outside the saved outline in training tiles and measures validation
 scores inside that outline. If a crop's ROI mask is missing, restore it or
 uncheck this option to train using the entire exported crop.
+
+Images marked **Fully reviewed · ROI only** are eligible for training inside
+their drawn regions. If you uncheck the limit, a yellow warning appears and
+CellMatchR excludes those images from whole-image training. To include them,
+go back to Step 4, uncheck **Review inside ROI only**, and review the remaining
+cells. You can also re-enable the limit to use the completed ROI labels.
 
 | Setting | Meaning and practical effect |
 |---|---|

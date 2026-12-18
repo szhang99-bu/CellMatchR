@@ -22,6 +22,7 @@ if __package__:
     from .channel_checks import blocked_samples
     from .cell_mask_editor import merge_cell_crop
     from .file_paths import matching_paths, prediction_channel, read_tiff
+    from .roi_review import cached_roi_ids, has_review_region, index_review_region, roi_review_complete
     from .validation_state import (
         begin_review, finalize_if_ready, get_change_state,
         get_review_decision, revise_saved_decision, saved_review_rows,
@@ -31,6 +32,7 @@ else:
     from channel_checks import blocked_samples
     from cell_mask_editor import merge_cell_crop
     from file_paths import matching_paths, prediction_channel, read_tiff
+    from roi_review import cached_roi_ids, has_review_region, index_review_region, roi_review_complete
     from validation_state import (
         begin_review, finalize_if_ready, get_change_state,
         get_review_decision, revise_saved_decision, saved_review_rows,
@@ -407,7 +409,8 @@ def _roi_contour_xy(mask, top, left):
 class RoiVerifierApp:
     def __init__(self, root, project_path, filtered_mask_path, channel_file_paths, output_file_path,
                  channel_configs=None, on_close_callback=None, val_channel=None, *,
-                 review_label=None, on_label_review_finished=None, on_repair_finished=None):
+                 review_label=None, on_label_review_finished=None, on_repair_finished=None,
+                 review_inside_roi=True):
         self.root = root
         ch_suffix = f" — Channel {val_channel}" if val_channel is not None else ""
         self.root.title(f"ROI Verifier - {os.path.basename(project_path)}{ch_suffix}")
@@ -429,6 +432,10 @@ class RoiVerifierApp:
         self.review_label = review_label
         self.on_label_review_finished = on_label_review_finished
         self.on_repair_finished = on_repair_finished
+        self.slide_review = not on_repair_finished and has_review_region(project_path)
+        self.review_inside_roi = self.slide_review and review_inside_roi
+        self._inside_ids = None
+        self._outside_ids = set()
         self._saved_label_rows = {}
         self._edited_label_ids = set()
         self._mask_editor = None
@@ -1084,6 +1091,8 @@ class RoiVerifierApp:
         self.filtered_mask = new_mask
         self._mask_identity = self._prediction_identity()
         self.focused_review = state["status"] == "pending"
+        if getattr(self, "review_inside_roi", False):
+            self._index_slide_region()
         if self.review_label is not None:
             self._edited_label_ids.add(roi_id)
         roi.update({"bbox-0": y + int(rows.min()), "bbox-1": x + int(cols.min()),
@@ -1108,15 +1117,46 @@ class RoiVerifierApp:
         else:
             self.root.destroy()
 
+    def _index_slide_region(self):
+        if self._prediction_identity() != self._mask_identity:
+            raise ValueError("The prediction changed. Reopen this image.")
+        try:
+            self._inside_ids = index_review_region(
+                self.project_path, self.val_channel, self.filtered_mask_path, self.filtered_mask)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{exc}\n\nTo review the entire crop, uncheck “Review inside ROI only”.") from exc
+        self._outside_ids = self._all_cell_ids - self._inside_ids
+
     def finish_session(self):
         """Called when all ROIs are done."""
         if self.on_label_review_finished:
             self.on_label_review_finished()
             return
+        if self._outside_ids:
+            rows = saved_review_rows(self.project_path, self.val_channel)
+            remaining = len(self._outside_ids - rows.keys())
+            if remaining and not self.repair_review:
+                if not self._inside_ids:
+                    message = "No cells are inside or touching the drawn ROI."
+                elif self._inside_ids.issubset(rows):
+                    message = "All cells inside or touching the drawn ROI have been reviewed."
+                else:
+                    message = "Some cells in the drawn ROI still need review. Reopen this image."
+                messagebox.showinfo("Individual Review", f"{message}\n\n"
+                                    f"Outside cells left to review: {remaining}. "
+                                    "Uncheck “Review inside ROI only” to include them.", parent=self.root)
+                self._close_review()
+                return
         if self.repair_review:
             state = finalize_if_ready(self.project_path, self.val_channel, self.filtered_mask_path)
-            if state["status"] == "unknown" or set(state["pending_ids"]).intersection(state.get("repair_review_ids", ())):
+            pending = set(state["pending_ids"]).intersection(state.get("repair_review_ids", ()))
+            if state["status"] == "unknown" or pending - self._outside_ids:
                 messagebox.showwarning("Review unfinished", "Some new objects still need review.")
+                return
+            if pending:
+                messagebox.showinfo("Individual Review", f"{len(pending)} new objects outside the ROI remain. "
+                                    "Uncheck “Review inside ROI only” to include them.", parent=self.root)
+                self._close_review()
                 return
             if self.on_repair_finished:
                 self.on_repair_finished()
@@ -1169,12 +1209,7 @@ class RoiVerifierApp:
             print("Calculating ROI properties...")
             props_df = pd.DataFrame(regionprops_table(self.filtered_mask, properties=('label', 'bbox')))
 
-            if self.review_label is not None:
-                self._saved_label_rows = saved_review_rows(
-                    self.project_path, self.val_channel, self.filtered_mask_path, decision=self.review_label,
-                )
-                props_df = props_df[props_df["label"].isin(self._saved_label_rows)]
-            else:
+            if self.review_label is None:
                 change_state = get_change_state(
                     self.project_path, self.val_channel, self.filtered_mask_path
                 )
@@ -1188,6 +1223,16 @@ class RoiVerifierApp:
                     self.filtered_mask = self._read_prediction()
                     props_df = pd.DataFrame(regionprops_table(
                         self.filtered_mask, properties=('label', 'bbox')))
+            self._all_cell_ids = set(props_df["label"])
+            if self.review_inside_roi:
+                self._index_slide_region()
+
+            if self.review_label is not None:
+                self._saved_label_rows = saved_review_rows(
+                    self.project_path, self.val_channel, self.filtered_mask_path, decision=self.review_label,
+                )
+                props_df = props_df[props_df["label"].isin(self._saved_label_rows)]
+            else:
                 if change_state["status"] == "pending" and not change_state["pending_ids"]:
                     change_state = finalize_if_ready(
                         self.project_path, self.val_channel, self.filtered_mask_path
@@ -1206,9 +1251,19 @@ class RoiVerifierApp:
                         raise ValueError(
                             "Changed cell IDs no longer match this mask. Reopen the validation window."
                         )
+            if self._inside_ids is not None:
+                props_df = props_df[props_df["label"].isin(self._inside_ids)]
+            if self.slide_review and self.review_label is None and not self.focused_review:
+                # An ROI can select any subset of IDs. A saved row count is not
+                # a valid cursor when switching between the ROI and whole crop.
+                saved = saved_review_rows(self.project_path, self.val_channel)
+                if saved and not os.path.exists(self.output_file_path):
+                    # Preserve an old channel-neutral TSV when moving to per-channel saves.
+                    pd.DataFrame(saved.values()).to_csv(self.output_file_path, sep="\t", index=False)
+                props_df = props_df[~props_df["label"].isin(saved)]
             self.props = props_df.to_dict('records')
             self.total_rois = len(self.props)
-            if not self.total_rois and self.review_label is None and not self.repair_review:
+            if not self._all_cell_ids and self.review_label is None and not self.repair_review:
                 raise ValueError("No ROIs found.")
             if not self.total_rois:
                 self.finish_session()
@@ -1241,7 +1296,7 @@ class RoiVerifierApp:
                 return
             if not os.path.exists(self.output_file_path):
                 with open(self.output_file_path, 'w') as f: f.write("ROI_ID\tDecision\tNote\n")
-            elif not self.focused_review:
+            elif not self.focused_review and not self.slide_review:
                 try:
                     df_results = pd.read_csv(self.output_file_path, sep='\t')
                     self.current_roi_index = len(df_results)
@@ -1499,9 +1554,29 @@ class ProjectChooser:
         self.listbox.pack(fill=tk.BOTH, expand=True, pady=5)
         self.listbox.bind('<Double-1>', self.launch)
         self.listbox.bind('<<ListboxSelect>>', self._update_selected_actions)
-        actions = ttk.Frame(self.main_frame)
-        actions.pack(fill=tk.X)
+        self.inside_roi = tk.BooleanVar(root, value=True)
+        self.scope_row = ttk.Frame(self.main_frame)
         style = ttk.Style(root)
+        style.configure("Scope.TCheckbutton", font=("Arial", 12, "bold"), foreground="#f4f4f4",
+                        indicatormargin=(1, 1, 6, 1))
+        style.map("Scope.TCheckbutton", background=[("active", DARK_BG)],
+                  indicatorcolor=[("selected", "#86b7ff"), ("!selected", "#454545")])
+        # Tk's default theme shows a solid square with no check mark on macOS.
+        if "alt" in style.theme_names():
+            if "Scope.indicator" not in style.element_names():
+                style.element_create("Scope.indicator", "from", "alt", "Checkbutton.indicator")
+            style.layout("Scope.TCheckbutton", [
+                ("Scope.indicator", {"side": "left"}),
+                ("Checkbutton.focus", {"children": [("Checkbutton.label", {"sticky": "w"})]}),
+            ])
+        self.scope_check = ttk.Checkbutton(
+            self.scope_row, text="Review inside ROI only", variable=self.inside_roi,
+            command=self._change_scope, style="Scope.TCheckbutton")
+        self.scope_check.pack(side=tk.LEFT)
+        self.scope_hint = ttk.Label(self.scope_row)
+        self.scope_hint.pack(side=tk.LEFT, padx=12)
+        self.actions = actions = ttk.Frame(self.main_frame)
+        actions.pack(fill=tk.X)
         style.configure("ChooseSample.TButton", font=("Arial", 13, "bold"), padding=(14, 10))
         style.map("ReviewLabels.TButton",
                   foreground=[("disabled", "#838383"), ("active", "white")],
@@ -1549,6 +1624,14 @@ class ProjectChooser:
         self.root.attributes("-topmost", False)
         if f: self.main_folder = f; self.path_var.set(f); self.find(); open(CONFIG_FILE, 'w').write(f)
 
+    def _change_scope(self):
+        self._close_label_picker()
+        self.find()
+
+    def _complete_for_scope(self, sample, channel):
+        return (get_channel_validation_status(sample, channel) == "complete"
+                or (self.inside_roi.get() and roi_review_complete(sample, channel)))
+
     def find(self):
         previous = self._selected_sample()
         self.listbox.delete(0, tk.END)
@@ -1558,6 +1641,7 @@ class ProjectChooser:
         self.review_menu.entryconfigure(0, state=tk.DISABLED)
 
         if not os.path.isdir(self.main_folder):
+            self.scope_row.pack_forget()
             return
 
         blocked = blocked_samples(self.main_folder)
@@ -1595,13 +1679,27 @@ class ProjectChooser:
                 project = {"path": p, "mask": predicted_mask_path, "out": out, "channels": None}
 
             project["label_counts"] = {}
+            project["has_roi"] = has_review_region(p)
+            project["unfiltered_counts"] = False
             parts = []
             for ch in predicted_chs or [None]:
                 rows = saved_review_rows(p, ch)
                 complete = get_channel_validation_status(p, ch) == "complete"
+                scoped = self.inside_roi.get() and project["has_roi"]
+                ids = cached_roi_ids(p, ch) if scoped else None
+                if ids is not None:
+                    rows = {k: row for k, row in rows.items() if k in ids}
+                    complete = complete or bool(ids) and ids.issubset(rows)
+                elif scoped and complete:
+                    project["unfiltered_counts"] = True
                 if complete and (CONFIGURED_VAL_CHANNEL not in predicted_chs or ch == CONFIGURED_VAL_CHANNEL):
                     project["label_counts"][ch] = Counter(row["Decision"] for row in rows.values())
-                status = f"{len(rows)} labeled" if rows or complete else "–"
+                if ids is not None:
+                    status = (f"ROI {len(rows)}/{len(ids)} labeled" if ids else "No cells in ROI")
+                    if ids and complete:
+                        status += " ✓"
+                else:
+                    status = f"{len(rows)} labeled" if rows or complete else "–"
                 if rows and not complete:
                     status += " · review incomplete"
                 parts.append((f"ch{ch}: " if ch is not None else "") + status)
@@ -1609,6 +1707,13 @@ class ProjectChooser:
             self.listbox.insert(tk.END, f"{d}  [{'   '.join(parts)}]")
             if previous and previous["path"] == p:
                 self.listbox.selection_set(tk.END)
+        if any(project["has_roi"] for project in self.projects):
+            if not self.scope_row.winfo_manager():
+                self.scope_row.pack(fill=tk.X, before=self.actions, pady=(3, 9))
+            self.scope_hint.config(text=("Includes cells that touch the drawn ROI boundary."
+                                         if self.inside_roi.get() else "Includes all cells in the saved crop."))
+        else:
+            self.scope_row.pack_forget()
         if any(any(project["label_counts"].values()) for project in self.projects):
             self.review_menu.entryconfigure(0, state=tk.NORMAL)
         self._update_selected_actions()
@@ -1644,6 +1749,8 @@ class ProjectChooser:
             status = get_channel_validation_status(project_path, ch) if project_path else None
             if status == "complete":
                 icon, fg = "✓  Complete", "green"
+            elif project_path and self.inside_roi.get() and roi_review_complete(project_path, ch):
+                icon, fg = "✓  ROI complete", "#63d29b"
             elif status == "needs_review":
                 n = len(get_change_state(project_path, ch,
                                          verify_hash=False)["pending_ids"])
@@ -1726,7 +1833,9 @@ class ProjectChooser:
 
         def update_count(*_):
             count = totals[selection.get().casefold()]
-            count_label.config(text=f"{count} saved {'object' if count == 1 else 'objects'}")
+            note = (" in total · ROI filter applied on open"
+                    if any(p["unfiltered_counts"] for p in projects) else "")
+            count_label.config(text=f"{count} saved {'object' if count == 1 else 'objects'}{note}")
             review.config(state=tk.NORMAL if count else tk.DISABLED)
 
         picker.bind("<<ComboboxSelected>>", update_count)
@@ -1749,7 +1858,7 @@ class ProjectChooser:
         label_key = label.casefold()
         matches = [(project, ch) for project in projects for ch, counts in project["label_counts"].items()
                    if any(word.casefold() == label_key for word in counts)
-                   and get_channel_validation_status(project["path"], ch) == "complete"]
+                   and self._complete_for_scope(project["path"], ch)]
         if not matches:
             self.find()
             messagebox.showinfo("Review completed labels", f"No completed reviews with the label {label}.",
@@ -1860,6 +1969,7 @@ class ProjectChooser:
                 on_close_callback=on_app_close,
                 val_channel=val_channel,
                 review_label=review_label,
+                review_inside_roi=self.inside_roi.get(),
                 on_label_review_finished=on_label_review_finished if review_label is not None else None,
             )
         except Exception as exc:

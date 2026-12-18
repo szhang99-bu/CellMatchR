@@ -19,7 +19,7 @@ from tkinter import ttk, filedialog, scrolledtext, messagebox, simpledialog
 
 from .analysis_guide import TOPICS, guide_sections
 from .analysis_import_dialog import AnalysisMaskDialog
-from .analysis_inputs import (analysis_samples, fully_reviewed, image_channels, import_external_images,
+from .analysis_inputs import (analysis_samples, image_review_scope, image_channels, import_external_images,
                               import_project_run, sample_output_subfolder)
 from .analysis_measurements import (DEFAULT_METRICS, METRICS, default_measurements, iou_input_channels,
                                     load_iou_reports, load_measurements, measurement, measurement_plan_problem,
@@ -6182,6 +6182,7 @@ class CellMatchrLauncher:
 
         def set_scope():
             self.config["ana_reviewed_only"] = reviewed_only.get()
+            refresh_review_counts()
             update_run_button()
 
         scope_row = tk.Frame(input_card, bg=CARD)
@@ -6190,7 +6191,7 @@ class CellMatchrLauncher:
             tk.Radiobutton(scope_row, text=label, variable=reviewed_only, value=value,
                            command=set_scope, bg=CARD, fg=FG, activebackground=CARD,
                            selectcolor=CARD, font=FONT).pack(side="left", padx=(0, 16))
-        tk.Label(input_card, text="Fully reviewed means individual object review is complete for every predicted channel.",
+        tk.Label(input_card, text="Fully reviewed means every predicted channel has been reviewed in the selected area.",
                  bg=CARD, fg=SECONDARY_FG, font=FONT, justify="left", wraplength=740).pack(anchor="w", pady=(4, 6))
         region = tk.StringVar(value=self.config.get("ana_region_mode", "auto"))
         region_text = {
@@ -6208,10 +6209,13 @@ class CellMatchrLauncher:
         region_hint = tk.Label(input_card, text=region_text[region.get()], bg=CARD, fg=SECONDARY_FG,
                                font=FONT, justify="left", wraplength=740)
         region_hint.pack(anchor="w", pady=(4, 6))
+        review_warning = tk.Label(input_card, bg=CARD, fg=YELLOW, font=FONT_BOLD,
+                                  wraplength=740, justify="left")
 
         def set_region():
             self.config.update(ana_region_mode=region.get(), ana_measurement_output=True)
             region_hint.configure(text=region_text[region.get()])
+            refresh_review_counts()
             update_run_button()
 
         for label, value in (("Auto", "auto"), ("Use ROI", "roi"), ("Use whole image", "whole")):
@@ -6295,6 +6299,31 @@ class CellMatchrLauncher:
             available = any(not reviewed_only.get() or reviewed for _, _, reviewed in self._ana_samples)
             run_button.config(state="normal" if available and not plan_error else "disabled")
 
+        review_inputs = []
+
+        def refresh_review_counts():
+            within_roi = region.get() != "whole"
+            self._ana_samples = [(title, primary, scope == "whole" or (within_roi and scope == "roi"))
+                                 for title, primary, scope in review_inputs]
+            n_reviewed = sum(reviewed for _, _, reviewed in self._ana_samples)
+            n_imported = sum(not primary for _, primary, _ in self._ana_samples)
+            n_roi = sum(scope == "roi" for _, _, scope in review_inputs)
+            unit = "image" if len(self._ana_samples) == 1 else "images"
+            counts.config(text=f"{len(self._ana_samples)} {unit}  ·  {n_reviewed} fully reviewed"
+                               + (f" ({n_roi} ROI only)" if n_roi and within_roi else "")
+                               + (f"  ·  {n_imported} imported" if n_imported else ""))
+            self._ana_roi_only = n_roi
+            if n_roi and not within_roi:
+                action = "This run will include unreviewed cells outside the ROI."
+                if reviewed_only.get():
+                    action = "Whole-image analysis will skip " + ("this image." if n_roi == 1 else "these images.")
+                review_warning.config(text=f"⚠  {n_roi} {'image was' if n_roi == 1 else 'images were'} "
+                                      f"reviewed inside the ROI only. {action} "
+                                      "Select “Use ROI” or finish whole-image review in Step 4.")
+                review_warning.pack(anchor="w", before=imports, pady=(0, 6))
+            else:
+                review_warning.pack_forget()
+
         def refresh_input(*_):
             if not input_card.winfo_exists():
                 return
@@ -6302,7 +6331,7 @@ class CellMatchrLauncher:
             self.config["seg_input_subfolder"] = run
             if run:
                 self._pair_roi_masks_with_run(run)
-            samples = []
+            review_inputs.clear()
             predicted, raw = set(), set()
             for title, path, primary in self._analysis_inputs(run):
                 masks, originals = image_channels(path)
@@ -6310,13 +6339,9 @@ class CellMatchrLauncher:
                     continue
                 predicted.update(masks)
                 raw.update(originals)
-                samples.append((title, primary, fully_reviewed(path, masks)))
-            self._ana_samples = samples
-            n_reviewed = sum(reviewed for _, _, reviewed in samples)
-            n_imported = sum(not primary for _, primary, _ in samples)
-            counts.config(text=f"{len(samples)} images  ·  {n_reviewed} fully reviewed"
-                               + (f"  ·  {n_imported} imported" if n_imported else ""))
-            names = list(dict.fromkeys(title for title, primary, _ in samples if not primary))
+                review_inputs.append((title, primary, image_review_scope(path, masks)))
+            refresh_review_counts()
+            names = list(dict.fromkeys(title for title, primary, _ in self._ana_samples if not primary))
             self._ana_imported_label.config(text="Imported sources   " + ", ".join(names) if names else "")
             set_measurement_channels(predicted, raw)
             if len(predicted) > 1:
@@ -6332,14 +6357,19 @@ class CellMatchrLauncher:
     def _get_val_status_for_channel(self, project_root: str, channel: int) -> str:
         """Include focused mask-change review in the displayed status."""
         from .validation_state import get_change_state
+        from .roi_review import roi_review_complete
         change = get_change_state(project_root, channel, verify_hash=False)
-        if change["status"] in ("pending", "unknown"):
-            return change["status"]
+        if change["status"] == "unknown":
+            return "unknown"
         val_dir = os.path.join(project_root, "ROI Validation Results")
-        if os.path.exists(os.path.join(val_dir, f"_validation_complete_ch{channel}")):
+        if change["status"] != "pending" and (
+                os.path.exists(os.path.join(val_dir, f"_validation_complete_ch{channel}"))
+                or os.path.exists(os.path.join(val_dir, "_validation_complete"))):
             return "complete"
-        if os.path.exists(os.path.join(val_dir, "_validation_complete")):
-            return "complete"
+        if roi_review_complete(project_root, channel):
+            return "roi_complete"
+        if change["status"] == "pending":
+            return "pending"
         for tsv in [
             os.path.join(val_dir, f"roi_verification_results_ch{channel}.tsv"),
             os.path.join(val_dir, "roi_verification_results.tsv"),
@@ -6405,8 +6435,10 @@ class CellMatchrLauncher:
                 statuses = [self._get_val_status_for_channel(os.path.join(scan_root, d), ch)
                             for d in project_dirs]
                 n_total    = len(statuses)
-                n_complete = statuses.count("complete")
-                n_partial  = statuses.count("partial")
+                roi_done = statuses.count("roi_complete")
+                use_roi = self.config.get("ana_region_mode", "auto") != "whole"
+                n_complete = statuses.count("complete") + (roi_done if use_roi else 0)
+                n_partial  = statuses.count("partial") + (0 if use_roi else roi_done)
                 n_none     = statuses.count("none")
                 n_pending  = statuses.count("pending")
                 n_unknown  = statuses.count("unknown")
@@ -6494,6 +6526,8 @@ class CellMatchrLauncher:
                 s = self._get_val_status_for_channel(project_root, ch)
                 if s == "complete":
                     icon, col = "✓", GREEN
+                elif s == "roi_complete":
+                    icon, col = "ROI ✓", GREEN
                 elif s in ("pending", "unknown"):
                     icon, col = "!", YELLOW
                     row_status = "partial"
@@ -6596,6 +6630,14 @@ class CellMatchrLauncher:
                        self._analysis_measurement_problem(self._ana_predicted, self._ana_original))
             if problem:
                 self._ana_status.config(text=problem, fg=YELLOW)
+                return
+            if (self.config.get("ana_region_mode") == "whole"
+                    and not self.config.get("ana_reviewed_only")
+                    and getattr(self, "_ana_roi_only", 0)
+                    and not messagebox.askyesno(
+                        "Cells outside the ROI have not all been reviewed",
+                        "Whole-image analysis will include unreviewed cells outside the ROI. "
+                        "Continue with all images?", parent=self.root, default=messagebox.NO)):
                 return
         prepared = self._prepare_analysis_output(seg_sub)
         if prepared is None:
@@ -6782,7 +6824,7 @@ class CellMatchrLauncher:
             if not projects:
                 return False
             return all(
-                self._get_val_status_for_channel(p, channel) == "complete"
+                self._get_val_status_for_channel(p, channel) in ("complete", "roi_complete")
                 for p in projects for channel in channels_to_check
             )
         if step == "ana":
@@ -7769,14 +7811,29 @@ class CellMatchrLauncher:
                        variable=limit_training_to_roi_var, command=lambda: refresh_gallery(),
                        bg=CARD, fg=FG, selectcolor=BG, activebackground=CARD,
                        font=FONT).pack(anchor="w")
-        tk.Label(labels_card, text=(
+        training_warning = tk.Label(labels_card, bg=CARD, fg=YELLOW, font=FONT_BOLD,
+                                    wraplength=740, justify="left")
+        label_help = tk.Label(labels_card, text=(
             "Leave every label unchecked (default) to train on all cells kept in a saved "
             "corrected mask; individual cell verification is not required. Erased predictions "
             "and ARTIFACT labels are background. After individual cell review, select the labels "
             "to train. For example, select YES and MAYBE to include both. Unselected cell labels "
             "become background in that training run."),
             bg=CARD, fg=MUTED, font=FONT, wraplength=740,
-            justify="left").pack(anchor="w", pady=(0, 5))
+            justify="left")
+        label_help.pack(anchor="w", pady=(0, 5))
+
+        def show_training_scope(items):
+            n_roi = sum(bool(item.get("roi_only")) for item in items)
+            if n_roi and not limit_training_to_roi_var.get():
+                unit = "image" if n_roi == 1 else "images"
+                training_warning.config(text=f"⚠  Whole-image training excludes {n_roi} {unit} reviewed "
+                                        "inside the ROI only. Limit training to the drawn ROI or finish "
+                                        "reviewing the remaining cells in Step 4.")
+                training_warning.pack(anchor="w", before=label_help, pady=(2, 6))
+            else:
+                training_warning.pack_forget()
+
         label_choices_frame = tk.Frame(labels_card, bg=CARD)
         label_choices_frame.pack(fill="x")
         label_vars = {}
@@ -8156,6 +8213,8 @@ class CellMatchrLauncher:
                              bg=ACTIVE, fg=FG, font=("Segoe UI", 9),
                              wraplength=330, justify="left").pack(anchor="w")
                 tk.Label(tile, text=("Checking saved review…" if gallery_state["loading"] else
+                                     "Fully reviewed · ROI only" if verified and item.get("roi_only") else
+                                     "ROI only · excluded from whole-image training" if item.get("roi_only") else
                                      "Verified" if verified else "Individual review incomplete"),
                          bg=ACTIVE, fg=GREEN if verified else YELLOW, font=("Segoe UI", 9, "bold"),
                          wraplength=330, justify="left").pack(anchor="w")
@@ -8237,6 +8296,7 @@ class CellMatchrLauncher:
         def refresh_gallery(*_):
             if gallery_state["checking_channels"]:
                 return
+            show_training_scope(gallery_state["items"])
             begin_loading()
             limit = limit_training_to_roi_var.get()
             try:
@@ -8252,10 +8312,12 @@ class CellMatchrLauncher:
                     return item["project_name"], item["seg_run"], item["sample"], item["channel"]
                 if stage == "listing":
                     gallery_state["items"] = sorted(result, key=sort_key)
+                    show_training_scope(result)
                     render_gallery()
                     return
                 examples, unavailable, skipped, unfinished = result
                 items = sorted(examples + unavailable, key=sort_key)
+                show_training_scope(items)
                 previous = {item["key"]: item["verified"] for item in gallery_state["items"]}
                 for item in items:
                     if previous.get(item["key"]) != item["verified"]:

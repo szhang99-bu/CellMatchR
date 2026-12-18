@@ -26,10 +26,11 @@ CHANNEL_COLORS = {
 DEFAULT_COLORS = ("blue", "green", "red", "purple", "cyan", "yellow")
 
 
-def gallery_manifest(sources, present=()):
+def gallery_manifest(sources, present=(), *, limit_to_roi=True):
     """List previews using saved review markers, before full training checks."""
     from .retraining import _review_complete, example_id
     from .roi_editor import _find_mask
+    from .roi_review import roi_review_complete
     from .validation_state import get_change_state, get_validation_tsv_path
 
     seen = set(present)
@@ -51,14 +52,17 @@ def gallery_manifest(sources, present=()):
                 continue
             seen.add(key)
             mask = _find_mask(str(sample), channel)
-            verified = (
+            whole = (
                 mask is not None and _review_complete(sample, channel)
                 and get_change_state(str(sample), channel, mask, verify_hash=False)["status"]
                 in ("current", "legacy")
                 and get_validation_tsv_path(str(sample), channel) is not None
             )
+            roi_only = mask is not None and not whole and roi_review_complete(sample, channel, mask)
+            verified = whole or (limit_to_roi and roi_only)
             items.append({
                 "key": key, "sample": sample.name, "project": str(project),
+                "roi_only": roi_only,
                 "project_name": title, "seg_run": run, "channel": channel,
                 "folder": str(sample), "label_counts": {}, "mask": mask, "verified": verified,
                 "final_count": 0, "original_count": 0, "incorrect_count": 0,
@@ -66,9 +70,9 @@ def gallery_manifest(sources, present=()):
     return items
 
 
-def unavailable_gallery_samples(sources, examples, skipped):
+def unavailable_gallery_samples(sources, examples, skipped, *, limit_to_roi=True):
     """Show every segmented sample while keeping training eligibility separate."""
-    unavailable = gallery_manifest(sources, (item["key"] for item in examples))
+    unavailable = gallery_manifest(sources, (item["key"] for item in examples), limit_to_roi=limit_to_roi)
     reasons = {note.rpartition(": ")[0]: note.rpartition(": ")[2] for note in skipped}
     for item in unavailable:
         prefix = (f"{item['project_name']} / {item['seg_run']} / ch{item['channel']}: "
@@ -229,7 +233,7 @@ def scan_library(sources, limit_to_roi):
 
     examples, skipped, unfinished = collect_source_examples(
         sources, with_review_status=True, limit_training_to_roi=limit_to_roi)
-    unavailable = unavailable_gallery_samples(sources, examples, skipped)
+    unavailable = unavailable_gallery_samples(sources, examples, skipped, limit_to_roi=limit_to_roi)
     for item in examples:
         item["folder"] = os.path.dirname(item["mask"])
         item["can_reserve_patch"] = bool(item["rejected_ids"] or
@@ -246,7 +250,7 @@ def read_library(sources, limit_to_roi, cancelled):
     import subprocess
     import sys
 
-    yield "listing", gallery_manifest(sources)
+    yield "listing", gallery_manifest(sources, limit_to_roi=limit_to_roi)
     if cancelled():
         return
     request = json.dumps([sources, limit_to_roi]).encode("ascii")

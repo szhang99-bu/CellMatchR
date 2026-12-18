@@ -29,6 +29,7 @@ from .analysis_inputs import DRAWN_MASK_MISSING, DRAWN_MASK_NAME
 from .config import PROJECT_CONFIG_FILE, load_project_config, project_tile_geometry
 from .file_paths import filesystem_path, read_tiff, write_json_atomically
 from .roi_editor import _find_mask, _find_raw, _prediction_baseline_path
+from .roi_review import roi_review_complete
 from .slide_roi_preview import is_drawn_slide_crop, slide_crop_mask, slide_roi_for_sample
 from .validation_state import get_change_state, get_validation_tsv_path, repair_id_history
 
@@ -402,7 +403,15 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
         baseline_path = _prediction_baseline_path(mask, channel)
         baseline_exists = os.path.isfile(baseline_path)
         complete = _review_complete(sample, channel)
-        if not complete and not baseline_exists:
+        roi_complete = not complete and roi_review_complete(sample, channel, mask)
+        if roi_complete and not limit_training_to_roi:
+            # A corrected-mask baseline must not promote an ROI-only review
+            # to whole-image training with unverified outside predictions.
+            reason = f"{sample.name}: only the drawn ROI is reviewed. Finish whole-image review in Step 4."
+            skipped.append(reason)
+            unfinished.append(reason)
+            continue
+        if not complete and not roi_complete and not baseline_exists:
             reason = f"{sample.name}: correct the mask or finish channel {channel} validation"
             skipped.append(reason)
             unfinished.append(reason)
@@ -433,7 +442,7 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
             reviewed_baseline = baseline[roi] if roi is not None else baseline
             baseline_ids = {int(value) for value in np.unique(reviewed_baseline) if value > 0}
             corrected = not np.array_equal(reviewed_baseline, reviewed_labels)
-        verified = state["status"] != "pending" and complete
+        verified = (state["status"] != "pending" and complete) or (roi_complete and roi is not None)
         if not verified and not corrected:
             reason = f"{sample.name}: correct the mask or finish channel {channel} validation"
             skipped.append(reason)
@@ -475,6 +484,7 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
                       for word in sorted({decisions[v] for v in accepted})}
                      if verified else {})
         examples.append({"sample": sample.name, "raw": raw, "mask": mask,
+                         "roi_only": roi_complete,
                          "review_level": "cell_labels" if verified else "mask_correction",
                          "accepted_ids": sorted(accepted),
                          "label_ids": label_ids,

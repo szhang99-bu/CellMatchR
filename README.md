@@ -186,7 +186,9 @@ available across upgrades. [Troubleshooting](docs/usage.md#troubleshooting-by-sy
    fetches any missing weights. On an Intel Mac, choose Micro-SAM or Cellpose-SAM.
    [Model guide](docs/usage.md#step-3-segment-cells)
 4. In **Review Segmentation**, use **Bulk Review** to correct whole images,
-   then **Individual Object Review** for per-cell decisions. In the bulk editor,
+   then **Individual Object Review** for per-cell decisions. For drawn slide
+   regions, **Review inside ROI only** starts checked and includes cells touching
+   the boundary. Uncheck it to review the entire crop. In the bulk editor,
    press **T** to switch between adding and removing cells, **H** to toggle
    predictions, or enable **Show dotted grid**. Hold **Z** in the ROI Verifier
    to hide outlines until you release it. [Review guide](docs/usage.md#step-4-correct-and-validate-predictions)

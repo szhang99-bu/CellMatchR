@@ -13,19 +13,20 @@ if __package__:
     from .channel_checks import blocked_samples
     from .file_paths import filesystem_path, prediction_channel, read_tiff, write_json_atomically
     from .roi_mask_matching import roi_mask_files, roi_match_candidates
-    from .slide_roi_preview import IMPORTED_CROP, is_drawn_slide_crop, slide_crop_mask, slide_crop_xywh, slide_roi_for_sample
+    from .roi_review import cached_roi_ids, index_review_region, roi_review_complete
+    from .slide_roi_preview import DRAWN_MASK_NAME, IMPORTED_CROP, is_drawn_slide_crop, slide_crop_mask, slide_crop_xywh, slide_roi_for_sample
     from .validation_state import get_change_state
 else:
     from channel_checks import blocked_samples
     from file_paths import filesystem_path, prediction_channel, read_tiff, write_json_atomically
     from roi_mask_matching import roi_mask_files, roi_match_candidates
-    from slide_roi_preview import IMPORTED_CROP, is_drawn_slide_crop, slide_crop_mask, slide_crop_xywh, slide_roi_for_sample
+    from roi_review import cached_roi_ids, index_review_region, roi_review_complete
+    from slide_roi_preview import DRAWN_MASK_NAME, IMPORTED_CROP, is_drawn_slide_crop, slide_crop_mask, slide_crop_xywh, slide_roi_for_sample
     from validation_state import get_change_state
 
 
 IMPORTS_FOLDER = "Analysis_Inputs"
 TISSUE_MASK_PREFIX = ".analysis_tissue"
-DRAWN_MASK_NAME = ".analysis_drawn_roi.tif"
 DRAWN_MASK_MISSING = ".analysis_drawn_roi_missing"
 VALIDATION_FOLDER = "ROI Validation Results"
 
@@ -93,14 +94,28 @@ def analysis_samples(project, primary, records):
     return samples
 
 
-def fully_reviewed(sample, channels):
+def image_review_scope(sample, channels):
+    """Return the largest area reviewed on every predicted channel."""
     folder = Path(sample) / VALIDATION_FOLDER
-    return bool(channels) and all(
-        get_change_state(sample, ch, verify_hash=False)["status"] not in ("pending", "unknown")
-        and ((folder / f"_validation_complete_ch{ch}").is_file()
-             or (len(channels) == 1 and (folder / "_validation_complete").is_file()))
-        for ch in channels
-    )
+    if not channels:
+        return None
+    scope = "whole"
+    for ch in channels:
+        state = get_change_state(sample, ch, verify_hash=False)["status"]
+        if state == "unknown":
+            return None
+        if state != "pending" and ((folder / f"_validation_complete_ch{ch}").is_file()
+                                   or (len(channels) == 1 and (folder / "_validation_complete").is_file())):
+            continue
+        if not roi_review_complete(sample, ch):
+            return None
+        scope = "roi"
+    return scope
+
+
+def fully_reviewed(sample, channels, *, within_roi=False):
+    scope = image_review_scope(sample, channels)
+    return scope == "whole" or (within_roi and scope == "roi")
 
 
 def _publish_import(project, name, populate):
@@ -159,6 +174,12 @@ def import_project_run(project, source_run, name, tissue_folder="", choices=None
                 clipped, _ = slide_crop_mask(drawn, shape)
                 tifffile.imwrite(filesystem_path(target / DRAWN_MASK_NAME), clipped.astype("uint8"))
                 write_json_atomically(target / IMPORTED_CROP, slide_crop_xywh(drawn, shape))
+                # The imported ROI is a new, full-resolution TIFF. Bind its
+                # review index to the copy, independently of the source project.
+                for ch in image_channels(sample)[0]:
+                    if cached_roi_ids(sample, ch) is not None:
+                        prediction = sorted(p for p in target.iterdir() if prediction_channel(p.name) == ch)[-1]
+                        index_review_region(target, ch, prediction, read_tiff(prediction))
             elif is_drawn_slide_crop(sample.name):
                 (target / DRAWN_MASK_MISSING).touch()
             if tissue and drawn and Path(tissue).resolve() == Path(drawn).resolve():

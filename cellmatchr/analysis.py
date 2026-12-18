@@ -19,6 +19,7 @@ if __package__:
                                         iou_input_channels, load_iou_reports, load_measurements, measure_regions, roi_title)
     from .analysis_report import add_output_hyperlinks, composite_preview, relative_output_link, write_project_report
     from .slide_signal import read_run_progress, run_is_brightfield
+    from .roi_review import roi_review_complete
     from .slide_roi_preview import (IMPORTED_CROP, is_drawn_slide_crop, slide_crop_mask,
                                     slide_crop_xywh, slide_roi_for_sample, slide_vector_for_sample)
     from .roi_mask_matching import (SLIDE_MASK_SUFFIXES, chosen_roi_path, normalize_name_for_matching, roi_choice_context,
@@ -34,6 +35,7 @@ else:
                                        iou_input_channels, load_iou_reports, load_measurements, measure_regions, roi_title)
     from analysis_report import add_output_hyperlinks, composite_preview, relative_output_link, write_project_report
     from slide_signal import read_run_progress, run_is_brightfield
+    from roi_review import roi_review_complete
     from slide_roi_preview import (IMPORTED_CROP, is_drawn_slide_crop, slide_crop_mask,
                                    slide_crop_xywh, slide_roi_for_sample, slide_vector_for_sample)
     from roi_mask_matching import (SLIDE_MASK_SUFFIXES, chosen_roi_path, normalize_name_for_matching, roi_choice_context,
@@ -449,12 +451,16 @@ def read_validation_tsv(project_folder, channel, *, tsv_path=None):
         return None
 
 
-def is_validation_complete(project_folder, channel):
-    """True when the _validation_complete_ch{N} marker has been written."""
+def is_validation_complete(project_folder, channel, *, within_roi=False):
+    """Accept a completed ROI review only for measurements clipped to that ROI."""
     masks = _matching_files(project_folder, PRED_TIFF_PATTERN.format(ch=channel))
     selected_mask = masks[-1] if masks else ""
-    if get_change_state(project_folder, channel, selected_mask)["status"] in (
-            "pending", "unknown"):
+    status = get_change_state(project_folder, channel, selected_mask)["status"]
+    if status == "unknown":
+        return False
+    if within_roi and roi_review_complete(project_folder, channel, selected_mask):
+        return True
+    if status == "pending":
         return False
     val_dir = os.path.join(project_folder, "ROI Validation Results")
     if os.path.exists(os.path.join(val_dir, f"_validation_complete_ch{channel}")):
@@ -719,7 +725,8 @@ def roi_overlay_preview(image_path, shape, mask=None, *, reference=None):
 # PROJECT ANALYSIS
 # =============================================================================
 
-def apply_saved_review(project_folder, label_img, channel, ch_token, mask_path, *, use_saved_reviews):
+def apply_saved_review(project_folder, label_img, channel, ch_token, mask_path, *, use_saved_reviews,
+                       within_roi=False):
     change_state = get_change_state(project_folder, channel, mask_path)
     if change_state["status"] == "unknown":
         reason = change_state["reason"] or "validation needs review"
@@ -742,7 +749,7 @@ def apply_saved_review(project_folder, label_img, channel, ch_token, mask_path, 
         }
         print(f"  {ch_token}: {len(pending)} changed cell(s) need review")
 
-    complete = is_validation_complete(project_folder, channel)
+    complete = is_validation_complete(project_folder, channel, within_roi=within_roi)
     if use_saved_reviews:
         if not val_data["label_decisions"] and not complete:
             status = "validation_review_required" if change_state["status"] == "pending" else "none"
@@ -753,7 +760,7 @@ def apply_saved_review(project_folder, label_img, channel, ch_token, mask_path, 
                 print(f"  {ch_token}: legacy decisions have no channel assignment — review required")
                 return label_img, None, "validation_review_required"
     channel_done = CHANNEL_FULLY_VALIDATED.get(channel, False)
-    if (not channel_done or change_state["status"] == "pending") \
+    if (not channel_done or (change_state["status"] == "pending" and not complete)) \
             and not (use_saved_reviews or APPLY_PARTIAL_VALIDATION):
         n_reviewed = len(val_data["label_decisions"])
         print(f"  {ch_token}: [PARTIAL — channel not fully validated across all "
@@ -1274,7 +1281,7 @@ def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(
         path = find_one_file(project_folder, PRED_TIFF_PATTERN.format(ch=channel))
         labels, review, status = apply_saved_review(
             project_folder, read_tiff(path), channel, f"channel_{channel}", path,
-            use_saved_reviews=use_saved_reviews)
+            use_saved_reviews=use_saved_reviews, within_roi=REGION_MODE != "whole")
         predictions[channel] = labels
         summary[f"channel_{channel}_validation_status"] = status
         summary[f"channel_{channel}_artifacts_removed"] = (
@@ -1495,9 +1502,10 @@ def main(*, use_saved_reviews=False, measurement_output=False, legacy_output=Fal
     review_channels = _analysis_channels() if plan is None else sorted({ch for spec in plan for ch in spec.channels})
     if iou:
         review_channels = sorted(set(review_channels) | {ch for report in iou for ch in report.channels})
+    within_roi = plan is not None and REGION_MODE != "whole"
     for ch in review_channels:
         CHANNEL_FULLY_VALIDATED[ch] = bool(project_folders) and all(
-            is_validation_complete(pf, ch) for pf in project_folders
+            is_validation_complete(pf, ch, within_roi=within_roi) for pf in project_folders
         )
         if CHANNEL_FULLY_VALIDATED[ch]:
             print(f"  Channel {ch}: fully validated across all images "
@@ -1539,7 +1547,7 @@ def main(*, use_saved_reviews=False, measurement_output=False, legacy_output=Fal
         if plan is not None:
             predicted, raw = inventory[project_folder]
             title, primary = source_info[project_folder]
-            if REVIEWED_ONLY and not fully_reviewed(project_folder, predicted):
+            if REVIEWED_ONLY and not fully_reviewed(project_folder, predicted, within_roi=within_roi):
                 excluded += 1
                 row = incomplete_row(project_name, "excluded_unreviewed")
                 all_summaries.append(pd.DataFrame([dict(row, source_project=title)]))

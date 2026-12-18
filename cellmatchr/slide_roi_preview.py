@@ -17,6 +17,7 @@ else:
 
 MASK_FOLDER = "DONOTDELETE-MASK_FOR_VSI"
 IMPORTED_CROP = ".analysis_slide_crop.json"
+DRAWN_MASK_NAME = ".analysis_drawn_roi.tif"
 
 
 def is_drawn_slide_crop(sample):
@@ -152,6 +153,58 @@ def slide_crop_mask(path, shape):
     if mask is None:
         raise ValueError("The saved slide ROI mask is empty.")
     return np.asarray(mask) > 0, "overview-mask fallback"
+
+
+def slide_review_ids(labels, path):
+    """Select whole cells by actual pixel contact, including polygon edges."""
+    import numpy as np
+    import tifffile
+    from skimage.measure import points_in_poly
+
+    height, width = labels.shape
+    inside = set()
+    if str(path).lower().endswith(FULLRES_MASK_SUFFIXES) or Path(path).name == DRAWN_MASK_NAME:
+        # Native exports are compressed strips. Decode one at a time so a
+        # large slide does not need another full-image mask in memory.
+        with tifffile.TiffFile(filesystem_path(path)) as tif:
+            if tif.series[0].shape != labels.shape:
+                raise ValueError(f"Full-resolution slide ROI {tif.series[0].shape} "
+                                 f"does not match crop {labels.shape}.")
+            nonempty = False
+            for pixels, (_, _, y, x, _), _ in tif.pages[0].segments(maxworkers=1):
+                if pixels is None:
+                    raise ValueError("The slide ROI has an unreadable strip.")
+                region = pixels[0, :, :, 0]
+                strip = labels[y:y + region.shape[0], x:x + region.shape[1]]
+                # TIFF edge tiles may be padded beyond the image dimensions.
+                region = region[:strip.shape[0], :strip.shape[1]] > 0
+                if region.any():
+                    nonempty = True
+                    inside.update(np.unique(strip[region & (strip > 0)]).tolist())
+            if not nonempty:
+                raise ValueError("The saved slide ROI mask is empty.")
+        return inside
+
+    vertices = _crop_vertices(path, (width, height))
+    if vertices is None:
+        region, _ = slide_crop_mask(path, labels.shape)
+        if not region.any():
+            raise ValueError("The saved slide ROI mask is empty.")
+
+    # A whole-slide polygon can contain hundreds of millions of pixels. Only
+    # test labeled pixels and bound the temporary coordinate arrays by strip.
+    rows = max(1, 1_000_000 // width)
+    for start in range(0, height, rows):
+        strip = labels[start:start + rows]
+        y, x = np.nonzero(strip)
+        if not len(x):
+            continue
+        if vertices is None:
+            keep = region[start + y, x]
+        else:
+            keep = points_in_poly(np.column_stack((x, start + y)), vertices)
+        inside.update(np.unique(strip[y[keep], x[keep]]).tolist())
+    return inside
 
 
 def _cropped_overview_mask(path, size):

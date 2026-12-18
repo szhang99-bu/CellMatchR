@@ -231,7 +231,10 @@ project’s settings. Each run saves separate results and a log under
    Training and validation use the active project's Step 3 tile size and halo.
 3. Choose how to check the result. **Reserve one whole image** is recommended
    when you have at least two corrected images. Click **Start Retraining**, then
-   compare the saved before/after report with the corrected masks.
+   compare the starting and retrained models in **Training result** below the log.
+   Check F1, precision, recall, mask overlap, missed cells and false positives.
+   **Open report folder** gives you `validation_metrics.csv` with overall and
+   per-image scores.
 
 The new model is saved separately in the shared CellMatchR model library and
 can be selected for later training or segmentation in any project. See the

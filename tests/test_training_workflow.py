@@ -1,5 +1,6 @@
 """Checks for multi-project training plans, previews, and saved reports."""
 
+import csv
 import json
 import os
 import shutil
@@ -20,7 +21,7 @@ from cellmatchr.roi_editor import _preserve_prediction_baseline
 from cellmatchr.training_gallery import (composite_preview, page_previews, project_preview_settings,
                                         read_library, scan_library, unavailable_gallery_samples)
 from cellmatchr.slide_roi_preview import slide_roi_for_sample
-from cellmatchr.training_report import (build_report, object_scores, save_history)
+from cellmatchr.training_report import (build_report, compare_scores, object_scores, save_history)
 from cellmatchr.validation_state import save_edited_mask
 
 
@@ -444,10 +445,57 @@ class TrainingWorkflowTests(unittest.TestCase):
         report = json.loads(report_path.read_text())
         self.assertEqual(report["validation"][0]["before"]["missed_cell"], 2)
         self.assertEqual(report["validation"][0]["after"]["missed_cell"], 0)
+        self.assertEqual(report["starting_model"], "vit_b_lm")
+        scores = report["comparison"]
+        self.assertEqual(scores["before"]["reference_count"], 2)
+        self.assertEqual(scores["after"]["predicted_count"], 3)
+        self.assertIsNone(scores["before"]["precision"])
+        self.assertEqual(scores["change"]["f1"], .8)
+        self.assertEqual(scores["change"]["false_positive"], 1)
+        self.assertEqual(scores["change"]["missed_cell"], -2)
+        with (report_path.parent / "validation_metrics.csv").open(encoding="utf-8-sig") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual({row["Scope"] for row in rows}, {"Overall", "Image"})
+        f1 = next(row for row in rows if row["Metric"] == "F1 score (%)" and row["Scope"] == "Image")
+        self.assertEqual(float(f1["Change"]), 80)
+        self.assertEqual(f1["Change unit"], "percentage points")
+        self.assertEqual(f1["Channel"], "1")
+        precision = next(row for row in rows if row["Metric"] == "Precision (%)")
+        self.assertEqual((precision["Before"], precision["Change"]), ("", ""))
         self.assertTrue((report_path.parent / "learning_curve.png").is_file())
         self.assertTrue((report_path.parent / "image_1_reviewed.png").is_file())
         self.assertTrue((report_path.parent / "image_1_after.png").is_file())
         self.assertEqual(raw_mask.read_bytes(), before)
+
+    def test_scoring_respects_roi_and_crop_when_csv_export_fails(self):
+        from cellmatchr.retraining import DRAWN_MASK_NAME
+
+        project, run = self.project("current")
+        self.sample(run, "slide")
+        [entry], _ = collect_source_examples([
+            {"project": str(project), "seg_run": run.name, "channel": 1}])
+        mask = tifffile.imread(entry["mask"])
+        # Keep the first reference cell. The unselected object and the other
+        # reference cell are both outside the drawn region, inside the crop.
+        roi = self.root / DRAWN_MASK_NAME
+        tifffile.imwrite(roi, (mask == 1).astype(np.uint8))
+        entry.update(training_roi_path=str(roi), crop=(30, 740, 30, 740))
+        cropped = mask[30:740, 30:740]
+        result = dict(backend="cellpose", model_path="trial", name="Trial",
+                      validation_plan={"mode": "patch"}, training_sources=[],
+                      training_samples=[], excluded_keys=[], epochs=1, advanced={})
+        with patch("cellmatchr.training_report._predict_mask",
+                   side_effect=[cropped, np.zeros_like(cropped)]), \
+             patch("cellmatchr.training_report._write_comparison_csv",
+                   side_effect=OSError("unavailable")):
+            path = build_report(project, self.root, result, [entry], "", "raw_percentile")
+        report = json.loads(path.read_text())
+        self.assertEqual(report["csv_error"], "unavailable")
+        self.assertEqual(report["starting_model"], "cpsam")
+        self.assertTrue(report["validation"][0]["roi_applied"])
+        self.assertEqual(report["comparison"]["before"]["reference_count"], 1)
+        self.assertEqual(report["comparison"]["before"]["false_positive"], 0)
+        self.assertEqual(report["comparison"]["change"]["f1"], -1)
 
     def test_imported_preview_uses_its_own_colors_and_brightfield_mode(self):
         project, run = self.project("imported")
@@ -474,6 +522,53 @@ class TrainingWorkflowTests(unittest.TestCase):
         self.assertEqual(object_scores(predicted, true)["true_positive"], 2)
         predicted[:, 3:] = 0
         self.assertEqual(object_scores(predicted, true)["missed_cell"], 1)
+
+    def test_split_and_merge_at_exact_threshold_only_match_once(self):
+        joined = np.array([[9, 9, 9, 9]])
+        split = np.array([[1, 1, 2, 2]])
+        for predicted, truth, fp, fn in ((joined, split, 0, 1), (split, joined, 1, 0)):
+            scores = object_scores(predicted, truth)
+            self.assertEqual(scores["true_positive"], 1)
+            self.assertEqual(scores["false_positive"], fp)
+            self.assertEqual(scores["missed_cell"], fn)
+            self.assertEqual(scores["mean_matched_iou"], .5)
+            self.assertAlmostEqual(scores["f1"], 2 / 3)
+
+    def test_pooled_scores_weight_by_objects_and_only_average_matched_iou(self):
+        small = np.array([[1, 1]])
+        large = np.array([[1, 2, 3, 0]])
+        rows = [{"before": object_scores(small, small),
+                 "after": object_scores(np.array([[1, 0]]), small)},
+                {"before": object_scores(np.array([[1, 0, 0, 0]]), large),
+                 "after": object_scores(np.array([[1, 2, 3, 4]]), large)}]
+        summary = compare_scores(rows)
+        self.assertAlmostEqual(summary["before"]["f1"], 2 / 3)
+        self.assertAlmostEqual(summary["after"]["f1"], 8 / 9)
+        self.assertAlmostEqual(summary["change"]["f1"], 2 / 9)
+        self.assertAlmostEqual(summary["change"]["precision"], -.2)
+        self.assertEqual(summary["change"]["recall"], .5)
+        self.assertEqual(summary["after"]["mean_matched_iou"], .875)
+        self.assertEqual(summary["change"]["mean_matched_iou"], -.125)
+        # Older reports have counts but no overlap measurement.
+        del rows[0]["after"]["mean_matched_iou"]
+        old = compare_scores(rows)
+        self.assertIsNone(old["change"]["mean_matched_iou"])
+        self.assertEqual(old["change"]["f1"], summary["change"]["f1"])
+
+    def test_undefined_scores_are_distinct_from_missed_cells(self):
+        blank = np.zeros((2, 2), dtype=int)
+        cell = np.ones_like(blank)
+        empty = object_scores(blank, blank)
+        for key in ("precision", "recall", "f1", "mean_matched_iou"):
+            self.assertIsNone(empty[key])
+        miss = object_scores(blank, cell)
+        self.assertEqual((miss["recall"], miss["f1"]), (0, 0))
+        extra = object_scores(cell, blank)
+        self.assertEqual(extra["precision"], 0)
+        self.assertIsNone(extra["recall"])
+        scores = compare_scores([{"before": object_scores(cell, cell), "after": miss}])
+        self.assertEqual(scores["change"]["f1"], -1)
+        self.assertIsNone(scores["change"]["mean_matched_iou"])
 
     def test_microsam_saved_model_keeps_its_backbone(self):
         folder = self.root / "trained_model"

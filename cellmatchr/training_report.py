@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 
@@ -9,6 +10,9 @@ import numpy as np
 
 from .config import load_project_config, project_tile_geometry
 from .file_paths import read_tiff
+
+_DEFAULT_MODELS = {"cellpose": "cpsam", "microsam": "vit_b_lm",
+                   "stardist": "2D_versatile_fluo"}
 
 
 def save_history(output: Path, values: dict) -> None:
@@ -78,27 +82,27 @@ def _predict_mask(raw: np.ndarray, backend: str, model_name: str,
     device = ("cuda" if torch.cuda.is_available() else
               "mps" if hasattr(torch.backends, "mps") and
               torch.backends.mps.is_available() else "cpu")
+    model_name = model_name or _DEFAULT_MODELS.get(backend, "")
     predictor = segmenter = cellpose_model = stardist_model = None
     kwargs = {}
     if backend == "cellpose":
         from cellpose import models
         cellpose_model = models.CellposeModel(gpu=device != "cpu",
-                                             pretrained_model=model_name or "cpsam")
+                                             pretrained_model=model_name)
     elif backend == "stardist":
         from stardist.models import StarDist2D
         location = Path(model_name) if model_name else None
         stardist_model = (StarDist2D(None, name=location.name,
                                     basedir=str(location.parent))
                           if location is not None and location.is_dir() else
-                          StarDist2D.from_pretrained(model_name or "2D_versatile_fluo"))
+                          StarDist2D.from_pretrained(model_name))
     elif backend == "microsam":
         from micro_sam.automatic_segmentation import get_predictor_and_segmenter
         from .retraining import microsam_architecture
         location = Path(model_name)
         custom = location.is_file()
         predictor, segmenter = get_predictor_and_segmenter(
-            model_type=(microsam_architecture(model_name) if custom else
-                        model_name or "vit_b_lm"),
+            model_type=microsam_architecture(model_name) if custom else model_name,
             device=device, checkpoint=str(location) if custom else None)
         kwargs["min_size"] = 0
     else:
@@ -124,6 +128,30 @@ def _predict_mask(raw: np.ndarray, backend: str, model_name: str,
             setattr(seg, key, value)
 
 
+# Key, display name, explanation, direction of improvement, percentage.
+METRICS = (
+    ("f1", "F1 score", "Balance of precision and recall", 1, True),
+    ("precision", "Precision", "Share of detections that matched a cell", 1, True),
+    ("recall", "Recall", "Share of reference cells detected", 1, True),
+    ("mean_matched_iou", "Mean matched IoU", "Mask overlap for matched cells only", 1, True),
+    ("predicted_count", "Detections", "All predicted objects", 0, False),
+    ("true_positive", "Matched cells", "One prediction per reference cell", 1, False),
+    ("missed_cell", "Missed cells", "Reference cells without a match", -1, False),
+    ("false_positive", "False positives", "Detections without a match", -1, False),
+)
+
+
+def _scores(tp, fp, fn, summed_iou, threshold):
+    """Undefined ratios stay blank so an empty comparison cannot look like a gain."""
+    return {"true_positive": tp, "false_positive": fp, "missed_cell": fn,
+            "reference_count": tp + fn, "predicted_count": tp + fp,
+            "precision": tp / (tp + fp) if tp + fp else None,
+            "recall": tp / (tp + fn) if tp + fn else None,
+            "f1": 2 * tp / (2 * tp + fp + fn) if tp + fp + fn else None,
+            "mean_matched_iou": summed_iou / tp if tp and summed_iou is not None else None,
+            "iou_threshold": threshold}
+
+
 def object_scores(predicted: np.ndarray, truth: np.ndarray,
                   threshold: float = .5) -> dict:
     """Greedy one-to-one object matching at an explicit IoU threshold."""
@@ -143,19 +171,63 @@ def object_scores(predicted: np.ndarray, truth: np.ndarray,
         if iou >= threshold:
             candidates.append((iou, int(pred_id), int(true_id)))
     used_pred, used_true = set(), set()
-    for _iou, pred_id, true_id in sorted(candidates, reverse=True):
+    summed_iou = 0.0
+    for iou, pred_id, true_id in sorted(candidates, reverse=True):
         if pred_id not in used_pred and true_id not in used_true:
             used_pred.add(pred_id)
             used_true.add(true_id)
+            summed_iou += float(iou)
     tp = len(used_pred)
     fp = len(pred_area) - tp
     fn = len(true_area) - tp
-    precision = tp / (tp + fp) if tp + fp else 0.0
-    recall = tp / (tp + fn) if tp + fn else 0.0
-    return {"true_positive": tp, "false_positive": fp, "missed_cell": fn,
-            "precision": precision, "recall": recall,
-            "f1": 2 * precision * recall / (precision + recall)
-                  if precision + recall else 0.0, "iou_threshold": threshold}
+    return _scores(tp, fp, fn, summed_iou, threshold)
+
+
+def compare_scores(records: list[dict]) -> dict:
+    """Pool object counts after matching within each field. Support older reports."""
+    def pooled(stage):
+        rows = [entry[stage] for entry in records]
+        overlap = None
+        if all(not row["true_positive"] or row.get("mean_matched_iou") is not None
+               for row in rows):
+            overlap = sum(row["true_positive"] * (row.get("mean_matched_iou") or 0)
+                          for row in rows)
+        return _scores(sum(row["true_positive"] for row in rows),
+                       sum(row["false_positive"] for row in rows),
+                       sum(row["missed_cell"] for row in rows), overlap,
+                       rows[0].get("iou_threshold", .5) if rows else .5)
+
+    before, after = pooled("before"), pooled("after")
+    changes = {key: (after[key] - before[key] if None not in (before[key], after[key])
+                     else None) for key, *_ in METRICS}
+    return {"before": before, "after": after, "change": changes}
+
+
+def _write_comparison_csv(path: Path, report: dict) -> None:
+    """Mirror the comparison table in a spreadsheet, followed by each field."""
+    with path.open("w", newline="", encoding="utf-8-sig") as out:
+        writer = csv.writer(out)
+        writer.writerow(["Scope", "Project", "Sample", "Channel", "Validation mode",
+                         "Starting model", "Retrained model", "Reference type", "ROI applied",
+                         "Reference cells", "Metric", "Before", "After", "Change",
+                         "Change unit"])
+
+        def write_rows(scope, entry, comparison):
+            for key, label, _, _, percent in METRICS:
+                values = [comparison[stage][key] for stage in ("before", "after", "change")]
+                if percent:
+                    label += " (%)"
+                    values = [round(v * 100, 6) if v is not None else "" for v in values]
+                writer.writerow([scope, entry.get("project"), entry.get("sample"),
+                                 entry.get("channel"), report["validation_plan"]["mode"],
+                                 report["starting_model"], report["model"],
+                                 entry.get("review_level"), entry.get("roi_applied"),
+                                 comparison["before"]["reference_count"], label, *values,
+                                 "percentage points" if percent else "objects"])
+
+        write_rows("Overall", {}, report["comparison"])
+        for entry in report["validation"]:
+            write_rows("Image", entry, compare_scores([entry]))
 
 
 def validation_overlay(raw: np.ndarray, mask: np.ndarray,
@@ -213,10 +285,15 @@ def build_report(project: Path, output: Path, result: dict,
         validation_overlay(raw, original, folder / f"image_{index+1}_before.png")
         validation_overlay(raw, trained, folder / f"image_{index+1}_after.png")
         records.append({"project": example["project"], "sample": example["sample"],
+                        "channel": example.get("channel", result.get("channel")),
+                        "roi_applied": roi is not None,
                         "review_level": example.get("review_level", "cell_labels"),
                         "crop": example.get("crop"), "before": before, "after": after,
                         "training_roi_alignment": example.get("training_roi_alignment", "")})
     report = {"model": result["name"], "backend": result["backend"],
+              "starting_model": (result.get("starting_model_name") or base_model or
+                                 _DEFAULT_MODELS.get(result["backend"], "")),
+              "comparison": compare_scores(records),
               "model_path": result["model_path"], "validation_plan":
               result["validation_plan"], "history": history,
               "validation": records, "training_sources": result["training_sources"],
@@ -231,5 +308,10 @@ def build_report(project: Path, output: Path, result: dict,
               "skipped": result.get("skipped", []),
               "advanced": result["advanced"], "preprocess": preprocess}
     path = folder / "report.json"
+    try:
+        _write_comparison_csv(folder / "validation_metrics.csv", report)
+    except OSError as exc:
+        # Keep the scores and previews usable even if the extra export fails.
+        report["csv_error"] = str(exc)
     path.write_text(json.dumps(report, indent=2) + "\n")
     return path

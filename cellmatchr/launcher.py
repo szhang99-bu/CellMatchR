@@ -761,6 +761,102 @@ class _AnalysisGuide(tk.Toplevel):
         self.body.yview_moveto(0)
 
 
+def _training_comparison(parent, report):
+    """Display pooled validation scores and keep per-image details accessible."""
+    from .training_report import METRICS, compare_scores
+
+    def line(text, color=FG, font=FONT, padding=2):
+        tk.Label(parent, text=text, fg=color, bg=CARD, font=font, wraplength=730,
+                 justify="left").pack(anchor="w", pady=padding)
+
+    def value(number, percent=True):
+        if number is None:
+            return "—"
+        return f"{number:.1%}" if percent else f"{number:,}"
+
+    def change(number, percent):
+        if number is None:
+            return "—"
+        if not percent:
+            return f"{number:+,}" if number else "0"
+        if 0 < abs(number) < .0005:
+            return ("+" if number > 0 else "−") + "<0.05 pp"
+        return f"{number * 100:+.1f} pp" if number else "0 pp"
+
+    records = report.get("validation", [])
+    if not records:
+        line("No validation images were scored.", YELLOW)
+        return
+    scores = report.get("comparison") or compare_scores(records)
+    before, after, delta = (scores[k] for k in ("before", "after", "change"))
+    mode = report.get("validation_plan", {}).get("mode")
+    scope = {"training_image": "Training image", "patch": "Reserved patch",
+             "whole_image": "Held-out image", "automatic": "Held-out images"}.get(
+                 mode, "Validation")
+    if delta["f1"] is None or not before["reference_count"]:
+        headline = "No reference cells to compare F1"
+    else:
+        direction = ("increased" if delta["f1"] > 0 else
+                     "decreased" if delta["f1"] < 0 else "unchanged")
+        headline = f"F1 {direction}   {value(before['f1'])} → {value(after['f1'])}"
+    line(f"{scope}   ·   {headline}", FG, FONT_CARD_TITLE)
+    start = report.get("starting_model") or "Starting model"
+    end = report.get("model") or "Retrained model"
+    line(f"{start}  →  {end}", ACCENT, FONT_BOLD)
+    if mode == "training_image":
+        line("This image was used for training. Reserve a whole image to check performance on new data.", YELLOW)
+    elif mode == "patch":
+        line("This patch targets previous errors. Other parts of the same image were used for training.", YELLOW)
+    levels = {entry.get("review_level") for entry in records}
+    labels = report.get("selected_cell_labels")
+    target = ", ".join(labels) if labels else "All kept cells"
+    total = before["reference_count"]
+    line(f"{len(records)} image{'s' if len(records) != 1 else ''}   ·   "
+         f"{total:,} reference cell{'s' if total != 1 else ''}   ·   {target}   ·   "
+         f"One-to-one matches at IoU ≥ {before['iou_threshold']:.2f}", SECONDARY_FG)
+    if "mask_correction" in levels:
+        line("Some reference masks have bulk corrections only. Remaining predictions count as cells without individual verification.", YELLOW)
+    if labels:
+        line("Detections outside the selected labels count as false positives, even if they are real cells.", YELLOW)
+
+    table = tk.Frame(parent, bg=CARD)
+    table.pack(fill="x", pady=(8, 4))
+    table.columnconfigure(4, weight=1)
+
+    def row(index, columns, color=FG):
+        bg = ACTIVE if index == 0 else BG if index % 2 else CARD
+        for col, text in enumerate(columns):
+            tk.Label(table, text=text, bg=bg, fg=color if col == 3 else FG,
+                     font=FONT_BOLD if index <= 1 or col == 3 else FONT,
+                     anchor="w" if col in (0, 4) else "e", padx=8, pady=4,
+                     justify="left", wraplength=270 if col == 4 else 0
+                     ).grid(row=index, column=col, sticky="nsew")
+
+    row(0, ("Measure", "Before", "After", "Change", "What it measures"))
+    for index, (key, title, hint, better, percent) in enumerate(METRICS, 1):
+        movement = (delta[key] or 0) * better
+        row(index, (title, value(before[key], percent), value(after[key], percent),
+                    change(delta[key], percent), hint),
+            GREEN if movement > 0 else YELLOW if movement < 0 else FG)
+    line("Green indicates improvement. Yellow indicates a decline. Changes in rates use percentage points (pp). A dash means the measure is undefined.", SECONDARY_FG)
+    for index, entry in enumerate(records[:3], 1):
+        a, b = entry["before"], entry["after"]
+        name = f"{os.path.basename(entry['project'])} / {entry['sample']}"
+        level = "corrected mask" if entry.get("review_level") == "mask_correction" else "cell labels"
+        if entry.get("roi_applied"):
+            level += " inside ROI"
+        line(f"Image {index}  ·  {name}  ·  {level}", ACCENT, FONT_BOLD, (8, 1))
+        if len(records) > 1:
+            line(f"F1 {value(a['f1'])} → {value(b['f1'])}     "
+                 f"Recall {value(a['recall'])} → {value(b['recall'])}     "
+                 f"Missed {a['missed_cell']} → {b['missed_cell']}     "
+                 f"False positives {a['false_positive']} → {b['false_positive']}")
+    if report.get("csv_error"):
+        line(f"Could not save the CSV. Scores are available in report.json. {report['csv_error']}", YELLOW)
+    elif report.get("comparison"):
+        line("Open validation_metrics.csv in the report folder for all images and measurements.", SECONDARY_FG)
+
+
 class _ChannelPreview(tk.Frame):
     """Shared channel preview controls for Segmentation and Review Segmentation."""
 
@@ -7954,28 +8050,7 @@ class CellMatchrLauncher:
                          bg=CARD, fg=RED, font=FONT, wraplength=720,
                          justify="left").pack(anchor="w")
             else:
-                plan = report.get("validation_plan", {})
-                label = ("In-sample check — this image was used for training"
-                         if plan.get("mode") == "training_image" else
-                         "Reserved image/patch — not used for training")
-                tk.Label(result_card, text=label, bg=CARD, fg=YELLOW if
-                         plan.get("mode") == "training_image" else GREEN,
-                         font=FONT_BOLD).pack(anchor="w", pady=(0, 4))
-                for entry in report.get("validation", []):
-                    before, after = entry["before"], entry["after"]
-                    reference = ("corrected mask (individual labels not verified)"
-                                 if entry.get("review_level") == "mask_correction" else
-                                 "cell-verified mask")
-                    caption = (f"{os.path.basename(entry['project'])} / "
-                               f"{entry['sample']} — {reference}:  "
-                               f"recall {before['recall']:.1%} → "
-                               f"{after['recall']:.1%}; missed cells "
-                               f"{before['missed_cell']} → {after['missed_cell']}; "
-                               f"false positives {before['false_positive']} → "
-                               f"{after['false_positive']}")
-                    tk.Label(result_card, text=caption, bg=CARD, fg=FG,
-                             font=FONT, wraplength=730,
-                             justify="left").pack(anchor="w", pady=2)
+                _training_comparison(result_card, report)
                 if _PIL:
                     names = ["learning_curve.png"]
                     for index in range(len(report.get("validation", []))):
@@ -8480,6 +8555,7 @@ class CellMatchrLauncher:
                 if key == "freeze_encoder":
                     value = "yes" if value else "no"
                 cmd.extend((flag, str(value)))
+            result_card.pack_forget()
             start_btn.config(state="disabled", text="Training…")
             status.config(text="Training started. Progress appears below.", fg=ACCENT)
             log("Starting " + backend + " retraining…")
@@ -8537,6 +8613,7 @@ class CellMatchrLauncher:
                                 if resolved_report_path:
                                     show_report(resolved_report_path)
                                 message = (f"Training complete: {model_name}. "
+                                           + ("See Training result below the log. " if resolved_report_path else "")
                                            + ("Open Step 3 to select it. " if not use_trained_model else
                                               "It is selected for future segmentation. ")
                                            + (f"Automatic selection failed: {setup_error}. "

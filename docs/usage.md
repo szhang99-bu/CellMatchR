@@ -1235,22 +1235,52 @@ validation choice are valid. Progress appears in **Retraining Log**. A
 training run can take substantially longer than the short trial preset;
 leave the app open until it reports completion or an error.
 
-After training, Step 6 reveals the training curve and corrected reference,
-before, and after segmentation images below the log. The captions compare
-recall, missed cells, and false positives against the corrected or verified mask at an
-object IoU threshold of 0.5. Use **Open report folder** to inspect the full
-saved report in the current project's `Training_Reports` folder. The model
-remains in the shared model library even if report generation fails; the log
-and report folder explain that failure. Compare missed cells first when recall
-is your priority, then inspect false positives and actual mask shapes.
-When the reference is a corrected mask without individual cell review, the
-report says so. Its remaining unreviewed predictions are assumed to be cells,
-so the score measures agreement with that mask rather than fully verified
-cell accuracy.
-For a specialized model, the report uses only selected labels as its reference;
-predictions on other real cell types can therefore appear as off-target
-detections in its score. Those cells are still present in the source review
-and are never relabeled ARTIFACT.
+#### Did retraining help?
+
+After training, find **Training result** below the log. **Before** uses the
+starting weights you selected. **After** uses the newly trained model.
+Both models predict the same validation images or patch with the same
+preprocessing and tile settings, before Step 3 object filters. Where a drawn
+ROI applies, the comparison scores only pixels inside it.
+
+CellMatchR matches each prediction to at most one reference cell and vice
+versa, starting with the strongest overlaps. A match requires an intersection
+over union (IoU) of at least 0.50. IoU is the area shared by the two masks
+divided by the area covered by either mask. Matching happens within each
+image. The overall scores pool the resulting counts across images.
+
+| Measure | How to interpret it |
+| --- | --- |
+| **F1 score** | Balances precision and recall. Calculated as twice the matches divided by the sum of detections and reference cells. Higher is better. |
+| **Precision** | Matches divided by detections. Lower precision means a larger share of detections had no match. |
+| **Recall** | Matches divided by reference cells. Higher recall means the model found more of the reference cells. |
+| **Mean matched IoU** | Average mask overlap across matched pairs. Check recall alongside it, since missing difficult cells can raise this average. |
+| **Detections and matched cells** | The model's total object count and the number that matched a reference cell. A correct total can hide offsetting misses and extras. |
+| **Missed cells and false positives** | Reference cells without a match and predictions without a match. Lower is better for both. |
+
+**Change** is After minus Before, calculated before rounding. An F1 increase
+from 80% to 85% is **+5 percentage points (pp)**. Green indicates improvement
+and yellow indicates a decline. Dashes and empty CSV fields mean the score
+could not be calculated. For example, with no detections, precision is
+undefined and recall is zero if the reference contains cells.
+
+Check the reference, before and after overlays and the learning curve below
+the table. If F1 rises while precision falls, inspect the extra detections.
+Use a held-out whole image to assess performance on unseen data. A patch
+chosen around a previous error tests a difficult area. Scoring a training
+image only tells you how well the model fits that image.
+
+The report flags bulk-corrected masks where remaining predictions count as
+reference cells without individual verification. For a specialized model,
+only the selected labels count as reference cells. Predictions on other real
+cell types can count as false positives without changing their saved labels.
+
+Use **Open report folder** to find `validation_metrics.csv` under the project's
+`Training_Reports` folder. It contains the overall table followed by every
+image's results. The folder also includes the overlays, learning curve and
+`report.json`, which stores rates as fractions from 0 to 1. If report
+generation fails, the trained model stays in the shared library. Check the
+log and report folder for details.
 
 ### Training presets
 

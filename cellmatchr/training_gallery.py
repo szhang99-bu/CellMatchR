@@ -11,7 +11,7 @@ import numpy as np
 import tifffile
 from PIL import Image
 
-from .slide_roi_preview import overlay_slide_outline
+from .slide_roi_preview import overlay_slide_outline, slide_roi_for_sample
 from .slide_signal import run_is_brightfield
 
 
@@ -26,32 +26,30 @@ CHANNEL_COLORS = {
 DEFAULT_COLORS = ("blue", "green", "red", "purple", "cyan", "yellow")
 
 
-def unavailable_gallery_samples(sources, examples, skipped):
-    """Show every segmented sample while keeping training eligibility separate."""
+def gallery_manifest(sources, present=()):
+    """List previews using saved review markers, before full training checks."""
     from .retraining import _review_complete, example_id
     from .roi_editor import _find_mask
     from .validation_state import get_change_state, get_validation_tsv_path
 
-    present = {item["key"] for item in examples}
-    unavailable = []
+    seen = set(present)
+    items = []
     for source in sources:
         project = Path(source["project"]).expanduser().resolve()
         run = source["seg_run"]
         channel = int(source["channel"])
         title = source.get("name") or project.name
-        for sample in sorted((project / run).iterdir()):
+        folder = project / run
+        if Path(run).name != run or not run.startswith("Segmentation") or folder.is_symlink():
+            raise ValueError(f"Invalid training run: {run}")
+        for sample in sorted(folder.iterdir()):
             if not sample.is_dir() or sample.name.startswith((".", "DEBUG")):
                 continue
-            if not any(path.is_file() and path.suffix.lower() in (".tif", ".tiff")
-                       for path in sample.iterdir()):
-                continue
             key = example_id(str(project), run, channel, sample.name)
-            if key in present:
+            if key in seen or not any(path.suffix.lower() in (".tif", ".tiff") and path.is_file()
+                                      for path in sample.iterdir()):
                 continue
-            present.add(key)
-            prefix = f"{title} / {run} / ch{channel}: {sample.name}: "
-            reason = next((note[len(prefix):] for note in skipped if note.startswith(prefix)),
-                          "No reviewed mask is available for this channel.")
+            seen.add(key)
             mask = _find_mask(str(sample), channel)
             verified = (
                 mask is not None and _review_complete(sample, channel)
@@ -59,13 +57,26 @@ def unavailable_gallery_samples(sources, examples, skipped):
                 in ("current", "legacy")
                 and get_validation_tsv_path(str(sample), channel) is not None
             )
-            unavailable.append({
+            items.append({
                 "key": key, "sample": sample.name, "project": str(project),
                 "project_name": title, "seg_run": run, "channel": channel,
-                "folder": str(sample), "unavailable": reason, "label_ids": {},
-                "verified": verified,
+                "folder": str(sample), "label_counts": {}, "mask": mask, "verified": verified,
                 "final_count": 0, "original_count": 0, "incorrect_count": 0,
             })
+    return items
+
+
+def unavailable_gallery_samples(sources, examples, skipped):
+    """Show every segmented sample while keeping training eligibility separate."""
+    unavailable = gallery_manifest(sources, (item["key"] for item in examples))
+    reasons = {note.rpartition(": ")[0]: note.rpartition(": ")[2] for note in skipped}
+    for item in unavailable:
+        prefix = (f"{item['project_name']} / {item['seg_run']} / ch{item['channel']}: "
+                  f"{item['sample']}")
+        reason = reasons.get(prefix, "No reviewed mask is available for this channel.")
+        item["unavailable"] = reason
+        if "no saved label" in reason or "mask changes need review" in reason:
+            item["verified"] = False
     return unavailable
 
 
@@ -106,7 +117,7 @@ def _small_array(path: Path, max_side: int) -> np.ndarray:
             raise ValueError(f"Expected a split 2D channel: {path}")
         stride = max(1, int(np.ceil(max(shape) / max_side)))
         try:
-            array = tifffile.memmap(str(path))
+            array = tifffile.memmap(str(path), mode="r")
             return np.asarray(array[::stride, ::stride])
         except (OSError, ValueError, TypeError):
             pass
@@ -130,7 +141,9 @@ def composite_preview(sample_dir: str, size: tuple[int, int] = (340, 230),
                       color_names: dict[int, str] | None = None,
                       brightfield: bool = False, roi_path=None) -> Image.Image:
     """Overlay all split channels with their display colors, without masks."""
-    paths = sorted(Path(sample_dir).glob("*_split_ch*.tif"), key=_channel_number)
+    paths = sorted((path for path in Path(sample_dir).iterdir()
+                    if not path.name.startswith(".") and _channel_number(path) >= 0),
+                   key=_channel_number)
     if not paths:
         raise FileNotFoundError(f"No split channels in {sample_dir}")
     channels = []
@@ -155,3 +168,161 @@ def composite_preview(sample_dir: str, size: tuple[int, int] = (340, 230),
     preview = Image.fromarray(rgb, "RGB")
     preview.thumbnail(size, Image.Resampling.LANCZOS)
     return overlay_slide_outline(preview, roi_path)
+
+
+PAGE_SIZE = 8
+
+
+class GalleryJob:
+    """Run one replaceable read task. Only the Tk thread touches widgets."""
+
+    def __init__(self, owner):
+        self.root = owner.winfo_toplevel()
+        self._stop = None
+        owner.bind("<Destroy>", self.cancel, add="+")
+
+    def cancel(self, _event=None):
+        if self._stop is not None:
+            self._stop.set()
+
+    def start(self, load, receive, failed):
+        """Stream results from load(cancelled) and discard superseded work."""
+        from queue import Empty, SimpleQueue
+        from threading import Event, Thread
+
+        self.cancel()
+        self._stop = stop = Event()
+        results = SimpleQueue()
+
+        def worker():
+            try:
+                for value in load(stop.is_set):
+                    if stop.is_set():
+                        return
+                    results.put(("item", value))
+            except Exception as exc:
+                results.put(("error", str(exc)))
+            finally:
+                results.put(("done", None))
+
+        def poll():
+            if stop.is_set():
+                return
+            try:
+                kind, value = results.get_nowait()
+            except Empty:
+                self.root.after(40, poll)
+                return
+            if kind == "item":
+                receive(value)
+                self.root.after(5, poll)
+            elif kind == "error":
+                failed(value)
+
+        Thread(target=worker, daemon=True).start()
+        self.root.after(20, poll)
+
+
+def scan_library(sources, limit_to_roi):
+    """Return only gallery metadata. Training rechecks the original masks and IDs."""
+    from .retraining import collect_source_examples
+
+    examples, skipped, unfinished = collect_source_examples(
+        sources, with_review_status=True, limit_training_to_roi=limit_to_roi)
+    unavailable = unavailable_gallery_samples(sources, examples, skipped)
+    for item in examples:
+        item["folder"] = os.path.dirname(item["mask"])
+        item["can_reserve_patch"] = bool(item["rejected_ids"] or
+                                         (item["erased_prediction_ids"] and item["prediction_baseline"]))
+        item["label_counts"] = {word: len(ids) for word, ids in item.pop("label_ids").items()}
+        for key in ("accepted_ids", "rejected_ids", "manual_added_ids", "erased_prediction_ids"):
+            del item[key]
+        item["verified"] = item["review_level"] == "cell_labels"
+    return examples, unavailable, skipped, unfinished
+
+
+def read_library(sources, limit_to_roi, cancelled):
+    """Isolate CPU-heavy full-resolution polygon and mask checks from Tk."""
+    import subprocess
+    import sys
+
+    yield "listing", gallery_manifest(sources)
+    if cancelled():
+        return
+    request = json.dumps([sources, limit_to_roi]).encode("ascii")
+    with subprocess.Popen(
+        [sys.executable, "-m", "cellmatchr.training_gallery"],
+        cwd=Path(__file__).resolve().parents[1],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as process:
+        while True:
+            try:
+                output, errors = process.communicate(request, timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                request = None
+                if cancelled():
+                    process.terminate()
+                    process.communicate()
+                    return
+        if process.returncode:
+            message = errors.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(message.splitlines()[-1] if message else "Training image check failed.")
+        yield "checked", json.loads(output)
+
+
+def _review_overlay(image, item):
+    """Trace reviewed objects on a thumbnail without copying the full label array."""
+    from .retraining import _decisions
+    from .validation_state import get_validation_tsv_path
+
+    path = get_validation_tsv_path(item["folder"], item["channel"])
+    if not path:
+        raise ValueError("No saved review for this channel")
+    labels = _small_array(Path(item["mask"]), 680)
+    decisions = _decisions(path)
+    keep = [key for key, value in decisions.items() if value and value != "ARTIFACT"]
+    valid = np.isin(labels, keep)
+    # Compare neighbouring labels so touching objects keep distinct outlines.
+    interior = np.pad(labels, 1)
+    edge = valid & ((labels != interior[:-2, 1:-1]) | (labels != interior[2:, 1:-1])
+                    | (labels != interior[1:-1, :-2]) | (labels != interior[1:-1, 2:]))
+    outline = Image.fromarray(edge.astype(np.uint8) * 255).resize(image.size, Image.Resampling.BOX)
+    image.paste((71, 255, 153), mask=outline.point(lambda value: min(value * 2, 255)))
+
+
+def page_previews(items, config, cancelled):
+    """Read only this page, a single preview at a time."""
+    settings = {}
+    for item in items:
+        if cancelled():
+            return
+        key = item["project"], item["seg_run"]
+        try:
+            if key not in settings:
+                settings[key] = project_preview_settings(
+                    item["project"], config.get("project_output_folder", ""), config,
+                    run=item["seg_run"])
+            colors, brightfield = settings[key]
+            roi_path = slide_roi_for_sample(item["sample"], run=os.path.join(*key))
+            image = composite_preview(item["folder"], color_names=colors,
+                                      brightfield=brightfield, roi_path=roi_path)
+            if item["verified"]:
+                try:
+                    _review_overlay(image, item)
+                except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                    yield item["key"], image, f"Mask preview unavailable: {exc}"
+                    continue
+            else:
+                # Dim even single-channel brightfield previews without changing source pixels.
+                image = image.convert("L").point(lambda value: 36 + value * 0.55)
+            yield item["key"], image, ""
+        except (OSError, ValueError, ImportError, RuntimeError, TypeError, IndexError) as exc:
+            yield item["key"], None, str(exc)
+
+
+if __name__ == "__main__":
+    import sys
+
+    json.dump(scan_library(*json.load(sys.stdin)), sys.stdout)

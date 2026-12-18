@@ -185,10 +185,12 @@ available across upgrades. [Troubleshooting](docs/usage.md#troubleshooting-by-sy
    fetches any missing weights. On an Intel Mac, choose Micro-SAM or Cellpose-SAM.
    [Model guide](docs/usage.md#step-3-segment-cells)
 4. In **Review Segmentation**, use **Bulk Review** to correct whole images,
-   then **Individual Object Review** for per-cell decisions. Press **H** in
-   the bulk editor to toggle predictions, or hold **Z** in the ROI Verifier
+   then **Individual Object Review** for per-cell decisions. In the bulk editor,
+   press **T** to switch between adding and removing cells, **H** to toggle
+   predictions, or enable **Show dotted grid**. Hold **Z** in the ROI Verifier
    to hide outlines until you release it. [Review guide](docs/usage.md#step-4-correct-and-validate-predictions)
-5. In **Analysis**, choose which images and ROI measurements to include. For
+5. In **Analysis**, choose which images and ROI measurements to include. Set
+   **Region for all images** to **Auto**, **Use ROI**, or **Use whole image**. For
    multichannel segmentation, you can add more than one IoU comparison.
    Click **Run Analysis** to generate per-object tables, Excel summaries, and
    an HTML report. [Analysis guide](docs/usage.md#step-5-analyze-results)
@@ -218,8 +220,9 @@ project’s settings. Each run saves separate results and a log under
    the model family, starting weights, a name for the new model, and a training
    preset. Leave cell labels unselected to use all kept cells, or check multiple
    labels from completed cell reviews for a specialized model. You can add images
-   from other projects and exclude images from this run. Training and validation
-   tile the reviewed images using the active project's Step 3 tile size and halo.
+   from other projects and exclude images from this run. Previews load in the
+   background. A grey image with **!** means individual review is incomplete.
+   Training and validation use the active project's Step 3 tile size and halo.
 3. Choose how to check the result. **Reserve one whole image** is recommended
    when you have at least two corrected images. Click **Start Retraining**, then
    compare the saved before/after report with the corrected masks.

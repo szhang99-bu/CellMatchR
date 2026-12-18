@@ -396,6 +396,17 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
         if not raw or not mask:
             skipped.append(f"{sample.name}: raw image or channel mask missing")
             continue
+        # Neither training route is possible without a saved correction baseline
+        # or a completed review. Avoid reading a large TIFF and rasterizing its
+        # slide polygon just to reject an untouched image.
+        baseline_path = _prediction_baseline_path(mask, channel)
+        baseline_exists = os.path.isfile(baseline_path)
+        complete = _review_complete(sample, channel)
+        if not complete and not baseline_exists:
+            reason = f"{sample.name}: correct the mask or finish channel {channel} validation"
+            skipped.append(reason)
+            unfinished.append(reason)
+            continue
         state = get_change_state(str(sample), channel, mask)
         if state["status"] == "unknown":
             reason = f"{sample.name}: mask changes need review in the editor"
@@ -413,8 +424,6 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
             continue
         reviewed_labels = labels[roi] if roi is not None else labels
         present = {int(v) for v in np.unique(reviewed_labels) if v > 0}
-        baseline_path = _prediction_baseline_path(mask, channel)
-        baseline_exists = os.path.isfile(baseline_path)
         baseline_ids = set()
         corrected = False
         if baseline_exists:
@@ -424,8 +433,7 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
             reviewed_baseline = baseline[roi] if roi is not None else baseline
             baseline_ids = {int(value) for value in np.unique(reviewed_baseline) if value > 0}
             corrected = not np.array_equal(reviewed_baseline, reviewed_labels)
-        verified = (state["status"] != "pending"
-                    and _review_complete(sample, channel))
+        verified = state["status"] != "pending" and complete
         if not verified and not corrected:
             reason = f"{sample.name}: correct the mask or finish channel {channel} validation"
             skipped.append(reason)

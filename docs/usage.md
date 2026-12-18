@@ -722,6 +722,8 @@ overview. Brush edits are always saved on the original image's pixel grid.
 | Add a missed cell | Click the large **ADD MISSED CELLS** button on the right and paint it. Each disconnected painted area becomes a separate object. For touching cells, use different label colors. |
 | Fill a closed outline | **Autofill in enclosed shape** is on by default. Close the loop and release to fill it. Open strokes stay open. Both the outline and the fill preserve occupied pixels. |
 | Remove or replace a saved cell | Click **REMOVE SAVED OBJECTS** and touch the ROI. The entire manual or predicted object immediately disappears. Switch back to **ADD MISSED CELLS** to redraw in the freed space before saving. |
+| Switch tools | With the image in focus, press **T** to switch between the green Add and red Remove tools. Switching back restores your brush colour. |
+| Check coverage | Enable **Show dotted grid** on the right. Change the number of rows and columns together from 2 × 2 to 100 × 100. The default is 5 × 5. The grid follows the image as you pan or zoom and never appears in saved masks. |
 | Hide or show predicted ROIs | Press **H** to toggle the **Existing ROIs** layer. Your current brush marks stay visible. |
 | Undo a stroke | Press **Ctrl+Z** before saving. |
 | Paint or navigate | Right-drag, or hold **Shift** and left-drag, to pan. Your next plain left-drag uses the same tool. Press **P** for paint mode and use `[` and `]` to change brush size. |
@@ -834,11 +836,17 @@ is the default. Choose **Fully reviewed images only** to exclude partial and
 unreviewed images. Analysis applies saved mask corrections and excludes
 objects marked **ARTIFACT** when using valid saved decisions.
 
-For a slide-scanner crop exported from a drawn ROI, measurements and IoU
-are restricted to that region by default. An object crossing the outline
-contributes only pixels inside the drawn region. CellMatchR uses the saved
-polygon when available and can align an older overview mask to the crop.
-If a drawn crop's ROI cannot be found, the report flags that image.
+**Region for all images** applies to the current run and imported images.
+You can combine any region choice with either review filter.
+
+| Choice | What gets measured |
+|---|---|
+| **Auto** (default) | Drawn slide crops use the saved polygon or a matching older overview mask. The report flags missing slide regions. Other images use the whole image, with additional within-tissue statistics when a tissue mask is available. |
+| **Use ROI** | Only pixels inside the region contribute to counts, area, intensity and IoU. An object crossing the outline contributes only its inside pixels. When both a drawn slide region and a tissue mask are present, CellMatchR uses their intersection. Images with missing, invalid or empty regions are flagged and omitted from measurements. |
+| **Use whole image** | All objects in the saved image or rectangular slide crop are eligible. Tissue masks and drawn slide boundaries are ignored. This keeps the saved masks intact and cannot recover pixels outside an exported crop. |
+
+The HTML report and project workbook record the selected mode. The per-image
+workbook shows the region actually measured for each image.
 
 **Import another CellMatchR project** lets you choose its project file and a
 segmentation run. The app copies the masks, original split channels, and
@@ -851,7 +859,7 @@ correcting those matches manually. Use a Fiji `.roi` or ROI ZIP, a labeled
 TIFF, or a binary TIFF. Binary foreground is split into connected objects.
 The mask and image must use the same pixel coordinates.
 
-The same window has a **Tissue ROIs for the current run** tab. Tissue masks
+The same window has a **Tissue ROIs for the current run** tab. In **Auto**, tissue masks
 classify an existing object as inside the tissue region when its center lies
 inside the outline or when any pixel touches it. They also preserve the
 whole-image statistics. Use **Review filename matches** to resolve ambiguous
@@ -974,9 +982,15 @@ another computer. Other projects are read as sources; training results are
 written to the **current** project. Click **Refresh image library** after
 changing the sources.
 
-The library shows saved image channels and the original slide ROI outline
-when available. Each image card says **Verified** or **Not verified** for
-its selected channel. A corrected mask can still train in the default mode
+The library checks training eligibility in the background. Each page loads
+up to eight previews, with a spinning circle on each pending image. Use
+**Previous page** and **Next page** to browse. Image selections and the
+held-out image are retained across pages.
+
+Previews combine the saved channels and show the slide ROI outline when
+available. **Verified** images show green outlines for reviewed objects
+other than **ARTIFACT**. A grey preview with a yellow **!** means individual
+review is incomplete for that channel. A corrected mask can still train in the default mode
 before individual cell review. Available training images list approximate
 original proposals, ARTIFACT/erased predictions, and training target cells.
 Completed cell-label counts (for example, YES, NO, and MAYBE) show all saved
@@ -984,10 +998,9 @@ cell labels, even when you select only some as training targets.
 The listed counts help spot an unusual sample before starting; inspect the
 mask in Step 4 when a count is surprising.
 
-**Refresh image library** after changing the selected run or channel, adding
-a project, or saving mask corrections or cell decisions. A spinner appears
-while the image library loads. Samples waiting for
-review stay visible in the gallery. Uncorrected masks without completed cell
+Changing the run, channel or project reloads the library automatically.
+Click **Refresh image library** after saving corrections or decisions while
+Step 6 is open. Uncorrected masks without completed cell
 review are excluded from training, and the log lists why images were skipped.
 With selected cell labels, corrected masks
 without completed cell review and images containing none of those labels are
@@ -1212,7 +1225,10 @@ and channel order.
    its `exports` folder.
 2. Select a row and click **Set ROI Masks…** if that folder has its own masks.
    The app picks up matching converter mask folders automatically when they
-   are present. **Use Whole Image** clears the selected folders' ROI choice.
+   are present. With **Auto** in Step 5, **Use Whole Image** clears the
+   selected folders' ROI choice. With **Use ROI**, every queued folder needs
+   a mask folder. With **Use whole image**, the setting applies to the
+   entire batch and masks are ignored.
 3. Click **Run Batch**. CellMatchR segments and analyzes each full folder in
    queue order. Check the status column and batch log for progress. An error
    in one folder appears in the log and the batch continues with the next

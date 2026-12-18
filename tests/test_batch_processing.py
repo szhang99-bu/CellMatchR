@@ -106,6 +106,28 @@ class BatchProcessingTests(unittest.TestCase):
         self.assertEqual(self.config_path.read_bytes(), snapshot)
         self.assertEqual(json.loads((batch / "batch_report.json").read_text(encoding="utf-8")), rows)
 
+    def test_region_choice_applies_to_every_batch_folder(self):
+        folder = self._target("first")
+        masks = self.root / "masks"
+        masks.mkdir()
+        (masks / "image.tif").touch()
+        jobs = []
+
+        def stage(command, _environment):
+            if Path(command[1]).name == "analysis.py":
+                cfg = json.loads(Path(command[command.index("--config") + 1]).read_text())
+                jobs.append((cfg["ana_region_mode"], cfg["ana_roi_mask_folder"]))
+                self._make_analysis_outputs(cfg)
+            return 0
+
+        for mode, path, outcome in (("roi", None, "failed"), ("roi", masks, "complete"),
+                                    ("whole", masks, "complete")):
+            rows = run_batch(dict(self.config, ana_region_mode=mode), [(folder, path)],
+                             create_batch_folder(self.root / "results"), run_stage=stage,
+                             stopped=lambda: False, on_update=lambda *args: None, log=lambda line: None)
+            self.assertEqual(rows[0]["status"], outcome)
+        self.assertEqual(jobs, [("roi", str(masks)), ("whole", "")])
+
     def test_cancelling_does_not_start_another_stage_or_folder(self):
         folders = [self._target("first"), self._target("second")]
         cancelled = False

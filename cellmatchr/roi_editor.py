@@ -69,6 +69,17 @@ def _display_scale(h: int, w: int) -> int:
     return 1 if max(h, w) <= DISPLAY_MAX else 2
 
 
+def _grid_segments(height: int, width: int, divisions: int) -> np.ndarray:
+    """Interior grid lines in native image coordinates, in Vispy's x,y order."""
+    fractions = np.arange(1, divisions, dtype=np.float32) / divisions
+    lines = np.empty((2, len(fractions), 2, 2), dtype=np.float32)
+    lines[0, :, :, 0] = fractions[:, None] * width
+    lines[0, :, :, 1] = (0, height)
+    lines[1, :, :, 0] = (0, width)
+    lines[1, :, :, 1] = fractions[:, None] * height
+    return lines.reshape(-1, 2) - 0.5  # Pixel centres are at integer coordinates.
+
+
 def _downsample(arr: np.ndarray, s: int) -> np.ndarray:
     """Stride-based downsample (nearest-neighbour, no blending — safe for labels)."""
     if s == 1:
@@ -453,6 +464,8 @@ class RoiEditorApp:
         self._autofill_box = None
         self._erase_btn = None
         self._sidecar_controls = None
+        self._grid_lines = None
+        self._grid_box = None
 
     # ── Entry point ──────────────────────────────────────────────────────────
 
@@ -463,6 +476,7 @@ class RoiEditorApp:
         print("[roi_editor] Creating napari viewer...")
         self.viewer = napari.Viewer(title=title)
         self.viewer.bind_key("H", self._toggle_prediction_visibility)
+        self.viewer.bind_key("T", self._toggle_correction_tool)
         print("[roi_editor] Loading first sample...")
         self._load_sample(self.idx)
         print("[roi_editor] Building dock panel...")
@@ -472,7 +486,7 @@ class RoiEditorApp:
         self._setup_canvas_pan()
         try:
             self._sidecar_controls = install_sidecar_controls(
-                self.viewer, self._toggle_sidecar_tool
+                self.viewer, self._toggle_correction_tool
             )
         except (ImportError, AttributeError, TypeError, RuntimeError) as exc:
             print(f"[roi_editor] Sidecar controls unavailable: {exc}")
@@ -524,7 +538,7 @@ class RoiEditorApp:
 
     def _build_dock(self):
         from qtpy.QtWidgets import (
-            QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFrame, QCheckBox,
+            QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFrame, QCheckBox, QSpinBox,
         )
         from qtpy.QtCore import Qt
         from qtpy.QtGui import QFont
@@ -559,7 +573,7 @@ class RoiEditorApp:
         lay.addWidget(title)
 
         # Keep the two correction modes visible at the top of the right dock.
-        tool_lbl = QLabel("Choose a correction tool:")
+        tool_lbl = QLabel("Press T to switch between Add and Remove")
         tool_lbl.setStyleSheet("font-size:11px; font-weight:bold;")
         lay.addWidget(tool_lbl)
 
@@ -606,28 +620,36 @@ class RoiEditorApp:
         tool_hint.setStyleSheet("font-size:10px; color:#aaaaaa;")
         lay.addWidget(tool_hint)
 
+        grid_row = QHBoxLayout()
+        self._grid_box = QCheckBox("Show dotted grid")
+        self._grid_size = QSpinBox()
+        self._grid_size.setRange(2, 100)
+        self._grid_size.setValue(5)
+        self._grid_size.setKeyboardTracking(False)
+        self._grid_size.setToolTip("Number of rows and columns across the full image")
+        self._grid_size.setAccessibleName("Grid rows and columns")
+        self._grid_label = QLabel("× 5")
+        grid_row.addWidget(self._grid_box)
+        grid_row.addStretch()
+        grid_row.addWidget(self._grid_size)
+        grid_row.addWidget(self._grid_label)
+        lay.addLayout(grid_row)
+        self._grid_box.toggled.connect(self._update_grid)
+        self._grid_size.valueChanged.connect(self._update_grid)
+
         lay.addWidget(self._hr())
 
         # ── Instructions ──
         sidecar_hint = (
-            " On iPad Sidecar: Pencil draws, one finger pans, two fingers "
-            "pinch to zoom, and Pencil double-tap switches Add/Erase."
+            "<br>iPad · Draw with Pencil, double-tap to switch tools. "
+            "Pan with one finger or pinch to zoom."
             if sys.platform == "darwin" else ""
         )
         instr = QLabel(
-            "<b>How to add missed cells:</b><br><br>"
-            "1. Click <b>ADD MISSED CELLS</b> in this panel<br>"
-            "2. Press <b>P</b> for the brush<br>"
-            "3. <b>Left-click</b> to paint missed cells<br>"
-            "   • Same colour + not touching → separate ROIs ✓<br>"
-            "   • <b>Touching cells → use different colours</b><br>"
-            f"4. <b>{self.PAN_HINT}</b><br>"
-            "5. To remove a saved ROI, click <b>REMOVE SAVED OBJECTS</b> "
-            "and paint any part of it<br>"
-            "6. Press <b>Ctrl+Z</b> to undo a brush stroke before saving<br>"
-            "7. Press Save when done<br><br>"
-            "Press <b>H</b> to hide or show the predicted ROIs.<br>"
-            f"<i>[ and ] keys adjust brush size.{sidecar_hint}</i>"
+            "<b>P</b> · Left-drag to paint. Use different colours for touching cells.<br>"
+            f"{self.PAN_HINT}<br>"
+            "<b>H</b> · Toggle predictions &nbsp; <b>[ ]</b> · Resize brush<br>"
+            f"<b>Ctrl+Z</b> · Undo before saving.<i>{sidecar_hint}</i>"
         )
         instr.setWordWrap(True)
         instr.setTextFormat(Qt.RichText)
@@ -871,9 +893,48 @@ class RoiEditorApp:
         if region is not None:
             self._region_lyr = self.viewer.add_image(overlay, name="Drawn slide region", rgb=True, scale=(self._scale,)*2)
             self.viewer.layers.selection.active = self._add_lyr
+        self._update_grid()
         self.viewer.reset_view()
 
     # ── Button callbacks ─────────────────────────────────────────────────────
+
+    def _update_grid(self, *_):
+        if self._grid_box is None:
+            return
+        divisions = self._grid_size.value()
+        self._grid_label.setText(f"× {divisions}")
+        if not self._grid_box.isChecked():
+            if self._grid_lines is not None:
+                self._grid_lines.visible = False
+            return
+        # Draw in the image scene so pan and zoom follow the tissue. This adds
+        # no image-sized buffer, selectable layer, or pixels to the saved mask.
+        segments = _grid_segments(self._orig_h, self._orig_w, divisions)
+        axes = np.split(segments, 2)
+        if self._grid_lines is None:
+            from vispy.scene.visuals import Line
+            from vispy.visuals.filters import Filter
+            from vispy.scene import Node
+            canvas = self.viewer.window._qt_viewer.canvas
+            self._grid_lines = Node(parent=canvas.view.scene)
+            self._grid_lines.order = 10_000
+            # Space dots in screen pixels at every zoom, with just two vertices
+            # per grid line even when the source is a whole-slide image.
+            ratio = canvas.native.devicePixelRatioF()
+            for axis, points in zip(("y", "x"), axes):
+                lines = Line(pos=points, connect="segments", method="gl", width=1.5,
+                             color=(1.0, 0.82, 0.36, 0.86), parent=self._grid_lines)
+                lines.set_gl_state("translucent", depth_test=False)
+                lines.attach(Filter(fcode=f"""
+                    void dotted_grid() {{
+                        if (mod(gl_FragCoord.{axis} / {ratio:.3f}, 6.0) >= 2.0)
+                            discard;
+                    }}
+                """))
+        else:
+            for lines, points in zip(self._grid_lines.children, axes):
+                lines.set_data(pos=points)
+            self._grid_lines.visible = True
 
     def _toggle_prediction_visibility(self, _viewer=None) -> None:
         if self._mask_lyr is not None:
@@ -919,12 +980,10 @@ class RoiEditorApp:
         self._set_status("Touch a saved ROI to remove it. You can redraw in the freed area. "
                          "Ctrl+Z restores the last removal.")
 
-    def _toggle_sidecar_tool(self) -> None:
-        """Switch correction brushes only for a Sidecar Pencil double-tap."""
+    def _toggle_correction_tool(self, _viewer=None) -> None:
+        """Use the same two tools for T and a Sidecar Pencil double-tap."""
         if self._erase_lyr in self.viewer.layers.selection:
-            label = self._add_lyr.selected_label if self._add_lyr is not None else 1
-            self._set_brush_colour(label)
-            self._set_status("Pencil: Add missed cells")
+            self._select_add_brush()
         else:
             self._select_eraser()
 

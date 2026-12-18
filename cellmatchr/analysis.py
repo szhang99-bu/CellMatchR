@@ -48,9 +48,11 @@ MICROSAM_OUTPUT_ROOT = ""   # input: segmentation folder containing project sub-
 ANALYSIS_OUTPUT_ROOT  = ""   # output: where combined CSV/Excel are written
 
 # Optional ROI masks from the scanner converter or imported files.
-# Leave empty ("") to skip ROI analysis entirely.
+# The whole-image setting also bypasses regions saved by the converter.
 ROI_MASK_FOLDER = ""
 ROI_MASK_CHOICES = {}
+REGION_MODE = "auto"
+REGION_MODES = {"auto": "Auto", "roi": "Use ROI", "whole": "Use whole image"}
 
 # Channel indices (0-based), matching segmentation output
 COI_CHANNEL = 1   # Cell of Interest channel
@@ -1150,6 +1152,12 @@ def _drawn_analysis_region(project_folder, name, shape, primary):
                     return known, mask, alignment
     else:
         saved = slide_roi_for_sample(name, run=MICROSAM_OUTPUT_ROOT)
+        if not saved and is_drawn_slide_crop(name) and ROI_MASK_FOLDER:
+            # Large batches can point directly to an external converter folder.
+            candidate = find_roi_mask_for_project(name, ROI_MASK_FOLDER)
+            if (candidate and os.path.basename(os.path.dirname(candidate)) == "DONOTDELETE-MASK_FOR_VSI"
+                    and candidate.lower().endswith(("_mask_overview.tif", "_mask_overview.tiff"))):
+                saved = candidate
         if saved:
             mask, alignment = slide_crop_mask(saved, shape)
             if not mask.any():
@@ -1159,6 +1167,59 @@ def _drawn_analysis_region(project_folder, name, shape, primary):
     if requires_roi:
         raise ValueError("Drawn slide ROI missing or ambiguous. Restore the converter ROI mask for this crop.")
     return None, None, ""
+
+
+def _measurement_regions(project_folder, name, shape, primary_input, summary):
+    """Resolve the hard pixel boundary and optional additional statistics mask."""
+    summary["analysis_region"] = "whole image"
+    if REGION_MODE == "whole":
+        summary["roi_cell_counting_rule"] = ""
+        return None, None
+    drawn_path, boundary, alignment = _drawn_analysis_region(project_folder, name, shape, primary_input)
+    if boundary is not None:
+        summary.update(analysis_region="drawn slide ROI", drawn_roi_alignment=alignment,
+                       roi_mask_file=os.path.basename(drawn_path))
+    mask_path = (find_roi_mask_for_project(name, ROI_MASK_FOLDER) if primary_input
+                 else imported_tissue_mask(project_folder))
+    tissue_mask = None
+    if mask_path and (not drawn_path or os.path.realpath(mask_path) != os.path.realpath(drawn_path)):
+        choice = ROI_MASK_CHOICES.get(name) if primary_input else None
+        try:
+            alignment = None
+            if isinstance(choice, dict):
+                # Use the same original channel the preview was approved against.
+                channels, raw = image_channels(project_folder)
+                common = channels & raw
+                if common:
+                    ch = COI_CHANNEL if COI_CHANNEL in common else min(common)
+                    reference = find_one_file(project_folder, SPLIT_TIFF_PATTERN.format(ch=ch))
+                    alignment = saved_roi_alignment(choice, mask_path, reference, shape)
+                if alignment is None:
+                    raise ValueError("The mask or image has changed since alignment review. Review it in Step 5.")
+            tissue_mask, mask_info = load_roi_mask_from_file(mask_path, shape, alignment=alignment)
+            summary.update(tissue_mask_file=os.path.basename(mask_path), **mask_info)
+            if boundary is None:
+                summary["roi_mask_file"] = os.path.basename(mask_path)
+        except (OSError, ValueError, ImportError, IndexError) as error:
+            if REGION_MODE == "roi":
+                raise ValueError(f"Use ROI requires a valid tissue mask. {error}") from error
+            print(f"  [WARNING] ROI mask for {name}: {error}. Using the available image area.")
+    if REGION_MODE == "roi":
+        if tissue_mask is not None:
+            if boundary is None:
+                boundary = tissue_mask
+                summary["analysis_region"] = "tissue ROI"
+            else:
+                boundary = boundary & tissue_mask
+                summary["analysis_region"] = "drawn slide ROI intersected with tissue ROI"
+            tissue_mask = None
+        if boundary is None or not boundary.any():
+            raise ValueError("Use ROI requires a matching, nonempty region. Check the ROI masks in Step 5.")
+        summary["roi_cell_counting_rule"] = "clip to ROI pixels"
+    region = boundary if boundary is not None else tissue_mask
+    if region is not None:
+        summary["roi_area_pixels"] = int(region.sum())
+    return boundary, tissue_mask
 
 
 def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(), primary_input=True,
@@ -1183,36 +1244,14 @@ def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(
             len(review["artifact_labels"]) if review and status in ("partial_applied", "complete") else 0)
 
     shape = next(iter(predictions.values())).shape
-    drawn_path, drawn_mask, alignment = _drawn_analysis_region(project_folder, name, shape, primary_input)
-    if drawn_mask is not None:
+    boundary, tissue_mask = _measurement_regions(project_folder, name, shape, primary_input, summary)
+    if boundary is not None:
         for channel, labels in predictions.items():
             if labels.shape != shape:
-                raise ValueError("Predicted channels do not share the drawn crop dimensions.")
-            predictions[channel] = np.where(drawn_mask, labels, 0)
-        summary.update(analysis_region="drawn slide ROI", drawn_roi_alignment=alignment,
-                       roi_mask_file=os.path.basename(drawn_path), roi_area_pixels=int(drawn_mask.sum()))
-        print(f"  Analysis restricted to the drawn slide ROI ({alignment}).")
-    else:
-        summary["analysis_region"] = "whole image"
-
-    mask_path = (find_roi_mask_for_project(name, ROI_MASK_FOLDER) if primary_input
-                 else imported_tissue_mask(project_folder))
-    tissue_mask = None
-    if mask_path and (not drawn_path or os.path.realpath(mask_path) != os.path.realpath(drawn_path)):
-        choice = ROI_MASK_CHOICES.get(name) if primary_input else None
-        reference = find_one_file(project_folder, SPLIT_TIFF_PATTERN.format(ch=min(predictions)),
-                                  required=False)
-        alignment = saved_roi_alignment(choice, mask_path, reference, shape) if reference else None
-        try:
-            if isinstance(choice, dict) and alignment is None:
-                raise ValueError("The mask or image has changed since alignment review. Review it in Step 5.")
-            tissue_mask, mask_info = load_roi_mask_from_file(mask_path, shape, alignment=alignment)
-            summary.update(tissue_mask_file=os.path.basename(mask_path), **mask_info)
-            if drawn_mask is None:
-                summary.update(roi_mask_file=os.path.basename(mask_path), roi_area_pixels=int(tissue_mask.sum()))
-        except (OSError, ValueError, ImportError, IndexError) as error:
-            print(f"  [WARNING] ROI mask for {name}: {error}. Using the available image area.")
-    region = drawn_mask if drawn_mask is not None else tissue_mask
+                raise ValueError("Predicted channels do not share the ROI dimensions.")
+            predictions[channel] = np.where(boundary, labels, 0)
+        print(f"  Analysis restricted to the {summary['analysis_region']}.")
+    region = boundary if boundary is not None else tissue_mask
     if region is not None:
         tifffile.imwrite(filesystem_path(f"{prefix}_roi_mask_resized.tif"),
                          region.astype(np.uint8) * 255)
@@ -1233,7 +1272,7 @@ def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(
                 raw_channel = channel
             intensity = raw if channel is not None else None
             table = measure_regions(labels, intensity, tissue_mask, ROI_CELL_RULE, spec)
-            if drawn_mask is not None and tissue_mask is None:
+            if boundary is not None and tissue_mask is None:
                 table["inside_roi"] = True
             tables.append(table)
             summary[f"{spec.key}_count"] = len(table)
@@ -1241,7 +1280,7 @@ def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(
             if tissue_mask is not None:
                 inside = table.loc[table["inside_roi"].eq(True)]
                 summary[f"{spec.key}_in_roi_count"] = len(inside)
-            elif drawn_mask is not None:
+            elif boundary is not None:
                 inside = table
                 summary[f"{spec.key}_in_roi_count"] = len(table)
             for metric in spec.metrics:
@@ -1279,7 +1318,9 @@ def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(
             return read_tiff(path) if path is not None else None
 
         try:
-            image, legend, channels = composite_preview(predictions, original, read_original, matches, drawn_mask)
+            label = summary["analysis_region"]
+            image, legend, channels = composite_preview(predictions, original, read_original, matches,
+                                                       boundary, region_label=label[0].upper() + label[1:])
             report_preview.update(image=image, legend=legend, channels=channels)
         except (OSError, ValueError) as exc:
             print(f"  [WARNING] First-image composite unavailable: {exc}")
@@ -1341,6 +1382,7 @@ def _write_run_report(out_dir, total, analyzed, skipped, failures,
         "status": "complete_with_warnings"
                   if skipped or failures or output_error else "complete",
         "segmentation_input": os.path.abspath(MICROSAM_OUTPUT_ROOT),
+        "region_mode": REGION_MODE,
         "segmentation_run": os.path.basename(os.path.normpath(MICROSAM_OUTPUT_ROOT)),
         "total_samples": total,
         "analyzed": analyzed,
@@ -1581,6 +1623,7 @@ def main(*, use_saved_reviews=False, measurement_output=False, legacy_output=Fal
                 "Images found": len(project_folders), "Analyzed": analyzed,
                 "Partially analyzed": partial, "Excluded by review filter": excluded,
                 "Skipped for missing channels": len(skipped), "Errors": len(failures),
+                "Analysis region": REGION_MODES[REGION_MODE],
             }, iou=iou)
             print(f"  Report: {os.path.join(out_dir, 'analysis_report.html')}")
         print(f"\nExcel summary: {excel_path}")
@@ -1616,7 +1659,7 @@ def _apply_config(config_path: str) -> None:
     global MICROSAM_OUTPUT_ROOT, ANALYSIS_OUTPUT_ROOT, ROI_MASK_FOLDER, ROI_MASK_CHOICES
     global COI_CHANNEL, PM_CHANNEL, IOU_THRESHOLD, COLOCALIZE
     global ROI_CELL_RULE, ANALYSIS_SUBFOLDER_NAME, SAVE_QC_PNG, MEASUREMENT_PLAN, MEASUREMENT_OUTPUT_DEFAULT
-    global ANALYSIS_PROJECT, IMPORTED_INPUTS, REVIEWED_ONLY, IOU_REPORT
+    global ANALYSIS_PROJECT, IMPORTED_INPUTS, REVIEWED_ONLY, IOU_REPORT, REGION_MODE
 
     with open(filesystem_path(config_path)) as f:
         cfg = json.load(f)
@@ -1625,6 +1668,11 @@ def _apply_config(config_path: str) -> None:
     ANALYSIS_PROJECT = str(cfg.get("project_output_folder") or "")
     IMPORTED_INPUTS = cfg.get("ana_imports") or []
     REVIEWED_ONLY = bool(cfg.get("ana_reviewed_only"))
+    REGION_MODE = cfg.get("ana_region_mode", "auto")
+    if REGION_MODE not in REGION_MODES:
+        raise ValueError("Choose Auto, Use ROI or Use whole image in Step 5.")
+    if REGION_MODE == "roi":
+        MEASUREMENT_OUTPUT_DEFAULT = True
     IOU_REPORT = cfg.get("ana_iou_report")
 
     # MICROSAM_OUTPUT_ROOT = segmentation folder (project sub-dirs live here)
@@ -1643,7 +1691,7 @@ def _apply_config(config_path: str) -> None:
             MICROSAM_OUTPUT_ROOT = fallback
 
     roi_folder = cfg.get("ana_roi_mask_folder", "").strip()
-    ROI_MASK_FOLDER = roi_folder  # may be empty — that's OK, ROI analysis will be skipped
+    ROI_MASK_FOLDER = "" if REGION_MODE == "whole" else roi_folder
 
     ROI_MASK_CHOICES = {}
     saved = cfg.get("ana_roi_mask_choices")

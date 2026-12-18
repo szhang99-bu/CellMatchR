@@ -98,6 +98,7 @@ DEFAULT_CONFIG: dict = {
     "ana_measurement_output": False,   # true for the ROI measurement workflow
     "ana_imports": [],
     "ana_reviewed_only": False,
+    "ana_region_mode": "auto",  # auto, roi (clip all measurements), whole
     "ana_iou_report": None,
     "ana_coloc_enabled": True,
     "ana_red_channel": "1",

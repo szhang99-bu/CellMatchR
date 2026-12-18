@@ -73,8 +73,8 @@ class AnalysisMaskDialog(tk.Toplevel):
 
         ttk.Label(existing, text="Use this tab to pair optional tissue or anatomical outlines with an "
                                  "existing CellMatchR segmentation run. Individual predicted objects "
-                                 "remain the measurement regions. The tissue ROI determines which "
-                                 "objects are also included in the within-tissue statistics.",
+                                 "remain the measurement regions. In Auto, the tissue ROI determines "
+                                 "which objects also contribute to within-tissue statistics.",
                   wraplength=720).pack(anchor="w")
         row = ttk.Frame(existing)
         row.pack(fill="x", pady=12)
@@ -93,13 +93,13 @@ class AnalysisMaskDialog(tk.Toplevel):
     def add_rule(self, parent):
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=(8, 3))
-        ttk.Label(row, text="Tissue ROI inclusion rule").pack(side="left", padx=(0, 8))
+        ttk.Label(row, text="Tissue ROI inclusion rule (Auto)").pack(side="left", padx=(0, 8))
         ttk.Combobox(row, state="readonly", width=39, textvariable=self.rule,
                      values=("Object center is inside the tissue region",
                              "Object touches the tissue region")).pack(side="left")
         ttk.Label(parent, text="Center (centroid) uses the geometric center. Touching counts an object "
-                              "if any of its pixels fall inside the tissue outline. Whole-image statistics "
-                              "are retained.", wraplength=720).pack(anchor="w")
+                              "if any of its pixels fall inside the tissue outline. Use ROI in Step 5 "
+                              "clips measurements to the outline regardless of this rule.", wraplength=720).pack(anchor="w")
 
     def rule_value(self):
         return "any_pixel" if "touches" in self.rule.get() else "centroid"

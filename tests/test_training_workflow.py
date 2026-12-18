@@ -17,8 +17,8 @@ from cellmatchr.retraining import (collect_source_examples, plan_examples,
                                   microsam_architecture, select_training_labels, training_roi_mask,
                                   train_model)
 from cellmatchr.roi_editor import _preserve_prediction_baseline
-from cellmatchr.training_gallery import (composite_preview, project_preview_settings,
-                                       unavailable_gallery_samples)
+from cellmatchr.training_gallery import (composite_preview, page_previews, project_preview_settings,
+                                        read_library, scan_library, unavailable_gallery_samples)
 from cellmatchr.slide_roi_preview import slide_roi_for_sample
 from cellmatchr.training_report import (build_report, object_scores, save_history)
 from cellmatchr.validation_state import save_edited_mask
@@ -335,6 +335,57 @@ class TrainingWorkflowTests(unittest.TestCase):
                                               "raw_percentile", (768, 768), (0, 0), "cellpose")
             self.assertEqual(tifffile.imread(image).shape, (y1-y0, x1-x0))
             self.assertEqual(tifffile.imread(labels).shape, (y1-y0, x1-x0))
+
+    def test_unreviewed_gallery_does_not_load_full_masks(self):
+        project, run = self.project("unreviewed")
+        self.sample(run, "wait", complete=False)
+        sources = [{"project": str(project), "seg_run": run.name, "channel": 1}]
+        with patch("cellmatchr.retraining.read_tiff", side_effect=AssertionError("full TIFF read")):
+            ready, unavailable, _, pending = scan_library(sources, True)
+        self.assertFalse(ready)
+        self.assertEqual(len(pending), 1)
+        self.assertFalse(unavailable[0]["verified"])
+        (_, preview, error), = page_previews(unavailable, {}, lambda: False)
+        self.assertFalse(error)
+        self.assertEqual(preview.mode, "L")
+        self.assertGreater(np.ptp(np.asarray(preview)), 0)
+        with patch("subprocess.Popen") as launch:
+            stream = read_library(sources, True, lambda: True)
+            next(stream)
+            self.assertEqual(list(stream), [])
+            launch.assert_not_called()
+
+    def test_gallery_streams_reviewed_outlines_and_keeps_bulk_corrections(self):
+        project, run = self.project("example")
+        self.sample(run, "reviewed")
+        self.corrected_without_cell_review(run, "corrected")
+        sources = [{"project": str(project), "seg_run": run.name, "channel": 1}]
+        stream = read_library(sources, True, lambda: False)
+        stage, listing = next(stream)
+        self.assertEqual(stage, "listing")
+        self.assertEqual(len(listing), 2)
+        stage, (ready, unavailable, _, _) = next(stream)
+        self.assertEqual(stage, "checked")
+        self.assertEqual(len(ready), 2)
+        self.assertFalse(unavailable)
+        self.assertEqual(list(stream), [])
+        corrected, reviewed = ready
+        self.assertFalse(corrected["verified"])
+        self.assertTrue(corrected["can_reserve_patch"])
+        self.assertTrue(reviewed["verified"])
+        self.assertEqual(reviewed["label_counts"], {"YES": 1, "NO": 1})
+        self.assertNotIn("accepted_ids", reviewed)
+        self.assertEqual(list(page_previews(ready, {}, lambda: True)), [])
+        previews = list(page_previews(ready, {}, lambda: False))
+        self.assertEqual(previews[0][1].mode, "L")
+        _, image, error = previews[1]
+        self.assertFalse(error)
+        # The original signal itself can be green. Compare with an unmarked composite.
+        plain = composite_preview(reviewed["folder"])
+        overlay = np.any(np.asarray(image) != np.asarray(plain), axis=-1)
+        self.assertTrue(overlay[24:46, 24:46].any())
+        self.assertFalse(overlay[110:127, 110:127].any())  # ARTIFACT
+        self.assertTrue(overlay[189:218, 189:218].any())  # NO is a real object
 
     def test_gallery_shows_unreviewed_sample_and_its_slide_roi(self):
         project, run = self.project("current")

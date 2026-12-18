@@ -53,7 +53,8 @@ def relative_output_link(path, parent):
     return Path(os.path.relpath(Path(path).resolve(), Path(parent).resolve())).as_posix()
 
 
-def composite_preview(predictions, original_channels, read_original, matches, drawn_mask=None):
+def composite_preview(predictions, original_channels, read_original, matches, drawn_mask=None,
+                      *, region_label="Drawn slide ROI"):
     """Composite every source channel and trace the analyzed masks."""
     shape = next(iter(predictions.values())).shape
     stride = max(1, (max(shape) + PREVIEW_MAX_SIDE - 1) // PREVIEW_MAX_SIDE)
@@ -103,7 +104,7 @@ def composite_preview(predictions, original_channels, read_original, matches, dr
 
     if drawn_mask is not None:
         crop = drawn_mask[::stride, ::stride]
-        mark(crop, (235, 240, 248), "Drawn slide ROI")
+        mark(crop, (235, 240, 248), region_label)
 
     rgb = np.uint8(rgb * 255)
     counts = np.sum([boundary for boundary, _ in outlines], axis=0)

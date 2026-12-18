@@ -12,10 +12,17 @@ import tifffile
 from napari.layers import Labels
 
 from cellmatchr.native_brush import NativeBrushLabels, left_draw
-from cellmatchr.roi_editor import RoiEditorApp, _display_scale, _merge_additions
+from cellmatchr.roi_editor import RoiEditorApp, _display_scale, _grid_segments, _merge_additions
 
 
 class NativeBrushTests(unittest.TestCase):
+    def test_grid_divides_native_pixel_edges_even_on_large_rectangular_images(self):
+        points = _grid_segments(4201, 907, 5)
+        self.assertEqual(points.shape, (16, 2))
+        np.testing.assert_allclose(points[:2], [[180.9, -.5], [180.9, 4200.5]], atol=.001)
+        np.testing.assert_allclose(points[-2:], [[-.5, 3360.3], [906.5, 3360.3]], atol=.001)
+        self.assertEqual(_grid_segments(80000, 120000, 100).shape, (396, 2))
+
     def test_review_pan_consumes_right_and_shift_left_gestures_only(self):
         from qtpy.QtCore import QEvent, QObject, QPointF, Qt
         from qtpy.QtGui import QMouseEvent

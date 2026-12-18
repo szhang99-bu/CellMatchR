@@ -581,7 +581,8 @@ class _ExistingSegmentationChoiceDialog(tk.Toplevel):
 
 
 class _ROIMaskChoiceDialog(tk.Toplevel):
-    def __init__(self, parent, sample, candidates, *, image_path, target_shape, previous=None):
+    def __init__(self, parent, sample, candidates, *, image_path, target_shape, previous=None,
+                 require_roi=False):
         super().__init__(parent)
         self.result = None
         self.title("Review ROI mask alignment")
@@ -675,7 +676,8 @@ class _ROIMaskChoiceDialog(tk.Toplevel):
         approve = ttk.Button(buttons, text="Use this alignment",
                              command=lambda: finish(accepted_choice))
         approve.pack(side="right")
-        ttk.Button(buttons, text="Use whole image", command=lambda: finish("")).pack(side="right", padx=6)
+        if not require_roi:
+            ttk.Button(buttons, text="Use whole image", command=lambda: finish("")).pack(side="right", padx=6)
         ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
         selection.bind("<<ComboboxSelected>>", load_candidate)
         self.bind("<Escape>", lambda _event: self.destroy())
@@ -1707,6 +1709,9 @@ class CellMatchrLauncher:
         from .analysis import PRED_TIFF_PATTERN, SPLIT_TIFF_PATTERN, find_one_file, get_project_folders
 
         config = self.config if config is None else config
+        mode = config.get("ana_region_mode", "auto")
+        if mode == "whole" and not review:
+            return True
         folder = str(config.get("ana_roi_mask_folder") or "").strip()
         if not folder:
             if review:
@@ -1731,7 +1736,7 @@ class CellMatchrLauncher:
         for sample_folder in samples:
             sample = os.path.basename(sample_folder)
             saved_choice = previous.get(sample)
-            if saved_choice == "" and not review:
+            if saved_choice == "" and not review and mode != "roi":
                 choices[sample] = saved_choice
                 continue
             automatic, candidates = roi_match_candidates(sample, masks)
@@ -1742,8 +1747,13 @@ class CellMatchrLauncher:
                 if saved_choice == "":
                     choices[sample] = saved_choice
                 continue
-            image_path = find_one_file(sample_folder, SPLIT_TIFF_PATTERN.format(ch=channel), required=False)
-            label_path = find_one_file(sample_folder, PRED_TIFF_PATTERN.format(ch=channel), required=False)
+            predicted, raw = image_channels(sample_folder)
+            common = predicted & raw
+            if not common:
+                continue
+            reference_ch = channel if channel in common else min(common)
+            image_path = find_one_file(sample_folder, SPLIT_TIFF_PATTERN.format(ch=reference_ch), required=False)
+            label_path = find_one_file(sample_folder, PRED_TIFF_PATTERN.format(ch=reference_ch), required=False)
             if not image_path or not label_path:
                 continue
             try:
@@ -1755,7 +1765,7 @@ class CellMatchrLauncher:
                 continue
             named = next((path for path in candidates if os.path.basename(path) == saved_choice), None)
             selected = automatic or named
-            if not review and not replacement and selected:
+            if not review and not replacement and selected and saved_choice != "":
                 try:
                     mask_shape = roi_mask_shape(selected)
                     if mask_shape is None or mask_shape == shape:
@@ -1767,7 +1777,7 @@ class CellMatchrLauncher:
             candidate = replacement or selected
             dialog = _ROIMaskChoiceDialog(
                 self.root, sample, candidates, image_path=image_path, target_shape=shape,
-                previous=os.path.basename(candidate) if candidate else None)
+                previous=os.path.basename(candidate) if candidate else None, require_roi=mode == "roi")
             opened = True
             if dialog.result is None:
                 return False
@@ -1781,6 +1791,9 @@ class CellMatchrLauncher:
     def _pair_roi_masks_with_run(self, segmentation_run: str,
                                  confirm_unknown: bool = False) -> bool:
         """Choose ROI masks from the analyzed run, never a different input."""
+        mode = self.config.get("ana_region_mode", "auto")
+        if mode == "whole":
+            return True
         kind, converter_run = self._segmentation_source(segmentation_run)
         current = str(self.config.get("ana_roi_mask_folder") or "").strip()
         is_auto = bool(current and os.path.normpath(current)
@@ -1812,6 +1825,11 @@ class CellMatchrLauncher:
                 if choice is False:
                     current = ""
                 elif not _has_analysis_roi_masks(current):
+                    if mode == "roi":
+                        messagebox.showerror("ROI masks are missing",
+                                             f"Choose a folder with ROI masks in Step 5. No masks found in {current}",
+                                             parent=self.root)
+                        return False
                     if not messagebox.askyesno(
                             "ROI masks are missing",
                             f"No .tif or .roi masks were found in the custom "
@@ -1825,7 +1843,7 @@ class CellMatchrLauncher:
                     self._set_roi_mask_folder("")
                     return True
             if not current or is_auto:
-                if confirm_unknown and not _has_converter_roi_masks(matched):
+                if confirm_unknown and mode != "roi" and not _has_converter_roi_masks(matched):
                     if not messagebox.askyesno(
                             "ROI masks are missing",
                             f"The selected run '{segmentation_run}' came from "
@@ -1849,7 +1867,7 @@ class CellMatchrLauncher:
                     variants[0], "DONOTDELETE-MASK_FOR_VSI")
                 self._set_roi_mask_folder(current)
                 is_auto = True
-            elif confirm_unknown and variants:
+            elif confirm_unknown and variants and mode != "roi":
                 return messagebox.askyesno(
                     "No ROI masks selected",
                     f"The older run '{segmentation_run}' does not record "
@@ -1862,6 +1880,8 @@ class CellMatchrLauncher:
                 )
         if confirm_unknown and is_auto:
             if not _has_converter_roi_masks(current):
+                if mode == "roi":
+                    return True  # Missing ROIs are reported per image, without a whole-image fallback.
                 if not messagebox.askyesno(
                         "ROI masks are missing",
                         f"No ROI masks were found for the older run "
@@ -2416,7 +2436,8 @@ class CellMatchrLauncher:
                 for key in ("seg_step_run", "seg_new_run_name", "seg_draft_settings"):
                     project_config.pop(key, None)
                 project_config.update(ana_measurements=None, ana_measurement_output=True,
-                                      ana_imports=[], ana_reviewed_only=False, ana_iou_report=None)
+                                      ana_imports=[], ana_reviewed_only=False, ana_region_mode="auto",
+                                      ana_iou_report=None)
                 project_config["seg_dynamic_acceleration"] = False
             write_json_atomically(project_file, project_config)
             self._created_project_folder = folder
@@ -6061,6 +6082,32 @@ class CellMatchrLauncher:
                            selectcolor=CARD, font=FONT).pack(side="left", padx=(0, 16))
         tk.Label(input_card, text="Fully reviewed means individual object review is complete for every predicted channel.",
                  bg=CARD, fg=SECONDARY_FG, font=FONT, justify="left", wraplength=740).pack(anchor="w", pady=(4, 6))
+        region = tk.StringVar(value=self.config.get("ana_region_mode", "auto"))
+        region_text = {
+            "auto": "Use drawn slide regions when available. For other images, measure the whole image "
+                    "and report separate tissue ROI statistics when a mask is available.",
+            "roi": "Measure only pixels inside the drawn or imported ROI, including for IoU. "
+                   "If both are present, use their intersection. Images without a valid ROI are flagged and omitted.",
+            "whole": "Measure the entire saved image or slide crop. Ignore tissue and slide boundaries "
+                     "for this run. Saved masks stay unchanged.",
+        }
+        region_row = tk.Frame(input_card, bg=CARD)
+        region_row.pack(fill="x", pady=(4, 0))
+        tk.Label(region_row, text="Region for all images", bg=CARD, fg=FG, font=FONT_BOLD).pack(
+            side="left", padx=(0, 14))
+        region_hint = tk.Label(input_card, text=region_text[region.get()], bg=CARD, fg=SECONDARY_FG,
+                               font=FONT, justify="left", wraplength=740)
+        region_hint.pack(anchor="w", pady=(4, 6))
+
+        def set_region():
+            self.config.update(ana_region_mode=region.get(), ana_measurement_output=True)
+            region_hint.configure(text=region_text[region.get()])
+            update_run_button()
+
+        for label, value in (("Auto", "auto"), ("Use ROI", "roi"), ("Use whole image", "whole")):
+            tk.Radiobutton(region_row, text=label, variable=region, value=value, command=set_region,
+                           bg=CARD, fg=FG, activebackground=CARD, selectcolor=CARD,
+                           font=FONT).pack(side="left", padx=(0, 16))
         imports = tk.Frame(input_card, bg=CARD)
         imports.pack(fill="x", pady=(4, 0))
         ttk.Button(imports, text="Import another CellMatchR project…",
@@ -6653,6 +6700,7 @@ class CellMatchrLauncher:
             self._batch_project = project
             self._batch_targets.clear()
         targets = self._batch_targets
+        region_mode = self.config.get("ana_region_mode", "auto")
         output_base = (Path(project) / BATCH_FOLDER).resolve() if project else None
         settings_issue = batch_settings_issue(self.config)
 
@@ -6706,6 +6754,13 @@ class CellMatchrLauncher:
                      wraplength=600, justify="left").pack(anchor="w")
 
         folders_card = self._card(parent, "Image folders")
+        region_note = {
+            "auto": "Auto · Choose ROI masks or whole images per folder.",
+            "roi": "Use ROI · Set a mask folder for every row. Only pixels inside the ROI are measured.",
+            "whole": "Use whole image · All folders will ignore ROI boundaries.",
+        }
+        tk.Label(folders_card, text=f"{region_note[region_mode]} Change this in Step 5.",
+                 bg=CARD, fg=ACCENT, font=FONT_BOLD, wraplength=600, justify="left").pack(anchor="w")
         tk.Label(
             folders_card,
             text=("Add folders of exported slide TIFFs. Set ROI masks for each folder as needed."
@@ -6731,8 +6786,11 @@ class CellMatchrLauncher:
         def redraw():
             tree.delete(*tree.get_children())
             for folder, masks in targets.items():
+                missing = region_mode == "roi" and not masks
+                description = masks.name if masks and region_mode != "whole" else "Whole image"
                 tree.insert("", "end", iid=str(folder),
-                            values=(str(folder), masks.name if masks else "Whole image", "Ready"))
+                            values=(str(folder), "Required" if missing else description,
+                                    "Set ROI masks" if missing else "Ready"))
             sync_buttons()
 
         def add_folders(folders):
@@ -6858,9 +6916,11 @@ class CellMatchrLauncher:
             add_btn.config(state="disabled" if running else "normal")
             sub_btn.config(state="disabled" if running else "normal")
             remove_btn.config(state="normal" if selected and not running else "disabled")
-            whole_btn.config(state="normal" if selected and not running else "disabled")
-            mask_btn.config(state="normal" if selected == 1 and not running else "disabled")
-            run_button.config(state="normal" if targets and not running and not settings_issue else "disabled")
+            whole_btn.config(state="normal" if selected and not running and region_mode == "auto" else "disabled")
+            mask_btn.config(state="normal" if selected == 1 and not running and region_mode != "whole" else "disabled")
+            missing = region_mode == "roi" and not all(targets.values())
+            ready = targets and not running and not settings_issue and not missing
+            run_button.config(state="normal" if ready else "disabled")
             cancel_button.config(state="normal" if running else "disabled")
 
         def append_log(line):
@@ -7094,17 +7154,6 @@ class CellMatchrLauncher:
         tk.Button(library_row, text="Open Model Library",
                   command=open_model_library, bg=ACTIVE, fg=button_fg,
                   font=FONT, relief="flat", padx=8).pack(side="right")
-
-        def refresh_channels(*_):
-            from .retraining import available_channels
-            project = self.config.get("project_output_folder", "")
-            found = available_channels(os.path.join(project, run_var.get()))
-            values = [str(v) for v in found]
-            channel_box.configure(values=values)
-            if channel_var.get() not in values:
-                channel_var.set(values[0] if values else "")
-        run_var.trace_add("write", refresh_channels)
-        refresh_channels()
 
         advanced_card = tk.Frame(card, bg=CARD)
         advanced_grid = tk.Frame(advanced_card, bg=CARD)
@@ -7472,21 +7521,6 @@ class CellMatchrLauncher:
         backend_var.trace_add("write", refresh_starting_models)
         refresh_starting_models()
 
-        def refresh_preprocess(*_):
-            from .retraining import PREPROCESS_MODES
-
-            path = os.path.join(self.config.get("project_output_folder", ""),
-                                run_var.get(), "_run_progress.json")
-            try:
-                with open(path) as source:
-                    identity = json.load(source).get("run_identity", {})
-                if identity.get("preprocess") in PREPROCESS_MODES:
-                    preprocess_var.set(identity["preprocess"])
-            except (OSError, ValueError, TypeError):
-                pass
-        run_var.trace_add("write", refresh_preprocess)
-        refresh_preprocess()
-
         tk.Checkbutton(card, text=("Select the new model for this project's next segmentation runs "
                                        "(available in every project)"),
                        variable=use_var, bg=CARD, fg=FG, selectcolor=BG,
@@ -7502,27 +7536,27 @@ class CellMatchrLauncher:
         imported_rows = []
         imported_frame = tk.Frame(sources_card, bg=CARD)
         imported_frame.pack(fill="x", pady=(6, 2))
+        from .training_gallery import PAGE_SIZE, GalleryJob, page_previews, read_library
+
+        channel_job = GalleryJob(sources_card)
+        library_job = GalleryJob(sources_card)
+        preview_job = GalleryJob(sources_card)
         gallery_state = {"examples": [], "sources": "", "generation": 0,
-                         "excluded": set(), "photos": [], "choosing": False,
-                         "unfinished": [], "unavailable": [], "holdout_markers": {},
-                         "loading": False}
+                         "excluded": set(), "photos": {}, "choosing": False,
+                         "unfinished": [], "items": [], "holdout_markers": {},
+                         "page": 0, "loading": False, "checking_channels": False}
         start_button_ref = [None]
 
         def source_specs():
-            from .retraining import available_channels
             result = []
             current = self.config.get("project_output_folder", "").strip()
             if current and run_var.get() and channel_var.get():
-                folder = os.path.join(current, run_var.get())
-                if int(channel_var.get()) in available_channels(folder):
-                    result.append({"project": current, "name":
-                                   self.config.get("project_name") or os.path.basename(current),
-                                   "seg_run": run_var.get(), "channel": int(channel_var.get())})
+                result.append({"project": current, "name":
+                               self.config.get("project_name") or os.path.basename(current),
+                               "seg_run": run_var.get(), "channel": int(channel_var.get())})
             for entry in imported_rows:
                 file = entry["file"].get().strip()
                 if file:
-                    if not os.path.isfile(file):
-                        raise ValueError(f"Project file not found: {file}")
                     if not entry["run"].get() or not entry["channel"].get():
                         raise ValueError(f"Choose a run and channel for {file}")
                     result.append({"project": os.path.dirname(os.path.abspath(file)),
@@ -7570,6 +7604,8 @@ class CellMatchrLauncher:
                                    values[0] if values else "")
                 refresh_gallery()
 
+            import_job = GalleryJob(row_frame)
+
             def browse_project():
                 from .retraining import project_runs
                 file = filedialog.askopenfilename(
@@ -7578,23 +7614,32 @@ class CellMatchrLauncher:
                                ("JSON files", "*.json")])
                 if not file:
                     return
-                try:
-                    runs = project_runs(file)
-                    if not runs:
-                        raise ValueError("No segmentation run with predicted channels was found")
-                except (OSError, ValueError, KeyError, TypeError) as exc:
-                    messagebox.showerror("Cannot add project", str(exc), parent=self.root)
-                    return
-                entry["runs"] = runs
-                file_var.set(file)
-                run_box.configure(values=[item["name"] for item in runs])
-                preferred = run_var.get()
-                run_choice.set(preferred if preferred in [item["name"] for item in runs]
-                               else runs[-1]["name"])
-                run_changed()
+                browse.config(state="disabled", text="Checking project…")
+                entry["checking"] = True
+                update_start_state()
 
-            tk.Button(path_row, text="Browse project file…", command=browse_project,
-                      bg=ACTIVE, fg=button_fg, font=FONT, relief="flat").pack(side="left", padx=5)
+                def complete(runs, error=""):
+                    browse.config(state="normal", text="Browse project file…")
+                    entry["checking"] = False
+                    if not runs:
+                        update_start_state()
+                        messagebox.showerror("Cannot add project", error or
+                                             "No segmentation run with predicted channels was found",
+                                             parent=self.root)
+                        return
+                    entry["runs"] = runs
+                    file_var.set(file)
+                    names = [item["name"] for item in runs]
+                    run_box.configure(values=names)
+                    run_choice.set(run_var.get() if run_var.get() in names else names[-1])
+                    run_changed()
+
+                import_job.start(lambda _: [project_runs(file)], complete,
+                                 lambda error: complete([], error))
+
+            browse = tk.Button(path_row, text="Browse project file…", command=browse_project,
+                               bg=ACTIVE, fg=button_fg, font=FONT, relief="flat")
+            browse.pack(side="left", padx=5)
             def remove_project():
                 imported_rows.remove(entry)
                 row_frame.destroy()
@@ -7627,15 +7672,22 @@ class CellMatchrLauncher:
         label_vars = {}
 
         gallery_card = self._card(parent, "Images available for training")
-        tk.Label(gallery_card, text=("Uncheck images that should not be used. Previews combine "
-                                     "all saved channels without mask outlines. Counts show "
-                                     "original proposals, ARTIFACT/erased predictions, training cells, "
-                                     "and any completed cell-label counts."),
-                 bg=CARD, fg=MUTED, font=FONT, wraplength=740,
+        tk.Label(gallery_card, text=("Green outlines show reviewed cells, excluding artifacts. "
+                                     "A grey preview with ! means individual review is incomplete. "
+                                     "Saved mask corrections can still be used. Uncheck any image to exclude it."),
+                 bg=CARD, fg=SECONDARY_FG, font=FONT, wraplength=740,
                  justify="left").pack(anchor="w", pady=(0, 4))
         gallery_summary = tk.Label(gallery_card, text="",
-                                   bg=CARD, fg=MUTED, font=FONT, anchor="w")
+                                   bg=CARD, fg=FG, font=FONT, anchor="w")
         gallery_summary.pack(anchor="w", pady=(0, 4))
+        page_bar = tk.Frame(gallery_card, bg=CARD)
+        page_bar.pack(fill="x", pady=(0, 4))
+        previous_page = ttk.Button(page_bar, text="Previous page", command=lambda: turn_page(-1))
+        previous_page.pack(side="left")
+        page_label = tk.Label(page_bar, bg=CARD, fg=FG, font=FONT)
+        page_label.pack(side="left", padx=10)
+        next_page = ttk.Button(page_bar, text="Next page", command=lambda: turn_page(1))
+        next_page.pack(side="left")
         gallery_canvas = tk.Canvas(gallery_card, bg=CARD, height=390,
                                    highlightthickness=0)
         gallery_scroll = ttk.Scrollbar(gallery_card, orient="vertical",
@@ -7814,7 +7866,7 @@ class CellMatchrLauncher:
             selected = selected_cell_labels()
             return [item for item in gallery_state["examples"]
                     if item["key"] not in gallery_state["excluded"]
-                    and (not selected or selected.intersection(item["label_ids"]))]
+                    and (not selected or selected.intersection(item["label_counts"]))]
 
         def update_start_state(*_):
             included = matching_examples()
@@ -7824,7 +7876,8 @@ class CellMatchrLauncher:
                 item["key"] == key for item in included) else None
             for image_key, picture in gallery_state["holdout_markers"].items():
                 picture.itemconfigure("holdout_marker", state="normal" if image_key == reserved else "hidden")
-            ready = bool(gallery_state["sources"] and included and mode)
+            ready = bool(gallery_state["sources"] and included and mode
+                         and not any(entry.get("checking") for entry in imported_rows))
             if mode == "whole_image":
                 ready = ready and len(included) >= 2 and any(
                     item["key"] == key for item in included)
@@ -7833,10 +7886,8 @@ class CellMatchrLauncher:
                     valid_target = 1 <= int(patch_target_var.get()) <= 50
                 except ValueError:
                     valid_target = False
-                ready = (ready and valid_target and any(
-                    item.get("rejected_ids") or
-                    (item.get("erased_prediction_ids") and item.get("prediction_baseline"))
-                    for item in included))
+                has_patch = any(item["can_reserve_patch"] for item in included)
+                ready = ready and valid_target and has_patch
             if start_button_ref[0] is not None:
                 start_button_ref[0].config(state="normal" if ready else "disabled")
             if mode == "whole_image":
@@ -7850,10 +7901,7 @@ class CellMatchrLauncher:
             elif mode == "patch":
                 hint = ("Enter a target from 1 to 50." if not valid_target else
                         "No ARTIFACT or erased prediction with a saved original mask "
-                        "is available to locate a patch." if not any(
-                            item.get("rejected_ids") or
-                            (item.get("erased_prediction_ids") and
-                             item.get("prediction_baseline")) for item in included) else
+                        "is available to locate a patch." if not has_patch else
                         "An ARTIFACT or erased prediction anchors a random patch. "
                         "The report records its exact location and count.")
                 validation_hint.config(text=hint, fg=MUTED)
@@ -7873,8 +7921,8 @@ class CellMatchrLauncher:
                 child.destroy()
             counts = {}
             for item in gallery_state["examples"]:
-                for word, ids in item["label_ids"].items():
-                    counts[word] = counts.get(word, 0) + len(ids)
+                for word, count in item["label_counts"].items():
+                    counts[word] = counts.get(word, 0) + count
             if not counts:
                 tk.Label(label_choices_frame,
                          text="Label choices appear after completed individual cell reviews.",
@@ -7898,42 +7946,54 @@ class CellMatchrLauncher:
                 variable.set(False)
             render_gallery()
 
+        def turn_page(offset):
+            gallery_state["page"] += offset
+            gallery_canvas.yview_moveto(0)
+            render_gallery()
+
         def render_gallery():
+            preview_job.cancel()
             for child in gallery_grid.winfo_children():
                 child.destroy()
-            gallery_state["photos"] = []
             gallery_state["holdout_markers"].clear()
-            items = sorted(gallery_state["examples"] + gallery_state["unavailable"],
-                           key=lambda entry: (entry["project_name"], entry["seg_run"], entry["sample"]))
-            if not items:
+            items = gallery_state["items"]
+            pages = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE)
+            page = gallery_state["page"] = min(max(gallery_state["page"], 0), pages - 1)
+            previous_page.config(state="normal" if page else "disabled")
+            next_page.config(state="normal" if page + 1 < pages else "disabled")
+            page_label.config(text=f"Page {page + 1} of {pages}" if items else "")
+            if not items and not gallery_state["loading"]:
                 tk.Label(gallery_grid, text="No saved corrected masks or completed cell reviews found.",
-                         bg=CARD, fg=YELLOW, font=FONT).grid(row=0, column=0,
-                                                              sticky="w", pady=10)
-            for index, item in enumerate(items):
+                         bg=CARD, fg=YELLOW, font=FONT).grid(row=0, column=0, sticky="w", pady=10)
+            visible = items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+            photos = gallery_state["photos"] = {item["key"]: gallery_state["photos"][item["key"]]
+                                                 for item in visible if item["key"] in gallery_state["photos"]}
+            chosen = selected_cell_labels()
+            for index, item in enumerate(visible):
                 tile = tk.Frame(gallery_grid, bg=ACTIVE, padx=8, pady=7)
                 tile.grid(row=index // 2, column=index % 2, sticky="nsew",
                           padx=4, pady=4)
-                chosen = selected_cell_labels()
-                targets = (sum(len(ids) for word, ids in item["label_ids"].items()
+                targets = (sum(count for word, count in item["label_counts"].items()
                                if word in chosen) if chosen else item["final_count"])
                 unavailable = item.get("unavailable")
                 eligible = targets > 0 and not unavailable
-                image = item.get("preview")
-                if image is not None and _PIL:
-                    photo = ImageTk.PhotoImage(image)
-                    gallery_state["photos"].append(photo)
-                    width, height = photo.width(), photo.height()
-                else:
-                    photo = None
-                    width, height = 300, 150
+                width, height = 340, 230
                 picture = tk.Canvas(tile, width=width, height=height, bg=BG,
                                     highlightthickness=0, cursor="hand2")
-                if photo is not None:
-                    picture.create_image(0, 0, image=photo, anchor="nw")
+                if item["key"] in photos:
+                    picture.create_image(width // 2, height // 2, image=photos[item["key"]])
                 else:
-                    picture.create_text(width // 2, height // 2, width=width - 24,
-                                        text=item.get("preview_error", "Preview unavailable"),
-                                        fill=MUTED, justify="center", font=FONT)
+                    cx, cy = width // 2, height // 2 - 14
+                    picture.create_arc(cx - 15, cy - 15, cx + 15, cy + 15, extent=265,
+                                       width=3, style="arc", outline=ACCENT,
+                                       tags=("loading", "spinner"))
+                    picture.create_text(cx, cy + 35, width=width - 24,
+                                        text="Loading preview…", tags=("loading", "message"),
+                                        fill=SECONDARY_FG, justify="center", font=FONT)
+                verified = item["verified"]
+                if not verified:
+                    picture.create_oval(7, 7, 41, 41, fill=YELLOW, outline=BG, width=2)
+                    picture.create_text(24, 24, text="!", fill=BG, font=("Segoe UI", 18, "bold"))
                 marker_x = width - 26
                 picture.create_oval(marker_x - 20, 6, marker_x + 20, 46,
                                     fill=GREEN, outline=BG, width=2, tags="holdout_marker")
@@ -7964,138 +8024,178 @@ class CellMatchrLauncher:
                              "match selected labels and are included")
                 tk.Checkbutton(tile, text=f"{item['project_name']} / {item['sample']} "
                                f"(ch{item['channel']})" +
-                               (" — unavailable for training" if unavailable else
+                               (" — checking…" if gallery_state["loading"] else
+                                " — unavailable for training" if unavailable else
                                 " — no selected cells" if not eligible else ""),
                                variable=included,
                                command=toggle, bg=ACTIVE, fg=FG, selectcolor=BG,
+                               disabledforeground=FG,
                                activebackground=ACTIVE, font=FONT_BOLD,
                                state="normal" if eligible else "disabled",
                                wraplength=330, justify="left").pack(anchor="w")
-                if not unavailable:
+                if not unavailable and not gallery_state["loading"]:
                     tk.Label(tile, text=(f"Original proposals: ~{item['original_count']}  ·  "
                                          f"ARTIFACT/erased: {item['incorrect_count']}  ·  "
                                          f"Training targets: {targets}"),
-                             bg=ACTIVE, fg=MUTED, font=("Segoe UI", 8),
+                             bg=ACTIVE, fg=FG, font=("Segoe UI", 9),
                              wraplength=330, justify="left").pack(anchor="w")
                 label_counts = "  ·  ".join(
-                    f"{word}: {len(ids)}" for word, ids in sorted(item["label_ids"].items()))
+                    f"{word}: {count}" for word, count in sorted(item["label_counts"].items()))
                 if label_counts:
                     tk.Label(tile, text=f"Completed cell labels: {label_counts}",
-                             bg=ACTIVE, fg=MUTED, font=("Segoe UI", 8),
+                             bg=ACTIVE, fg=FG, font=("Segoe UI", 9),
                              wraplength=330, justify="left").pack(anchor="w")
-                verified = item.get("verified", item.get("review_level") == "cell_labels")
-                tk.Label(tile, text="Verified" if verified else "Not verified",
-                         bg=ACTIVE, fg=GREEN if verified else MUTED, font=("Segoe UI", 8),
+                tk.Label(tile, text=("Checking saved review…" if gallery_state["loading"] else
+                                     "Verified" if verified else "Individual review incomplete"),
+                         bg=ACTIVE, fg=GREEN if verified else YELLOW, font=("Segoe UI", 9, "bold"),
                          wraplength=330, justify="left").pack(anchor="w")
             for column in (0, 1):
                 gallery_grid.grid_columnconfigure(column, weight=1)
-            gallery_summary.config(
-                text=f"{len(matching_examples())} of {len(items)} image(s) "
-                     "match selected labels and are included")
+            if not gallery_state["loading"]:
+                gallery_summary.config(
+                    text=f"{len(matching_examples())} of {len(items)} image(s) "
+                         "match selected labels and are included")
             update_start_state()
+
+            def show_preview(result):
+                key, image, error = result
+                target = gallery_state["holdout_markers"][key]
+                target.delete("spinner")
+                if image is None or not _PIL:
+                    target.itemconfigure("message", text=error or "Preview unavailable")
+                    return
+                photos[key] = ImageTk.PhotoImage(image)
+                target.delete("loading")
+                target.tag_lower(target.create_image(width // 2, height // 2, image=photos[key]))
+                if error:
+                    log(f"Preview {key}: {error}")
+
+            def preview_failed(error):
+                for picture in gallery_state["holdout_markers"].values():
+                    picture.delete("spinner")
+                    picture.itemconfigure("message", text="Preview unavailable")
+                log(f"Preview error: {error}")
+
+            def animate(angle=0):
+                if photos is not gallery_state["photos"] or not gallery_grid.winfo_exists():
+                    return
+                active = False
+                for picture in gallery_state["holdout_markers"].values():
+                    if picture.find_withtag("spinner"):
+                        picture.itemconfigure("spinner", start=angle)
+                        active = True
+                if active:
+                    self.root.after(70, animate, (angle - 25) % 360)
+
+            pending = [item for item in visible if item["key"] not in photos]
+            if pending:
+                animate()
+                config = dict(self.config)
+                preview_job.start(lambda cancelled: page_previews(pending, config, cancelled),
+                                  show_preview, preview_failed)
 
         def spin_gallery(generation, frame=0):
             if (generation != gallery_state["generation"] or not gallery_state["loading"]
                     or not gallery_summary.winfo_exists()):
                 return
-            gallery_summary.config(text=f"{_SPIN[frame]}  Loading image library…")
+            stage = "Checking channels" if gallery_state["checking_channels"] else "Checking saved masks"
+            gallery_summary.config(text=f"{_SPIN[frame]}  {stage}… You can keep using this page.")
             self.root.after(85, spin_gallery, generation, (frame + 1) % len(_SPIN))
 
-        def refresh_gallery(*_):
+        def begin_loading():
+            library_job.cancel()
             gallery_state["generation"] += 1
-            generation = gallery_state["generation"]
-            limit_training_to_roi = limit_training_to_roi_var.get()
+            gallery_state.update(loading=True, sources="", examples=[], unfinished=[], items=[],
+                                 page=0, photos={})
+            check_btn.config(state="disabled")
+            gallery_canvas.yview_moveto(0)
+            render_gallery()
+            spin_gallery(gallery_state["generation"])
+
+        def failed(error):
+            gallery_state.update(loading=False, checking_channels=False)
+            # Keep the source thumbnails visible if a full mask check fails.
+            for item in gallery_state["items"]:
+                item["unavailable"] = error
+                item["verified"] = False
+            gallery_state["photos"].clear()
+            render_gallery()
+            check_btn.config(state="normal")
+            gallery_summary.config(text="Could not load the image library.")
+            status.config(text=error, fg=RED)
+
+        def refresh_gallery(*_):
+            if gallery_state["checking_channels"]:
+                return
+            begin_loading()
+            limit = limit_training_to_roi_var.get()
             try:
                 specs = source_specs()
             except (ValueError, OSError, KeyError) as exc:
-                gallery_state["loading"] = False
-                gallery_state["sources"] = ""
-                gallery_state["examples"] = []
-                gallery_state["unfinished"] = []
-                gallery_state["unavailable"] = []
+                failed(str(exc))
+                return
+            status.config(text="Checking corrected and reviewed masks…", fg=ACCENT)
+
+            def finished(message):
+                stage, result = message
+                def sort_key(item):
+                    return item["project_name"], item["seg_run"], item["sample"], item["channel"]
+                if stage == "listing":
+                    gallery_state["items"] = sorted(result, key=sort_key)
+                    render_gallery()
+                    return
+                examples, unavailable, skipped, unfinished = result
+                items = sorted(examples + unavailable, key=sort_key)
+                previous = {item["key"]: item["verified"] for item in gallery_state["items"]}
+                for item in items:
+                    if previous.get(item["key"]) != item["verified"]:
+                        gallery_state["photos"].pop(item["key"], None)
+                gallery_state.update(loading=False, sources=json.dumps(specs, sort_keys=True),
+                                     items=items, examples=examples, unfinished=unfinished)
+                check_btn.config(state="normal")
                 render_label_choices()
                 render_gallery()
-                status.config(text=str(exc), fg=RED)
-                return
-            gallery_state["sources"] = ""
-            update_start_state()
-            check_btn.config(state="disabled")
-            status.config(text="Checking corrected and reviewed masks…", fg=ACCENT)
-            gallery_state["loading"] = True
-            spin_gallery(generation)
-            def worker():
-                try:
-                    from .retraining import collect_source_examples
-                    from .training_gallery import (composite_preview, project_preview_settings,
-                                                   unavailable_gallery_samples)
-                    from .slide_roi_preview import slide_roi_for_sample
-                    examples, skipped, unfinished = collect_source_examples(
-                        specs, with_review_status=True,
-                        limit_training_to_roi=limit_training_to_roi)
-                    unavailable = unavailable_gallery_samples(specs, examples, skipped)
-                    display = {(os.path.normcase(os.path.realpath(spec["project"])), spec["seg_run"]):
-                               project_preview_settings(
-                                   spec["project"],
-                                   self.config.get("project_output_folder", ""), self.config,
-                                   run=spec["seg_run"])
-                               for spec in specs}
-                    for item in examples + unavailable:
-                        try:
-                            colors, brightfield = display[
-                                os.path.normcase(os.path.realpath(item["project"])), item["seg_run"]]
-                            run = os.path.join(item["project"], item["seg_run"])
-                            roi_path = slide_roi_for_sample(item["sample"], run=run)
-                            folder = item.get("folder") or os.path.dirname(item["mask"])
-                            item["preview"] = composite_preview(
-                                folder, color_names=colors, brightfield=brightfield, roi_path=roi_path)
-                        except (OSError, ValueError, ImportError) as exc:
-                            item["preview"] = None
-                            item["preview_error"] = str(exc)
-                    def finished():
-                        if generation != gallery_state["generation"]:
-                            return
-                        gallery_state["loading"] = False
-                        try:
-                            check_btn.config(state="normal")
-                            gallery_state["sources"] = json.dumps(specs, sort_keys=True)
-                            gallery_state["examples"] = examples
-                            gallery_state["unfinished"] = unfinished
-                            gallery_state["unavailable"] = unavailable
-                            render_label_choices()
-                            render_gallery()
-                            cell_count = sum(len(item["accepted_ids"]) for item in examples)
-                            rejected_count = sum(item["incorrect_count"] for item in examples)
-                            mask_only_count = sum(item["review_level"] == "mask_correction"
-                                                  for item in examples)
-                            status.config(text=(f"{len(examples)} sample(s) ready "
-                                                f"({mask_only_count} corrected masks without "
-                                                f"cell-label review; {cell_count} training cells, "
-                                                f"{rejected_count} incorrect predictions); "
-                                                f"{len(unfinished)} not ready, "
-                                                f"{len(skipped) - len(unfinished)} other skipped."),
-                                          fg=GREEN if examples else YELLOW)
-                            for reason in skipped:
-                                log("Skipped: " + reason)
-                        except tk.TclError:
-                            pass
-                    self.root.after(0, finished)
-                except (ValueError, OSError, RuntimeError, KeyError) as exc:
-                    error = str(exc)
-                    def failed():
-                        if generation != gallery_state["generation"]:
-                            return
-                        gallery_state["loading"] = False
-                        try:
-                            check_btn.config(state="normal")
-                            gallery_summary.config(text="Could not load the image library.")
-                            status.config(text=error, fg=RED)
-                        except tk.TclError:
-                            pass
-                    self.root.after(0, failed)
-            threading.Thread(target=worker, daemon=True).start()
+                cell_count = sum(item["final_count"] for item in examples)
+                rejected_count = sum(item["incorrect_count"] for item in examples)
+                mask_only_count = sum(item["review_level"] == "mask_correction" for item in examples)
+                status.config(text=(f"{len(examples)} sample(s) ready "
+                                    f"({mask_only_count} corrected masks without "
+                                    f"cell-label review; {cell_count} training cells, "
+                                    f"{rejected_count} incorrect predictions); "
+                                    f"{len(unfinished)} not ready, "
+                                    f"{len(skipped) - len(unfinished)} other skipped."),
+                              fg=GREEN if examples else YELLOW)
+                if skipped:
+                    log("\n".join("Skipped: " + reason for reason in skipped))
 
-        def check_data():
-            refresh_gallery()
+            library_job.start(lambda cancelled: read_library(specs, limit, cancelled), finished, failed)
+
+        def refresh_channels(*_, reset_preprocess=True):
+            from .retraining import PREPROCESS_MODES, available_channels
+            from .slide_signal import read_run_progress
+            run = run_var.get()
+            folder = os.path.join(self.config.get("project_output_folder", ""), run)
+            gallery_state["checking_channels"] = True
+            begin_loading()
+            channel_box.configure(state="disabled", values=())
+            status.config(text="Checking channels…", fg=ACCENT)
+
+            def scan(cancelled):
+                values = [str(ch) for ch in available_channels(folder)] if run else []
+                identity = read_run_progress(folder).get("run_identity") if run else None
+                yield values, identity.get("preprocess") if isinstance(identity, dict) else None
+
+            def found(result):
+                values, preprocess = result
+                channel_box.configure(values=values, state="readonly" if values else "disabled")
+                if channel_var.get() not in values:
+                    channel_var.set(values[0] if values else "")
+                if reset_preprocess and preprocess in PREPROCESS_MODES:
+                    preprocess_var.set(preprocess)
+                gallery_state["checking_channels"] = False
+                refresh_gallery()
+
+            channel_job.start(scan, found, failed)
 
         def start_training():
             if self._is_running("Model Retraining"):
@@ -8119,7 +8219,7 @@ class CellMatchrLauncher:
                                 DEFAULT_PATCH_TARGET_INCORRECT)
                 if mode == "patch" and not 1 <= patch_target <= 50:
                     raise ValueError("Incorrect predictions per patch must be 1–50")
-                channel = int(channel_var.get())
+                channel = int(channel_var.get() or specs[0]["channel"])
                 epochs = int(epochs_var.get())
                 if channel < 0 or not 1 <= epochs <= 500:
                     raise ValueError("Use a channel ID of 0 or higher and 1–500 epochs")
@@ -8287,7 +8387,8 @@ class CellMatchrLauncher:
                     self.root.after(0, failed)
             threading.Thread(target=worker, daemon=True).start()
 
-        check_btn = tk.Button(actions, text="Refresh image library", command=check_data,
+        check_btn = tk.Button(actions, text="Refresh image library",
+                              command=lambda: refresh_channels(reset_preprocess=False),
                               bg=ACTIVE, fg=button_fg, font=FONT_BOLD, relief="flat",
                               padx=12, pady=7,
                               state="normal")
@@ -8298,9 +8399,9 @@ class CellMatchrLauncher:
                               state="disabled")
         start_btn.pack(side="left")
         start_button_ref[0] = start_btn
-        run_var.trace_add("write", lambda *_: refresh_gallery())
-        channel_var.trace_add("write", lambda *_: refresh_gallery())
-        refresh_gallery()
+        run_var.trace_add("write", refresh_channels)
+        channel_box.bind("<<ComboboxSelected>>", refresh_gallery)
+        refresh_channels()
 
     def _launch_vsi(self) -> None:
         # Guard: don't allow re-launch while already running

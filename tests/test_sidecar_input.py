@@ -66,12 +66,12 @@ class SidecarInputTests(unittest.TestCase):
         app._set_brush_colour = Mock()
         app._set_status = Mock()
 
-        app._toggle_sidecar_tool()
+        app._toggle_correction_tool()
         app._select_eraser.assert_called_once_with()
         self.assertFalse(app._set_brush_colour.called)
 
         selection.add(app._erase_lyr)
-        app._toggle_sidecar_tool()
+        app._toggle_correction_tool()
         app._set_brush_colour.assert_called_once_with(4)
 
     def test_slide_scanner_keeps_ordinary_polygon_behavior(self):

@@ -171,6 +171,69 @@ class AnalysisInputReportTests(unittest.TestCase):
             self.assertEqual(status["analyzed"], 0, result.stdout)
             self.assertIn("Drawn slide ROI missing", status["error_samples"][0]["message"])
 
+            settings["ana_region_mode"] = "whole"
+            cfg.write_text(json.dumps(settings))
+            subprocess.run([sys.executable, str(script), "--config", str(cfg)],
+                           check=True, text=True, capture_output=True)
+            row = pd.read_excel(out / "combined_analysis_summary.xlsx").iloc[0]
+            self.assertEqual(row.analysis_region, "whole image")
+            self.assertEqual(row.channel_1_roi_intensity_ch1_count, 3)
+            self.assertEqual(row.iou_ch1_ch2_matched_pair_count, 3)
+            self.assertTrue(pd.isna(row.roi_area_pixels))
+
+    def test_region_modes_apply_to_primary_and_imported_images_and_iou(self):
+        with TemporaryDirectory() as directory:
+            project = Path(directory)
+            run = project / "Segmentation"
+            tissue = project / "tissue"
+            tissue.mkdir()
+            labels = np.zeros((10, 10), np.uint16)
+            labels[1:4, 1:5], labels[7:9, 8:10] = 1, 2
+            raw = np.arange(100, dtype=np.uint16).reshape(labels.shape)
+            roi = np.uint8(raw % 10 < 3)
+            for name in ("paired", "missing", "empty"):
+                sample = run / name
+                sample.mkdir(parents=True)
+                for ch in (0, 1):
+                    tifffile.imwrite(sample / f"{name}_split_ch{ch}.tif", raw)
+                    tifffile.imwrite(sample / f"{name}_predict_original_ch{ch}.tif", labels)
+            tifffile.imwrite(tissue / "paired.tif", roi)
+            tifffile.imwrite(tissue / "empty.tif", roi * 0)
+            external = import_external_images(project, [(
+                run / "paired" / "paired_split_ch0.tif",
+                run / "paired" / "paired_predict_original_ch0.tif", tissue / "paired.tif"
+            )], binary=False, mask_channel=0)
+            cfg = project / "settings.json"
+            script = Path(__file__).resolve().parents[1] / "cellmatchr" / "analysis.py"
+            for mode, expected in (("auto", 2), ("roi", 1), ("whole", 2)):
+                out = project / mode
+                cfg.write_text(json.dumps({
+                    "project_output_folder": str(project), "ana_microsam_output_root": str(run),
+                    "output_root_folder": str(out), "ana_imports": [external],
+                    "ana_region_mode": mode, "ana_measurement_output": True, "ana_save_qc": False,
+                    "ana_roi_mask_folder": str(tissue), "ana_subfolder_name": mode,
+                    "ana_iou_report": {"channels": [0, 1], "threshold": .35, "intensity": 0},
+                }))
+                result = subprocess.run([sys.executable, str(script), "--config", str(cfg)],
+                                        check=True, text=True, capture_output=True)
+                status = json.loads((out / "analysis_run_summary.json").read_text())
+                self.assertEqual(status["region_mode"], mode)
+                self.assertEqual(status["analyzed"], 2 if mode == "roi" else 4, result.stdout)
+                table = pd.read_excel(out / "combined_analysis_summary.xlsx").set_index("project_name")
+                for name in ("paired", "paired_split_ch0"):
+                    row = table.loc[name]
+                    self.assertEqual(row.channel_0_roi_intensity_ch0_count, expected)
+                    if mode == "roi":
+                        self.assertEqual(row.channel_0_roi_intensity_ch0_average_area_px, 6)
+                        self.assertEqual(row.analysis_region, "tissue ROI")
+                    elif mode == "whole":
+                        self.assertTrue(pd.isna(row.roi_area_pixels))
+                self.assertEqual(table.loc["paired"].iou_matched_pair_count, expected)
+                if mode == "roi":
+                    self.assertEqual({x["sample"] for x in status["error_samples"]}, {"empty", "missing"})
+                    self.assertTrue(pd.isna(table.loc["missing"].channel_0_roi_intensity_ch0_count))
+                    self.assertIn("Use ROI", (out / "analysis_report.html").read_text(encoding="utf-8"))
+
     def test_preview_keeps_source_signal_inside_thick_roi_and_iou_outlines(self):
         first = np.zeros((48, 48), np.uint16)
         second = np.zeros_like(first)

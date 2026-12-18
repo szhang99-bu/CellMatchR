@@ -200,6 +200,9 @@ def _analysis_outcome(folder):
 def run_batch(config, targets, folder, *, run_stage, stopped, on_update, log,
               approve_channels=None, approve_roi_masks=None):
     """Process one folder at a time and retain errors and partial results."""
+    mode = config.get("ana_region_mode", "auto")
+    if mode == "whole":
+        targets = [(image_root, None) for image_root, _ in targets]
     report_path = folder / "batch_report.json"
     rows = [{"input": str(image_root), "roi_masks": str(masks or ""), "status": "queued"}
             for image_root, masks in targets]
@@ -222,6 +225,8 @@ def run_batch(config, targets, folder, *, run_stage, stopped, on_update, log,
         rows[index]["output"] = str(output)
         log(f"\nFolder {index + 1}/{len(targets)} · {image_root}")
         try:
+            if mode == "roi" and not masks:
+                raise ValueError("Use ROI requires a mask folder for each batch input.")
             problem = batch_target_problem(image_root, masks, config)
             if problem:
                 raise ValueError(problem)
@@ -232,6 +237,8 @@ def run_batch(config, targets, folder, *, run_stage, stopped, on_update, log,
                        seg_skip_subdirs=_direct_only(image_root, config), val_main_folder="",
                        ana_enabled=True, ana_roi_mask_folder=str(masks or ""), ana_roi_mask_choices={},
                        ana_imports=[], ana_reviewed_only=False,
+                       ana_region_mode=mode if masks else "whole",
+                       ana_measurement_output=mode != "auto" or config.get("ana_measurement_output", False),
                        ana_microsam_output_root=str(seg), output_root_folder=str(ana))
             for key in ("seg_step_run", "seg_new_run_name", "seg_draft_settings"):
                 job.pop(key, None)

@@ -17,6 +17,7 @@ from uuid import uuid4
 import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext, messagebox, simpledialog
 
+from .analysis_guide import TOPICS, guide_sections
 from .analysis_import_dialog import AnalysisMaskDialog
 from .analysis_inputs import (analysis_samples, fully_reviewed, image_channels, import_external_images,
                               import_project_run, sample_output_subfolder)
@@ -690,6 +691,75 @@ class _ROIMaskChoiceDialog(tk.Toplevel):
 # ---------------------------------------------------------------------------
 # Main launcher
 # ---------------------------------------------------------------------------
+
+class _AnalysisGuide(tk.Toplevel):
+    """Read-only reference that can stay open beside the measurement pickers."""
+
+    def __init__(self, parent, show_iou):
+        super().__init__(parent, bg=BG)
+        self.title("CellMatchR — Analysis output guide")
+        self.transient(parent)
+        self.minsize(590, 340)
+        self.geometry(f"{min(870, self.winfo_screenwidth() - 60)}x{min(600, self.winfo_screenheight() - 110)}")
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(0, weight=1)
+
+        menu = tk.Frame(self, bg=SIDEBAR, padx=12, pady=14)
+        menu.grid(row=0, column=0, sticky="nsew")
+        tk.Label(menu, text="Analysis guide", bg=SIDEBAR, fg=FG, font=FONT_CARD_TITLE).pack(
+            anchor="w", pady=(0, 10))
+        bar = ttk.Scrollbar(menu, orient="vertical")
+        bar.pack(side="right", fill="y")
+        self.index = tk.Listbox(menu, bg=SIDEBAR, fg=FG, font=FONT_STEP, width=25, height=1,
+                                activestyle="none",
+                                relief="flat", highlightthickness=0, exportselection=False,
+                                selectbackground=ACTIVE, selectforeground=FG, yscrollcommand=bar.set)
+        self.index.pack(fill="both", expand=True)
+        bar.configure(command=self.index.yview)
+        self.topics = [key for key in TOPICS if show_iou or key != "iou"] + list(METRICS)
+        for key in self.topics:
+            self.index.insert(tk.END, TOPICS[key][0] if key in TOPICS else METRICS[key][0])
+            if key in TOPICS:
+                self.index.itemconfigure(tk.END, fg=ACCENT)
+        self.index.bind("<<ListboxSelect>>", self._display)
+
+        self.body = scrolledtext.ScrolledText(
+            self, bg=BG, fg=FG, relief="flat", highlightthickness=0, wrap="word",
+            font=FONT_STEP, padx=22, pady=16, spacing2=3, width=1, height=1,
+            selectbackground=ACTIVE, selectforeground=FG, cursor="arrow")
+        self.body.grid(row=0, column=1, sticky="nsew", pady=(0, 6))
+        self.body.tag_configure("title", font=FONT_TITLE, foreground=FG, spacing3=6)
+        self.body.tag_configure("section", font=FONT_BOLD, foreground=ACCENT, spacing1=12, spacing3=4)
+        self.body.tag_configure("column", font=(FONT_MONO[0], 11), foreground=GREEN)
+        ttk.Button(self, text="Close", command=self.destroy).grid(
+            row=1, column=1, sticky="e", padx=16, pady=(0, 12))
+
+    def show(self, topic):
+        index = self.topics.index(topic)
+        self.index.selection_clear(0, tk.END)
+        self.index.selection_set(index)
+        self.index.activate(index)
+        self.index.see(index)
+        self._display()
+        self.deiconify()
+        self.lift()
+        self.index.focus_set()
+
+    def _display(self, _event=None):
+        selection = self.index.curselection()
+        if not selection:
+            return
+        title, sections = guide_sections(self.topics[selection[0]])
+        self.body.configure(state="normal")
+        self.body.delete("1.0", tk.END)
+        self.body.insert(tk.END, title + "\n", "title")
+        for heading, text in sections:
+            self.body.insert(tk.END, heading + "\n", "section")
+            self.body.insert(tk.END, text + "\n", "column" if heading == "Object CSV columns" else "body")
+        self.body.configure(state="disabled")
+        self.body.yview_moveto(0)
+
 
 class _ChannelPreview(tk.Frame):
     """Shared channel preview controls for Segmentation and Review Segmentation."""
@@ -5561,6 +5631,19 @@ class CellMatchrLauncher:
     # STEP 5 — Analysis
     # ==================================================================
 
+    def _show_analysis_guide(self, _event=None):
+        guide = getattr(self, "_analysis_guide", None)
+        show_iou = len(self._ana_predicted) > 1
+        if guide is not None and guide.winfo_exists():
+            if ("iou" in guide.topics) == show_iou:
+                guide.deiconify()
+                guide.lift()
+                guide.index.focus_set()
+                return
+            guide.destroy()
+        self._analysis_guide = _AnalysisGuide(self.root, show_iou)
+        self._analysis_guide.show("outputs")
+
     def _build_measurement_picker(self, card, on_change):
         panels = tk.Frame(card, bg=CARD)
         panels.pack(fill="x", pady=(0, 6))
@@ -5592,7 +5675,19 @@ class CellMatchrLauncher:
                             "Each connected region is measured separately.",
                  bg=CARD, fg=SECONDARY_FG, font=FONT, wraplength=245, justify="left").pack(anchor="w")
 
-        tk.Label(right, text="What to extract", bg=CARD, fg=FG, font=FONT_CARD_TITLE).pack(anchor="w")
+        heading = tk.Label(right, text="What to extract", bg=CARD, fg=FG, font=FONT_CARD_TITLE)
+        heading.pack(anchor="w")
+        # Anchor the control to the existing heading without resizing either column.
+        size = heading.winfo_reqheight()
+        help_button = tk.Canvas(right, name="measurement_help", bg=CARD, width=size, height=size,
+                                highlightthickness=0, takefocus=True, cursor="hand2")
+        help_button.place(in_=heading, relx=1, x=6, rely=.5, anchor="w")
+        help_button.create_oval(1, 1, size - 1, size - 1, outline=ACCENT, width=2)
+        help_button.create_text(size / 2, size / 2, text="?", fill=ACCENT, font=FONT_BOLD)
+        help_button.bind("<FocusIn>", lambda _: help_button.configure(bg=ACTIVE))
+        help_button.bind("<FocusOut>", lambda _: help_button.configure(bg=CARD))
+        for sequence in ("<Button-1>", "<Return>", "<space>"):
+            help_button.bind(sequence, self._show_analysis_guide)
         raw_row = tk.Frame(right, bg=CARD)
         raw_row.pack(fill="x", pady=(6, 4))
         raw_var = tk.StringVar()
@@ -5622,6 +5717,11 @@ class CellMatchrLauncher:
                         foreground=FG, rowheight=25, font=FONT)
         style.map("Analysis.Treeview", background=[("selected", ACTIVE)], foreground=[("selected", FG)])
         style.configure("Analysis.Treeview.Heading", font=FONT_BOLD)
+        # Match the blank results table without adding a selectable placeholder or resizing the list.
+        empty_sources = ttk.Treeview(sources_list, style="Analysis.Treeview", columns=("source",),
+                                     show="headings", selectmode="none", takefocus=False)
+        empty_sources.heading("source", text="ROI source", anchor="w")
+        empty_sources.column("source", width=1, stretch=True)
         plan_list = ttk.Treeview(table_frame, style="Analysis.Treeview", show="headings",
                                  columns=("source", "intensity", "metrics"), height=4,
                                  selectmode="browse")
@@ -5735,8 +5835,11 @@ class CellMatchrLauncher:
             for source in available_sources:
                 sources_list.insert(tk.END, roi_title(*source))
             if available_sources:
+                empty_sources.place_forget()
                 sources_list.selection_set(0)
                 select_source()
+            else:
+                empty_sources.place(relwidth=1, relheight=1, bordermode="ignore")
             update_form()
             show_plan()
 

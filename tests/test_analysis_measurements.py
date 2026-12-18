@@ -9,10 +9,43 @@ import numpy as np
 import pandas as pd
 import tifffile
 
-from cellmatchr.analysis_measurements import default_measurements, roi_sources, measure_regions, measurement
+from cellmatchr.analysis_guide import MEASUREMENTS, TOPICS, guide_sections
+from cellmatchr.analysis_measurements import METRICS, default_measurements, roi_sources, measure_regions, measurement
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_guide_covers_every_picker_and_export_column(self):
+        self.assertEqual(set(MEASUREMENTS), set(METRICS))
+        self.assertTrue(TOPICS.keys().isdisjoint(METRICS))
+        for key, (label, columns, _) in METRICS.items():
+            with self.subTest(metric=key):
+                title, sections = guide_sections(key)
+                self.assertEqual(title, label)
+                details = dict(sections)
+                for heading in ("Units", "Calculation and interpretation", "Example"):
+                    self.assertTrue(details[heading].strip())
+                self.assertEqual(details["Object CSV columns"].splitlines(), list(columns))
+
+    def test_measurement_guide_examples(self):
+        def example(values, metrics):
+            raw = np.asarray(values, dtype=np.uint16)
+            spec = measurement("channel", (1,), 4, metrics)
+            return measure_regions(np.ones_like(raw), raw, None, "centroid", spec).iloc[0]
+
+        row = example([[2, 2], [4, 12]], ["area", "mean", "min_max", "median", "mode", "density"])
+        self.assertEqual((row.area_px, row.mean_intensity, row.min_intensity, row.max_intensity,
+                          row.median_intensity, row.mode_intensity, row.integrated_intensity),
+                         (4, 5, 2, 12, 3, 2, 20))
+        self.assertEqual(example([[2, 4, 6]], ["std"]).intensity_std, 2)
+        self.assertEqual(example([[2, 2, 4, 4]], ["mode"]).mode_intensity, 2)
+        self.assertEqual(example(np.ones((3, 3)), ["perimeter"]).perimeter_px, 8)
+        centers = example([[1, 3]], ["centroid", "center_of_mass"])
+        self.assertEqual((centers.centroid_x, centers.center_of_mass_x), (0.5, 0.75))
+        zero = example([[0]], ["std", "center_of_mass", "skewness", "kurtosis"])
+        self.assertEqual(zero.intensity_std, 0)
+        self.assertTrue(zero[["center_of_mass_y", "center_of_mass_x", "intensity_skewness",
+                              "intensity_excess_kurtosis"]].isna().all())
+
     def test_channel_options_are_ordered_and_defaults_follow_predictions(self):
         self.assertEqual(list(roi_sources([3, 1, 2])), [
             ("channel", (1,)), ("channel", (2,)), ("channel", (3,)),

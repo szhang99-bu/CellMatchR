@@ -193,6 +193,9 @@ available across upgrades. [Troubleshooting](docs/usage.md#troubleshooting-by-sy
 5. In **Analysis**, choose which images and ROI measurements to include. Set
    **Region for all images** to **Auto**, **Use ROI**, or **Use whole image**. For
    multichannel segmentation, you can add more than one IoU comparison.
+   Click the circled **?** beside **What to extract** for the
+   [measurement reference](docs/usage.md#measurement-reference) with units,
+   examples and CSV column names.
    Click **Run Analysis** to generate per-object tables, Excel summaries, and
    an HTML report. [Analysis guide](docs/usage.md#step-5-analyze-results)
 

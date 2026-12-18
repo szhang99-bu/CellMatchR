@@ -17,6 +17,7 @@ the full workflow and answers common questions.
 - [Step 3: Segment cells](#step-3-segment-cells)
 - [Step 4: Correct and validate predictions](#step-4-correct-and-validate-predictions)
 - [Step 5: Analyze results](#step-5-analyze-results)
+  - [Measurement reference](#measurement-reference)
 - [Step 6: Retrain a model](#step-6-retrain-a-model)
 - [Large Batch Processing](#large-batch-processing)
 - [Understand files and outputs](#understand-files-and-outputs)
@@ -877,10 +878,16 @@ assignments may also require confirmation before analysis.
 
 ### Selected outputs
 
+Click the circled **?** beside **What to extract** to open the **Analysis
+output guide**. Select a measurement to see its units, calculation, example
+and exported columns. You can keep the guide open while choosing outputs.
+Press **Esc** in the guide to close it.
+
 Choose an ROI source and the measurements. Intersections use pixels shared by
 all selected predicted channels. Unions use pixels present in any selected
-channel. Each connected region is measured separately. Single-channel ROIs
-retain their original object IDs.
+channel. For either combination, pixels touching along an edge or corner form
+one region with a new ID. A union can merge adjacent cells. Single-channel
+ROIs retain their original object IDs even if clipping separates parts of a cell.
 
 The intensity channel can be any original split channel. For example,
 **Channel 1 ROI** with **Channel 4** measures Channel 4 values inside
@@ -888,6 +895,77 @@ Channel 1 objects. **Add or update output** adds the selection to the
 full-width table. Double-click a row to edit it. **Use defaults** restores
 area and mean, minimum, and maximum intensity for each predicted channel
 measured on its own image.
+
+Adding the same ROI source and intensity channel again replaces that row.
+To measure the same cells on two channels, add one output for each channel.
+Geometry alone needs no intensity channel. Check **Selected outputs** before
+running the analysis.
+
+### Measurement reference
+
+Each measurement describes **one object** after any clipping. For example,
+if **Use ROI** retains 80 of a cell's 100 pixels, its area is 80 px² and its
+intensity measurements use those retained pixels. Its centroid, perimeter
+and shape can also change.
+
+#### Signal inside the object
+
+Step 5 uses the original split channel after any Z projection. Model
+preprocessing and display contrast leave these readings unchanged. In
+brightfield, darker stain gives a lower grayscale value. Compare images
+with consistent exposure, gain and bit depth.
+
+For a cell with four pixel values **2, 2, 4 and 12**, the mean is **5**, the
+median is **3**, the mode is **2** and the integrated density is **20**.
+The bright pixel raises the mean. The median better describes a typical
+pixel in this example. Use integrated density when total signal matters
+and remember that a larger cell can have a higher sum at the same mean.
+
+| Option | What the value means | Object CSV columns |
+|---|---|---|
+| Mean gray value | Sum of finite pixel values divided by their count, in gray levels. Every pixel contributes equally. | `mean_intensity` |
+| Min & max gray value | Darkest and brightest values in gray levels. One hot pixel can determine the maximum. | `min_intensity`, `max_intensity` |
+| Standard deviation | Variation in gray levels within this object. The sample standard deviation uses a divisor of *n* − 1. A single finite pixel gives 0. | `intensity_std` |
+| Median | Middle gray value after sorting. For an even number of pixels, the two middle values are averaged. | `median_intensity` |
+| Modal gray value | Most frequent exact value, with no binning. Ties return the smallest value. If every value is unique, this returns the minimum. | `mode_intensity` |
+| Integrated density | Sum of finite pixel values, in gray levels × pixels. Step 5 applies no additional background subtraction or area calibration. | `integrated_intensity` |
+| Center of mass | Intensity-weighted position in pixels. For each axis, sum position × intensity and divide by total intensity. A zero total gives blank coordinates. | `center_of_mass_y`, `center_of_mass_x` |
+| Skewness | Mean of z³. A few bright pixels can produce a positive value and a few dark pixels can produce a negative value. | `intensity_skewness` |
+| Excess kurtosis | Mean of z⁴ minus 3. Extreme pixel values can raise this measure. A normal distribution has a reference value of 0. | `intensity_excess_kurtosis` |
+
+Intensity calculations ignore NaN and infinite values. With no finite values,
+these fields are blank. Skewness and excess kurtosis are dimensionless. For
+these two measurements, z is the pixel value minus the object mean, divided
+by the population standard deviation (divisor *n*). Both fields are blank
+when all finite values are equal.
+
+#### Size, position and shape
+
+Coordinates start at **(Y, X) = (0, 0)** at the top left of the saved image
+or slide crop. Y increases downward and X increases to the right. The
+**Centroid** gives each pixel equal weight. For two pixels at (4, 6) and
+(4, 7) the centroid is (4, 6.5). If their intensities are 1 and 3,
+**Center of mass** shifts toward the brighter pixel to (4, 6.75).
+
+| Option | What the value means | Object CSV columns |
+|---|---|---|
+| Area | Number of included mask pixels, excluding holes. Multiply by pixel width and height to convert to physical area. At 0.5 µm per pixel in both directions, 200 px² covers 50 µm². | `area_px` |
+| Centroid | Mean row and column of the mask pixels. The center can lie in a hole or outside a curved shape. | `centroid_y`, `centroid_x` |
+| Perimeter | Boundary length in pixels, estimated along border pixel centers using a four-neighbor contour. A filled 3 × 3 square gives 8 px. A single pixel gives 0. | `perimeter_px` |
+| Bounding rectangle | Smallest rectangle parallel to the image axes that contains the object. Top and left are pixel indices. Height and width include both endpoints. | `top_y`, `left_x`, `height_px`, `width_px` |
+| Fit ellipse | Full axis lengths in pixels of an ellipse with the same spread of pixels around the centroid (normalized second central moments). Orientation runs from −90° to +90° relative to vertical. A nearly circular object has an unstable orientation. | `major_axis_px`, `minor_axis_px`, `orientation_deg` |
+| Shape descriptors | Four dimensionless ratios that describe boundary irregularity, elongation and how completely the object fills its convex hull. See the formulas below. | `circularity`, `aspect_ratio`, `roundness`, `solidity` |
+| Maximum Feret diameter | Longest straight span in pixels between points on the convex hull contour. A curved fiber can be much longer along its path. For a mask one row or column wide, CellMatchR uses the bounding rectangle's diagonal. | `feret_max_px` |
+
+For **Shape descriptors**, let *A* be area, *P* perimeter, *L* the full major
+axis length and *S* the full minor axis length. A zero denominator leaves
+that ratio blank.
+
+- **Circularity** is min(1, 4πA / P²). An irregular boundary tends to lower it.
+- **Aspect ratio** is L / S. An ellipse with axes of 20 and 8 px gives 2.5.
+- **Roundness** is 4A / (πL²). Elongation tends to lower it.
+- **Solidity** is A divided by convex hull area. The hull spans holes and
+  indentations. An 80 px² object inside a 100 px² hull has solidity 0.8.
 
 ### IoU object-matching report
 
@@ -900,6 +978,20 @@ ROI counts and the number of matched pairs. Select one or more original image
 channels and measurements such as mean, minimum, maximum, or area. Intensity
 is measured inside each matched object's own mask using the chosen channels.
 When no pairs meet a threshold, the report and workbook show **No IoU found**.
+
+For example, two masks covering 80 and 60 pixels share 40 pixels. The union
+contains 80 + 60 − 40 = 100 pixels, so their IoU is 0.40. They qualify at
+the default minimum of 0.35 and at exactly 0.40. A higher-scoring pair can
+claim one of the objects first. Ties use ascending label IDs. Even at a
+threshold of zero, a pair must share at least one pixel.
+
+Choose **Channel 4** for a matched pair to measure that channel separately
+over all 80 and all 60 pixels. Choose an **Intersection** output to measure
+the 40 shared pixels alone. **Counts only** clears the optional measurements.
+In `*_iou_ch1_ch2_matches.csv`, each row identifies both objects and their
+areas, shared and union pixel counts, IoU and match rank. For example,
+`ch1_matched_mean_intensity_ch4` is the mean Channel 4 value inside the
+matched Channel 1 object.
 
 ### Reports and output locations
 
@@ -923,10 +1015,28 @@ unavailable and retains the outputs that can be calculated.
   The Analysis log stays visible below the run controls. It and
   `analysis_errors.log` describe skipped images and errors.
 
-Analysis measures original split pixel values after any Z projection. Model
-and display adjustments leave those values unchanged. RGB brightfield uses a
-derived grayscale brightness channel. If an older run truncated the source
-values, regenerate its splits by starting a new segmentation run.
+In `*_measurements.csv`, filter by `measurement` before counting rows.
+Each object appears once per selected output. Use `roi_source`, `roi_id`
+and `intensity_channel` to identify it. A blank can mean that a column
+belongs to another output. With valid review decisions, **ARTIFACT** removes
+a prediction. **YES**, **NO** and **MAYBE** all remain in the count.
+
+In the image workbook, `_count` gives the number of objects for one output.
+`_in_roi_count` counts the subset with `inside_roi` true. When clipping is
+the only boundary, these counts agree. Without any region the subset is
+blank. A value such as `channel_1_roi_intensity_ch4_average_mean_intensity`
+is the average of the Channel 4 means of Channel 1 objects. Each object
+with a value contributes equally, regardless of size.
+
+The project workbook repeats that averaging step across images. Image
+means of 10 and 30 give a `mean_per_image` of 20 even if the first image
+has many more cells. `images_with_value` shows how many images contributed.
+Only counts have a `total_across_images`. A measured zero contributes to
+the average. A blank does not. Check `analysis_status` and
+`unavailable_outputs` for missing inputs.
+
+If an older run truncated the source values, regenerate its splits by
+starting a new segmentation run.
 
 If results already exist for that run, CellMatchR asks **Replace analysis
 results?**. **No** cancels and preserves them. **Yes** backs up that run's

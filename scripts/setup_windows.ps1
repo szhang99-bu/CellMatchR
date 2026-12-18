@@ -2,7 +2,8 @@
 param(
     [ValidateSet('Auto', 'CPU')]
     [string]$Device = 'Auto',
-    [switch]$ShortcutOnly
+    [switch]$ShortcutOnly,
+    [switch]$DesktopShortcut
 )
 
 $ErrorActionPreference = 'Stop'
@@ -166,6 +167,11 @@ function Get-PackageCachePath {
     }
     Write-Warning "Could not prepare a short package cache. Using '$normal'. If extraction fails, choose a shorter CELLMATCHR_WINDOWS_RUNTIME path."
     return $normal
+}
+
+if ($DesktopShortcut) {
+    & (Join-Path $PSScriptRoot 'install_windows_desktop.ps1')
+    return
 }
 
 if ($ShortcutOnly) {

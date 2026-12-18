@@ -80,6 +80,10 @@ Python environment, so you can start with just Git.
    chose) and double-click **`setup-windows.cmd`**. Wait for **Setup complete**.
 2. In the same folder, double-click **Launch CellMatchR (Windows)**.
    You can also double-click **`run-windows.cmd`**.
+3. Optional for a Git installation on `main` from the HTTPS link above. Run
+   `.\setup-windows.cmd -DesktopShortcut` in PowerShell to create or replace
+   **CellMatchR** on your desktop. This shortcut checks GitHub for published
+   code updates on launch. [How desktop updates work](docs/usage.md#windows-desktop-updates)
 
 ### macOS
 
@@ -118,6 +122,9 @@ Python environment, so you can start with just Git.
    `bash run-linux.sh`.
 
 ## Upgrade CellMatchR
+
+The optional Windows desktop shortcut can apply code updates automatically.
+If the Windows dependencies change, follow the full upgrade instructions below.
 
 **Every upgrade has two parts: pull the new code, then update the app
 environment.** `git pull` does not install new Python packages or update

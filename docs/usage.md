@@ -270,6 +270,27 @@ If you moved the checkout, recreate the Windows shortcut with
 `.\setup-windows.cmd -ShortcutOnly` from PowerShell, or rerun
 `bash scripts/install_linux_launcher.sh` on Linux.
 
+### Windows desktop updates
+
+For a Windows installation cloned via HTTPS from the official repository,
+open PowerShell in your published `main` folder after setup. Run
+`.\setup-windows.cmd -DesktopShortcut` to create or replace **CellMatchR**
+on your desktop. This only installs a launcher. It keeps your models,
+projects and Python environment in place.
+
+On launch, the shortcut checks GitHub for `main` and automatically applies
+code updates when your checkout is clean and can move straight forward.
+It uses that same folder every time. It refuses to open a folder switched
+to `test`. The update check skips active CellMatchR sessions and local edits.
+If GitHub is unavailable, the installed version opens after a short wait.
+When Windows dependency files change, use the
+[full upgrade instructions](#update-an-existing-git-installation).
+
+To start without an update check, use **Launch CellMatchR (Windows)** or
+`run-windows.cmd` inside the app folder. If you move the folder, rerun the
+desktop command in its new location. You can remove the desktop shortcut at
+any time.
+
 ### Update a ZIP installation
 
 Download the latest ZIP and extract it into a fresh folder beside your old

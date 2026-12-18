@@ -44,7 +44,7 @@ from .segmentation_acceleration import AccelerationLimits, hardware_summary
 from .model_wizard_archive import FOLDER as MODEL_PREVIEW_FOLDER
 from .model_download import DEFAULT_WIZARD_MODELS, DOWNLOADS_TITLE, MICROSAM_MODELS
 from .roi_mask_matching import (
-    chosen_roi_path, roi_choice_context, roi_choice_record, roi_mask_files, roi_mask_shape,
+    SLIDE_MASK_SUFFIXES, chosen_roi_path, roi_choice_context, roi_choice_record, roi_mask_files, roi_mask_shape,
     roi_match_candidates, roi_preview_alignment, saved_roi_alignment,
 )
 from .segmentation_runs import (
@@ -288,7 +288,7 @@ def _has_converter_roi_masks(folder: str) -> bool:
     try:
         with os.scandir(folder) as files:
             return any(not is_appledouble_sidecar(item.name) and item.is_file()
-                       and item.name.endswith("_mask_overview.tif") for item in files)
+                       and item.name.lower().endswith(SLIDE_MASK_SUFFIXES) for item in files)
     except OSError:
         return False
 

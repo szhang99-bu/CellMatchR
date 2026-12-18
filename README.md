@@ -178,7 +178,8 @@ available across upgrades. [Troubleshooting](docs/usage.md#troubleshooting-by-sy
 1. **Create a project** and choose where its named output folder will go.
 2. **Select images.** Use **Confocal** to read images directly. Use **Slide scanner**
    to draw and name regions in a VSI, Leica slide-scanner LIF, tiled Zeiss CZI,
-   Hamamatsu NDPI, TIFF, or BigTIFF.
+   Hamamatsu NDPI, TIFF, or BigTIFF. Each hand-drawn region exports a
+   full-resolution TIFF crop and a matching full-resolution mask.
 3. **Segment** the channels you want to measure. Choose **micro-SAM2** to try
    the newer models. For Nissl, use **Brightfield stain** and start with
    `hvit_b_cells`. Fresh setup prepares this default model, and the first run

@@ -1,4 +1,4 @@
-"""Metadata-only checks for Leica LIF routing in the slide converter."""
+"""Slide converter routing and ROI export checks without a running viewer."""
 
 import importlib
 import sys
@@ -12,6 +12,7 @@ import numpy as np
 import tifffile
 
 from cellmatchr.roi_mask_matching import roi_mask_files, roi_match_candidates
+from cellmatchr.slide_roi_preview import slide_crop_mask, slide_outline, slide_roi_for_sample
 
 
 def _scene(name, *, mosaic=1, scanner=False):
@@ -114,6 +115,61 @@ class LifConverterRoutingTests(unittest.TestCase):
         self.assertIn("*.ndpi *.NDPI", filters.split(";;")[0])
         self.assertIn("Hamamatsu NDPI (*.ndpi *.NDPI)", filters)
 
+    def test_hand_drawn_mask_uses_crop_pixels_and_preserves_plugin_export(self):
+        from skimage.draw import polygon2mask
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.converter.VSINapariROIApp("scan.vsi", directory)
+            image = np.arange(48 * 64, dtype=np.uint16).reshape(48, 64)
+            def read_block(rect):
+                x, y, w, h = rect
+                return image[y:y+h, x:x+w]
+
+            app.scene = SimpleNamespace(size=(64, 48), read_block=read_block)
+            app.overview = image[::4, ::4]
+            app.scale_overview_per_full = .25
+            app._overview_metadata = {"overview_size_wh": [16, 12], "full_size_wh": [64, 48],
+                                      "scale_overview_per_full": .25}
+            polygon = np.array([[1.75, 2.375], [3.25, 12.125], [9, 12.125],
+                                [9, 6], [5.75, 6], [7.5, 3.25]])
+            app._slide_tools = object()
+            app.shapes = SimpleNamespace(data=[polygon, polygon], features={
+                "cellmatchr_plugin_roi": ['{"plugin":"example","id":"1"}', ""]})
+            app.roi_names = ["plugin", "manual"]
+            masks = app.save_all_roi_masks_to_disk()
+            exports = app.export_all_rois_fullres()
+            self.assertTrue(masks[0]["mask_path"].endswith("_mask_overview.tif"))
+            folder = Path(app.mask_dir)
+            self.assertEqual(len(list(folder.glob("*_mask_overview.tif"))), 2)
+            self.assertEqual(len(list(folder.glob("*_mask_fullres.tif"))), 1)
+            self.assertEqual(len(roi_mask_files(folder)), 2)
+            crop = Path(exports[1]["tiff_path"])
+            self.assertEqual(exports[1]["crop_xywh"], [8, 4, 45, 33])
+            np.testing.assert_array_equal(tifffile.imread(crop), image[4:37, 8:53])
+            path = slide_roi_for_sample(crop.stem, source=crop)
+            self.assertEqual(path, masks[1]["mask_path"])
+            expected = polygon2mask((33, 45), polygon * 4 - (4, 8))
+            np.testing.assert_array_equal(tifffile.imread(path), expected.astype(np.uint8) * 255)
+            with patch("cellmatchr.slide_roi_preview.read_tiff", side_effect=AssertionError):
+                self.assertTrue(slide_outline(path, (23, 17)).any())
+            next(folder.glob("*_manual_overview.geojson")).unlink()
+            mask, alignment = slide_crop_mask(path, expected.shape)
+            self.assertEqual(alignment, "full-resolution mask")
+            np.testing.assert_array_equal(mask, expected)
+            with self.assertRaisesRegex(ValueError, "does not match crop"):
+                slide_crop_mask(path, (34, 45))
+
+    def test_native_mask_across_strips_and_clipped_edges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "native.tif"
+            polygon = np.array([[-3, -2], [-3, 2080], [2079, -2]])
+            self.converter.write_fullres_roi_mask(path, polygon, 1, (0, 0, 2050, 2050))
+            with tifffile.TiffFile(path) as tif:
+                self.assertGreater(len(tif.pages[0].dataoffsets), 1)
+                pixels = tif.asarray()
+            y, x = np.ogrid[:2050, :2050]
+            np.testing.assert_array_equal(pixels > 0, y + x <= 2077)
+
     def test_same_stem_scanner_sources_keep_earlier_exports_and_pair_new_masks(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -125,6 +181,7 @@ class LifConverterRoutingTests(unittest.TestCase):
                 polygon = np.array([[1, 1], [6, 1], [6, 5], [1, 5]])
                 app.shapes = SimpleNamespace(data=[polygon])
                 app.overview = np.zeros((8, 8), dtype=np.uint8)
+                app.scale_overview_per_full = 1.0
                 app.roi_names = ["region"]
                 app._overview_metadata = {"vsi_path": str(source)}
                 app._roi_bbox_full_from_polygon = lambda _polygon: (0, 0, 8, 8)

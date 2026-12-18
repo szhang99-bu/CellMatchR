@@ -371,6 +371,13 @@ For a brightfield NDPI, select **Brightfield stain** to keep the original
 colour in the preview and exports. You can draw separate ROIs around multiple
 tissue sections on the same slide.
 
+You draw on a reduced overview. For each hand-drawn ROI, CellMatchR maps the
+polygon vertices into the full-resolution crop and fills the region on that
+pixel grid. The `*_mask_fullres.tif` in `DONOTDELETE-MASK_FOR_VSI/` has the
+same width and height as its image in `exports/`. Keep the overview mask and
+polygon files with it for previews and compatibility with older versions.
+Drawing precision still depends on the detail visible in the overview.
+
 The normal export location is `VSI_Converted_TIFF/` inside the project. If you
 convert the same or another scan later, inspect the output choice: existing
 exports can be replaced or kept in a numbered folder. Step 3 lets you choose
@@ -841,7 +848,7 @@ You can combine any region choice with either review filter.
 
 | Choice | What gets measured |
 |---|---|
-| **Auto** (default) | Drawn slide crops use the saved polygon or a matching older overview mask. The report flags missing slide regions. Other images use the whole image, with additional within-tissue statistics when a tissue mask is available. |
+| **Auto** (default) | Drawn slide crops use the full-resolution mask when available. Earlier exports use the saved polygon or a matching overview mask. The report flags missing slide regions. Other images use the whole image, with additional within-tissue statistics when a tissue mask is available. |
 | **Use ROI** | Only pixels inside the region contribute to counts, area, intensity and IoU. An object crossing the outline contributes only its inside pixels. When both a drawn slide region and a tissue mask are present, CellMatchR uses their intersection. Images with missing, invalid or empty regions are flagged and omitted from measurements. |
 | **Use whole image** | All objects in the saved image or rectangular slide crop are eligible. Tissue masks and drawn slide boundaries are ignored. This keeps the saved masks intact and cannot recover pixels outside an exported crop. |
 

@@ -8,11 +8,11 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 if __package__:
     from .file_paths import read_tiff
-    from .roi_mask_matching import roi_mask_files, roi_match_candidates
+    from .roi_mask_matching import FULLRES_MASK_SUFFIXES, SLIDE_MASK_SUFFIXES, roi_mask_files, roi_match_candidates
     from .slide_signal import read_run_progress
 else:
     from file_paths import read_tiff
-    from roi_mask_matching import roi_mask_files, roi_match_candidates
+    from roi_mask_matching import FULLRES_MASK_SUFFIXES, SLIDE_MASK_SUFFIXES, roi_mask_files, roi_match_candidates
     from slide_signal import read_run_progress
 
 MASK_FOLDER = "DONOTDELETE-MASK_FOR_VSI"
@@ -42,7 +42,7 @@ def slide_roi_for_sample(sample, *, run=None, source=None):
     else:
         return None
     masks = [mask for folder in folders for mask in roi_mask_files(folder)
-             if mask.lower().endswith(("_mask_overview.tif", "_mask_overview.tiff"))]
+             if mask.lower().endswith(SLIDE_MASK_SUFFIXES)]
     match, _ = roi_match_candidates(sample, masks)
     return match
 
@@ -52,7 +52,7 @@ def _crop_vertices(path, size):
     import numpy as np
 
     mask_path = Path(path)
-    vector_path = mask_path.with_name(mask_path.name.rsplit("_mask_overview.", 1)[0] + "_overview.geojson")
+    vector_path = mask_path.with_name(mask_path.name.rsplit("_mask_", 1)[0] + "_overview.geojson")
     try:
         with vector_path.open(encoding="utf-8") as source:
             feature = json.load(source)["features"][0]
@@ -81,6 +81,13 @@ def _crop_vertices(path, size):
 def slide_crop_mask(path, shape):
     """Return the filled region in crop coordinates and its alignment method."""
     import numpy as np
+
+    if str(path).lower().endswith(FULLRES_MASK_SUFFIXES):
+        mask = read_tiff(path)
+        if mask.shape != tuple(shape):
+            raise ValueError(f"Full-resolution slide ROI {mask.shape} does not match crop {tuple(shape)}.")
+        return mask > 0, "full-resolution mask"
+
     from skimage.draw import polygon
 
     size = (shape[1], shape[0])
@@ -115,9 +122,13 @@ def slide_outline(path, size):
         ImageDraw.Draw(outline).line([tuple(point) for point in display], fill=1, width=2)
         return np.asarray(outline)
 
-    mask = _cropped_overview_mask(path, size)
-    if mask is None:
-        return None
+    if str(path).lower().endswith(FULLRES_MASK_SUFFIXES):
+        # Without the vector file, retain the crop margins in the preview.
+        mask = Image.fromarray(read_tiff(path)).resize(size, Image.Resampling.NEAREST)
+    else:
+        mask = _cropped_overview_mask(path, size)
+        if mask is None:
+            return None
     padded = ImageOps.expand(mask, border=2, fill=0)
     eroded = padded.filter(ImageFilter.MinFilter(5)).crop((2, 2, size[0] + 2, size[1] + 2))
     outline = (np.asarray(mask) > 0) & (np.asarray(eroded) == 0)

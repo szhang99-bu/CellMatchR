@@ -197,6 +197,7 @@ class AnalysisReportingTests(unittest.TestCase):
         self.assertIn("percentages require a nonzero denominator", Path(report["report_path"]).read_text())
 
     def test_distinct_names_and_ambiguous_legacy_masks_do_not_take_first_match(self):
+        self.assertEqual(analysis.normalize_name_for_matching("Mouse1_mask_FULLRES.tif"), "mouse1_mask")
         self.make_sample("Mouse1")
         self.make_sample("Animal2")
         masks = self.root / "masks"
@@ -226,6 +227,31 @@ class AnalysisReportingTests(unittest.TestCase):
         self.assertEqual(analysis.find_roi_mask_for_project("Animal2", str(masks)),
                          str(masks / "Animal2.tif"))
         self.assertIsNone(analysis.find_roi_mask_for_project("Mouse1", str(masks)))
+
+    def test_full_resolution_drawn_mask_pairs_without_a_resolution_prompt(self):
+        name = "scan_slice01_roi01_FULLRES_cortex"
+        sample = self.make_sample(name)
+        masks = self.root / "VSI_Converted_TIFF" / "DONOTDELETE-MASK_FOR_VSI"
+        masks.mkdir(parents=True)
+        native = masks / "scan_slice01_roi01_cortex_mask_fullres.tif"
+        expected = np.eye(8, dtype=bool)
+        tifffile.imwrite(native, expected.astype(np.uint8) * 255)
+        tifffile.imwrite(masks / "scan_slice01_roi01_cortex_mask_overview.tif", np.ones((2, 4), np.uint8))
+        launcher = CellMatchrLauncher.__new__(CellMatchrLauncher)
+        launcher.root = None
+        analysis.ROI_MASK_FOLDER = str(masks)
+        for mode in ("auto", "roi"):
+            launcher.config = {"ana_roi_mask_folder": str(masks), "ana_region_mode": mode}
+            with patch("cellmatchr.launcher._ROIMaskChoiceDialog") as chooser:
+                self.assertTrue(launcher._confirm_legacy_roi_matches(str(self.seg_root)))
+                chooser.assert_not_called()
+            summary = {}
+            with patch.object(analysis, "REGION_MODE", mode):
+                boundary, tissue = analysis._measurement_regions(str(sample), name, (8, 8), True, summary)
+            np.testing.assert_array_equal(boundary, expected)
+            self.assertIsNone(tissue)
+            self.assertEqual(summary["roi_mask_file"], native.name)
+            self.assertEqual(summary["roi_area_pixels"], 8)
 
     def test_mismatched_tiff_requires_alignment_and_never_stretches_automatically(self):
         self.make_sample("sample")

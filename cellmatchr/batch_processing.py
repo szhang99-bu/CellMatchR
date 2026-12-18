@@ -14,7 +14,7 @@ from .analysis_measurements import (default_measurements, load_iou_reports, load
 from .config import PROJECT_CONFIG_FILE, channel_model_groups
 from .file_paths import filesystem_path, scan_image_files
 from .legacy_cellpose import segmentation_command
-from .roi_mask_matching import roi_mask_files
+from .roi_mask_matching import SLIDE_MASK_SUFFIXES, roi_mask_files
 from .segmentation_acceleration import AccelerationLimits
 from .slide_signal import is_brightfield
 
@@ -52,7 +52,7 @@ def _input_problem(folder, config, masks=None):
             return "Choose exported slide TIFFs. Convert raw slide scans in Step 2 first."
     elif not images:
         return "No supported microscopy images were found."
-    if any(p.name.lower().endswith(("_mask_overview.tif", "_mask_overview.tiff"))
+    if any(p.name.lower().endswith(SLIDE_MASK_SUFFIXES)
            or masks and p.parent.resolve() == masks for p in images):
         return "The image folder also includes ROI masks. Choose the image exports folder."
     return ""

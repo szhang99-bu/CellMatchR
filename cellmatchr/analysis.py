@@ -20,7 +20,7 @@ if __package__:
     from .analysis_report import add_output_hyperlinks, composite_preview, relative_output_link, write_project_report
     from .slide_signal import read_run_progress, run_is_brightfield
     from .slide_roi_preview import is_drawn_slide_crop, slide_crop_mask, slide_roi_for_sample
-    from .roi_mask_matching import (chosen_roi_path, normalize_name_for_matching, roi_choice_context,
+    from .roi_mask_matching import (SLIDE_MASK_SUFFIXES, chosen_roi_path, normalize_name_for_matching, roi_choice_context,
                                     roi_mask_files, roi_mask_plane, roi_match_candidates, saved_roi_alignment)
     from .file_paths import filesystem_path, matching_paths, prediction_channel, read_tiff
     from .validation_state import get_change_state, get_validation_tsv_path
@@ -34,7 +34,7 @@ else:
     from analysis_report import add_output_hyperlinks, composite_preview, relative_output_link, write_project_report
     from slide_signal import read_run_progress, run_is_brightfield
     from slide_roi_preview import is_drawn_slide_crop, slide_crop_mask, slide_roi_for_sample
-    from roi_mask_matching import (chosen_roi_path, normalize_name_for_matching, roi_choice_context,
+    from roi_mask_matching import (SLIDE_MASK_SUFFIXES, chosen_roi_path, normalize_name_for_matching, roi_choice_context,
                                    roi_mask_files, roi_mask_plane, roi_match_candidates, saved_roi_alignment)
     from file_paths import filesystem_path, matching_paths, prediction_channel, read_tiff
     from validation_state import get_change_state, get_validation_tsv_path
@@ -1156,7 +1156,7 @@ def _drawn_analysis_region(project_folder, name, shape, primary):
             # Large batches can point directly to an external converter folder.
             candidate = find_roi_mask_for_project(name, ROI_MASK_FOLDER)
             if (candidate and os.path.basename(os.path.dirname(candidate)) == "DONOTDELETE-MASK_FOR_VSI"
-                    and candidate.lower().endswith(("_mask_overview.tif", "_mask_overview.tiff"))):
+                    and candidate.lower().endswith(SLIDE_MASK_SUFFIXES)):
                 saved = candidate
         if saved:
             mask, alignment = slide_crop_mask(saved, shape)

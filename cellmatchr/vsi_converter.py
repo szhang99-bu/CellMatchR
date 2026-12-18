@@ -13,6 +13,8 @@ import numpy as np
 import tifffile as tiff
 import sys
 import warnings
+from uuid import uuid4
+import zlib
 
 if not __package__:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -111,6 +113,57 @@ def rasterize_polygon_mask(poly_yx: np.ndarray, shape_hw):
     points = np.vstack((yy.ravel(), xx.ravel())).T
     mask = Path(poly).contains_points(points).reshape(h, w)
     return mask.astype(MASK_DTYPE)
+
+
+def _mask_strips(vertices_yx, height, width, rows):
+    """Fill scanlines at integer pixel centres with bounded working memory."""
+    from skimage.measure import points_in_poly
+
+    y, x = vertices_yx.T
+    y_next, x_next = np.roll(vertices_yx, -1, axis=0).T
+    lower, upper = np.minimum(y, y_next), np.maximum(y, y_next)
+    slopes = np.divide(x_next - x, y_next - y, out=np.zeros_like(x), where=y_next != y)
+    vertex_rows = set(y)
+    vertices_xy = vertices_yx[:, ::-1]
+    for start in range(0, height, rows):
+        strip = np.zeros((min(rows, height - start), width), dtype=np.uint8)
+        for index, line in enumerate(strip):
+            row = start + index
+            if row in vertex_rows:
+                boundary = np.arange(width)
+            else:
+                edges = (lower < row) & (row < upper)
+                crossings = np.sort(x[edges] + (row - y[edges]) * slopes[edges])
+                for left, right in crossings.reshape(-1, 2):
+                    lo = max(0, int(np.ceil(left)))
+                    hi = min(width, int(np.floor(right)) + 1)
+                    if lo < hi:
+                        line[lo:hi] = 255
+                nearest = np.rint(crossings)
+                boundary = nearest[np.abs(crossings - nearest) < 1e-9].astype(int)
+                boundary = boundary[(boundary >= 0) & (boundary < width)]
+            # Use the saved-polygon reader's inclusion rule at exact edge pixels,
+            # where rounding an intersection can otherwise lose a pixel.
+            if boundary.size:
+                points = np.column_stack((boundary, np.full_like(boundary, row)))
+                line[boundary] = points_in_poly(points, vertices_xy) * 255
+        yield zlib.compress(strip, level=1)
+
+
+def write_fullres_roi_mask(path, polygon_yx, scale, crop_xywh):
+    """Rasterize the original vertices directly in the exported TIFF's pixel grid."""
+    x, y, width, height = crop_xywh
+    vertices = np.asarray(polygon_yx, dtype=float) / scale - (y, x)
+    rows = max(1, min(height, (4 * 1024 * 1024) // width))
+    temporary = filesystem_path(os.path.join(os.path.dirname(path), f".mask-{uuid4().hex}.tmp"))
+    try:
+        tiff.imwrite(temporary, _mask_strips(vertices, height, width, rows),
+                     shape=(height, width), dtype=np.uint8, photometric="minisblack",
+                     rowsperstrip=rows, compression="deflate", bigtiff=height * width >= 2**32)
+        os.replace(temporary, filesystem_path(path))
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def get_channel_label(scene, c: int) -> str:
@@ -1456,6 +1509,11 @@ class VSINapariROIApp:
             return []
         self._prepare_scene_export()
 
+        sources = [""] * n
+        if self._slide_tools is not None:
+            from cellmatchr.slide_tools import plugin_roi_sources
+            sources = plugin_roi_sources(self.shapes)
+
         H_ov, W_ov = self.overview.shape[0], self.overview.shape[1]
         slice_idx = self.scene_id + 1
         debug(f"Saving ALL ROI masks for slice {slice_idx}... count={n} overview H,W={H_ov},{W_ov}")
@@ -1502,11 +1560,17 @@ class VSINapariROIApp:
 
             mask = rasterize_polygon_mask(poly, (H_ov, W_ov))
             mask_vis = (mask * 255).astype(np.uint8)
-            mask_path = os.path.join(
+            prefix = os.path.join(
                 self.mask_dir,
-                f"{self._export_base}_slice{slice_idx:02d}_roi{i+1:02d}{suffix_part}_mask_overview.tif"
+                f"{self._export_base}_slice{slice_idx:02d}_roi{i+1:02d}{suffix_part}"
             )
+            mask_path = prefix + "_mask_overview.tif"
             tiff.imwrite(filesystem_path(mask_path), mask_vis, photometric="minisblack", compression=None)
+
+            if not sources[i]:
+                mask_path = prefix + "_mask_fullres.tif"
+                write_fullres_roi_mask(mask_path, poly, self.scale_overview_per_full,
+                                       self._roi_bbox_full_from_polygon(poly))
 
             debug(f"Saved ROI {i+1}: {os.path.basename(mask_path)}")
             saved.append({"roi_idx": i, "mask_path": mask_path})

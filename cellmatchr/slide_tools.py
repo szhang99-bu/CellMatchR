@@ -41,7 +41,7 @@ def _safe_name(value):
     return name
 
 
-def _sources(layer):
+def plugin_roi_sources(layer):
     return list(layer.features[_COLUMN]) if _COLUMN in layer.features else [""] * len(layer.data)
 
 
@@ -49,7 +49,7 @@ def add_named_rois(app, plugin, key, rois):
     if scene_snapshot(app).key != key:
         raise ValueError("The section changed. Match the current section before adding ROIs.")
     layer = app.shapes
-    sources = _sources(layer)
+    sources = plugin_roi_sources(layer)
     existing = {(item["plugin"], item["id"]) for item in map(json.loads, filter(None, sources))}
     polygons, names, colors, added = [], [], [], []
     height, width = app.overview.shape[:2]
@@ -95,7 +95,7 @@ def add_named_rois(app, plugin, key, rois):
 
 
 def write_plugin_exports(app, exports, tag):
-    sources = _sources(app.shapes)
+    sources = plugin_roi_sources(app.shapes)
     rows = []
     for entry in exports:
         index = entry["roi_idx"]

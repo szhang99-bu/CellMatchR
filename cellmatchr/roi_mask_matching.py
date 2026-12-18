@@ -10,12 +10,21 @@ else:
     from file_paths import filesystem_path, is_appledouble_sidecar
 
 
+FULLRES_MASK_SUFFIXES = ("_mask_fullres.tif", "_mask_fullres.tiff")
+OVERVIEW_MASK_SUFFIXES = ("_mask_overview.tif", "_mask_overview.tiff")
+SLIDE_MASK_SUFFIXES = FULLRES_MASK_SUFFIXES + OVERVIEW_MASK_SUFFIXES
+
+
 def normalize_name_for_matching(name):
     name = unicodedata.normalize("NFC", os.path.basename(name)).casefold()
     # Sample names can contain meaningful dots. Strip only known extensions.
     name = re.sub(r"\.(roi|zip|tif|tiff|czi|lif|nd2|oib|oif|png)$", "", name)
     name = re.sub(r"_predict_original_ch\d+(?:_.*)?$", "", name)
-    name = re.sub(r"(?:_mask_overview|_vertices_overview_yx|_overview|_split_ch\d+)$", "", name)
+    # Keep the existing meaning of "_mask_FULLRES" on unrelated external images.
+    if name.endswith("_mask_fullres") and re.search(r"_slice\d+_roi\d+_", name):
+        name = name.removesuffix("_mask_fullres")
+    else:
+        name = re.sub(r"(?:_mask_overview|_vertices_overview_yx|_overview|_split_ch\d+)$", "", name)
     name = re.sub(r"(^|_)fullres(?=_|$)", "_", name)
     return re.sub(r"_+", "_", name).strip("_")
 
@@ -24,9 +33,17 @@ def roi_mask_files(folder):
     if not folder or not os.path.isdir(filesystem_path(folder)):
         return []
     with os.scandir(filesystem_path(folder)) as entries:
-        return sorted(entry.path for entry in entries if not is_appledouble_sidecar(entry.name)
-                      and entry.is_file()
-                      and entry.name.lower().endswith((".tif", ".tiff", ".roi")))
+        masks = sorted(entry.path for entry in entries if not is_appledouble_sidecar(entry.name)
+                       and entry.is_file()
+                       and entry.name.lower().endswith((".tif", ".tiff", ".roi")))
+    # A hand-drawn export also keeps its overview for older readers. Only hide
+    # the paired preview, never a possible match from a different slide or run.
+    if os.path.basename(os.path.normpath(folder)) == "DONOTDELETE-MASK_FOR_VSI":
+        native = {path.rsplit("_mask_", 1)[0] for path in masks
+                  if path.endswith(FULLRES_MASK_SUFFIXES)}
+        masks = [path for path in masks if not (
+            path.endswith(OVERVIEW_MASK_SUFFIXES) and path.rsplit("_mask_", 1)[0] in native)]
+    return masks
 
 
 def roi_match_candidates(sample, mask_files):

@@ -12,7 +12,7 @@ from unittest.mock import patch
 import numpy as np
 import tifffile
 
-from cellmatchr.launcher import _browse_microsam_checkpoint, _validate_microsam_checkpoint
+from cellmatchr.launcher import _browse_microsam_checkpoint, _review_count_text, _validate_microsam_checkpoint
 from cellmatchr.retraining import (collect_source_examples, plan_examples,
                                   project_runs, _prepare_tiles,
                                   microsam_architecture, select_training_labels, training_roi_mask,
@@ -167,6 +167,9 @@ class TrainingWorkflowTests(unittest.TestCase):
                                        result, examples, "", "raw_percentile")
         report = json.loads(report_path.read_text())
         self.assertEqual(report["validation"][0]["review_level"], "mask_correction")
+        self.assertEqual(report["validation"][0]["validated_cell_count"], 0)
+        self.assertEqual(report["validation"][0]["artifact_count"], 0)
+        self.assertEqual(report["comparison"]["before"]["reference_count"], 3)
         self.assertEqual(mask_path.read_bytes(), mask_bytes)
         self.assertEqual(baseline_path.read_bytes(), baseline_bytes)
 
@@ -444,6 +447,8 @@ class TrainingWorkflowTests(unittest.TestCase):
                                        "vit_b_lm", "raw_percentile")
         report = json.loads(report_path.read_text())
         self.assertEqual(report["validation"][0]["before"]["missed_cell"], 2)
+        self.assertEqual(report["validation"][0]["validated_cell_count"], 2)
+        self.assertEqual(report["validation"][0]["artifact_count"], 1)
         self.assertEqual(report["validation"][0]["after"]["missed_cell"], 0)
         self.assertEqual(report["starting_model"], "vit_b_lm")
         scores = report["comparison"]
@@ -456,6 +461,7 @@ class TrainingWorkflowTests(unittest.TestCase):
         with (report_path.parent / "validation_metrics.csv").open(encoding="utf-8-sig") as stream:
             rows = list(csv.DictReader(stream))
         self.assertEqual({row["Scope"] for row in rows}, {"Overall", "Image"})
+        self.assertEqual({(row["Validated cells"], row["Artifacts"]) for row in rows}, {("2", "1")})
         f1 = next(row for row in rows if row["Metric"] == "F1 score (%)" and row["Scope"] == "Image")
         self.assertEqual(float(f1["Change"]), 80)
         self.assertEqual(f1["Change unit"], "percentage points")
@@ -493,9 +499,39 @@ class TrainingWorkflowTests(unittest.TestCase):
         self.assertEqual(report["csv_error"], "unavailable")
         self.assertEqual(report["starting_model"], "cpsam")
         self.assertTrue(report["validation"][0]["roi_applied"])
+        self.assertEqual(report["validation"][0]["validated_cell_count"], 1)
+        self.assertEqual(report["validation"][0]["artifact_count"], 0)
         self.assertEqual(report["comparison"]["before"]["reference_count"], 1)
         self.assertEqual(report["comparison"]["before"]["false_positive"], 0)
         self.assertEqual(report["comparison"]["change"]["f1"], -1)
+
+    def test_review_counts_are_scoped_to_each_example_before_label_selection(self):
+        project, run = self.project("review-counts")
+        self.sample(run, "a")
+        examples, _ = collect_source_examples([
+            {"project": str(project), "seg_run": run.name, "channel": 1}])
+        [example], _ = select_training_labels(examples, ["YES"])
+        patch_example = dict(example, crop=(0, 300, 0, 300))
+        result = dict(backend="cellpose", model_path="trial", name="Trial",
+                      validation_plan={"mode": "patch"}, selected_cell_labels=["YES"],
+                      training_sources=[], training_samples=[], excluded_keys=[], epochs=1, advanced={})
+        with patch("cellmatchr.training_report._predict_mask",
+                   side_effect=lambda raw, *args, **kwargs: np.zeros_like(raw)):
+            path = build_report(project, self.root, result, [example, patch_example], "", "raw_percentile")
+        report = json.loads(path.read_text())
+        full, crop = report["validation"]
+        self.assertEqual((full["validated_cell_count"], full["artifact_count"]), (2, 1))
+        self.assertEqual((crop["validated_cell_count"], crop["artifact_count"]), (1, 0))
+        self.assertEqual(full["before"]["reference_count"], 1)
+        self.assertEqual((report["comparison"]["validated_cell_count"],
+                          report["comparison"]["artifact_count"]), (3, 1))
+        self.assertIn("Validated cells  2", _review_count_text(full))
+        self.assertIn("Artifacts  0", _review_count_text(crop))
+        self.assertEqual(_review_count_text({"before": full["before"]}), "")
+        with (path.parent / "validation_metrics.csv").open(encoding="utf-8-sig") as stream:
+            counts = [(row["Validated cells"], row["Artifacts"], row["Reference cells"])
+                      for row in csv.DictReader(stream) if row["Metric"] == "F1 score (%)"]
+        self.assertEqual(counts, [("3", "1", "2"), ("2", "1", "1"), ("1", "0", "1")])
 
     def test_imported_preview_uses_its_own_colors_and_brightfield_mode(self):
         project, run = self.project("imported")

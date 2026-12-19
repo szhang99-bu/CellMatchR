@@ -1301,6 +1301,14 @@ Both models predict the same validation images or patch with the same
 preprocessing and tile settings, before Step 3 object filters. Where a drawn
 ROI applies, the comparison scores only pixels inside it.
 
+Each reviewed example shows **Validated cells** and **Artifacts** for the
+displayed image or patch, within the ROI when applied. Validated cells are
+individually labeled cells, including labels outside your training selection.
+Artifacts count only objects marked **ARTIFACT**. An erased prediction does
+not count as an artifact. **Reference cells** are the objects used for scoring,
+which can include cells retained during bulk correction without individual
+review. The same counts appear in `validation_metrics.csv` and `report.json`.
+
 CellMatchR matches each prediction to at most one reference cell and vice
 versa, starting with the strongest overlaps. A match requires an intersection
 over union (IoU) of at least 0.50. IoU is the area shared by the two masks

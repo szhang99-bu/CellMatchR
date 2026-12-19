@@ -200,7 +200,27 @@ def compare_scores(records: list[dict]) -> dict:
     before, after = pooled("before"), pooled("after")
     changes = {key: (after[key] - before[key] if None not in (before[key], after[key])
                      else None) for key, *_ in METRICS}
-    return {"before": before, "after": after, "change": changes}
+    result = {"before": before, "after": after, "change": changes}
+    for key in ("validated_cell_count", "artifact_count"):
+        if records and all(row.get(key) is not None for row in records):
+            result[key] = sum(row[key] for row in records)
+    return result
+
+
+def _review_counts(example, labels, roi):
+    """Count distinct saved decisions in the displayed field, before target selection."""
+    foreground = labels > 0
+    if roi is not None:
+        foreground &= roi
+    present = set(np.unique(labels[foreground]).tolist())
+    validated = example.get("validated_ids")
+    if validated is None and example.get("label_ids"):
+        validated = [i for group in example["label_ids"].values() for i in group]
+    artifacts = example.get("rejected_ids")
+    return {
+        "validated_cell_count": len(present.intersection(validated)) if validated is not None else None,
+        "artifact_count": len(present.intersection(artifacts)) if artifacts is not None else None,
+    }
 
 
 def _write_comparison_csv(path: Path, report: dict) -> None:
@@ -210,7 +230,7 @@ def _write_comparison_csv(path: Path, report: dict) -> None:
         writer.writerow(["Scope", "Project", "Sample", "Channel", "Validation mode",
                          "Starting model", "Retrained model", "Reference type", "ROI applied",
                          "Reference cells", "Metric", "Before", "After", "Change",
-                         "Change unit"])
+                         "Change unit", "Validated cells", "Artifacts"])
 
         def write_rows(scope, entry, comparison):
             for key, label, _, _, percent in METRICS:
@@ -223,7 +243,8 @@ def _write_comparison_csv(path: Path, report: dict) -> None:
                                  report["starting_model"], report["model"],
                                  entry.get("review_level"), entry.get("roi_applied"),
                                  comparison["before"]["reference_count"], label, *values,
-                                 "percentage points" if percent else "objects"])
+                                 "percentage points" if percent else "objects",
+                                 comparison.get("validated_cell_count"), comparison.get("artifact_count")])
 
         write_rows("Overall", {}, report["comparison"])
         for entry in report["validation"]:
@@ -271,6 +292,7 @@ def build_report(project: Path, output: Path, result: dict,
             raw, labels = raw[y0:y1, x0:x1], labels[y0:y1, x0:x1]
             if roi is not None:
                 roi = roi[y0:y1, x0:x1]
+        counts = _review_counts(example, labels, roi)
         truth = np.where(np.isin(labels, example["accepted_ids"]), labels, 0)
         original = _predict_mask(raw, result["backend"], base_model, preprocess,
                                  tile_shape=tile_shape, halo=halo)
@@ -286,6 +308,7 @@ def build_report(project: Path, output: Path, result: dict,
         validation_overlay(raw, trained, folder / f"image_{index+1}_after.png")
         records.append({"project": example["project"], "sample": example["sample"],
                         "channel": example.get("channel", result.get("channel")),
+                        **counts,
                         "roi_applied": roi is not None,
                         "review_level": example.get("review_level", "cell_labels"),
                         "crop": example.get("crop"), "before": before, "after": after,

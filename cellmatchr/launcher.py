@@ -763,6 +763,15 @@ class _AnalysisGuide(tk.Toplevel):
         self.body.yview_moveto(0)
 
 
+def _review_count_text(record):
+    """Older training reports do not separate labeled cells from training targets."""
+    counts = []
+    for key, title in (("validated_cell_count", "Validated cells"), ("artifact_count", "Artifacts")):
+        if record.get(key) is not None:
+            counts.append(f"{title}  {record[key]:,}")
+    return "   ·   ".join(counts)
+
+
 def _training_comparison(parent, report):
     """Display pooled validation scores and keep per-image details accessible."""
     from .training_report import METRICS, compare_scores
@@ -816,6 +825,8 @@ def _training_comparison(parent, report):
     line(f"{len(records)} image{'s' if len(records) != 1 else ''}   ·   "
          f"{total:,} reference cell{'s' if total != 1 else ''}   ·   {target}   ·   "
          f"One-to-one matches at IoU ≥ {before['iou_threshold']:.2f}", SECONDARY_FG)
+    if len(records) > 1 and _review_count_text(scores):
+        line(f"All validation images   ·   {_review_count_text(scores)}", FG, FONT_BOLD)
     if "mask_correction" in levels:
         line("Some reference masks have bulk corrections only. Remaining predictions count as cells without individual verification.", YELLOW)
     if labels:
@@ -848,6 +859,8 @@ def _training_comparison(parent, report):
         if entry.get("roi_applied"):
             level += " inside ROI"
         line(f"Image {index}  ·  {name}  ·  {level}", ACCENT, FONT_BOLD, (8, 1))
+        if counts := _review_count_text(entry):
+            line(f"{counts}   ·   Reference cells  {a['reference_count']:,}")
         if len(records) > 1:
             line(f"F1 {value(a['f1'])} → {value(b['f1'])}     "
                  f"Recall {value(a['recall'])} → {value(b['recall'])}     "
@@ -8076,14 +8089,16 @@ class CellMatchrLauncher:
             else:
                 _training_comparison(result_card, report)
                 if _PIL:
-                    names = ["learning_curve.png"]
-                    for index in range(len(report.get("validation", []))):
-                        names.extend((f"image_{index+1}_reviewed.png",
-                                      f"image_{index+1}_before.png",
-                                      f"image_{index+1}_after.png"))
+                    previews = [("learning_curve.png", "Learning curve")]
+                    for index, entry in enumerate(report.get("validation", [])[:3], 1):
+                        counts = _review_count_text(entry)
+                        title = f"Image {index} · Reviewed" + (f"   ·   {counts}" if counts else "")
+                        previews.extend(((f"image_{index}_reviewed.png", title),
+                                         (f"image_{index}_before.png", f"Image {index} · Before training"),
+                                         (f"image_{index}_after.png", f"Image {index} · After training")))
                     image_row = tk.Frame(result_card, bg=CARD)
                     image_row.pack(fill="x", pady=(8, 4))
-                    for position, name in enumerate(names[:10]):
+                    for position, (name, caption) in enumerate(previews):
                         file = os.path.join(os.path.dirname(report_path), name)
                         if not os.path.isfile(file):
                             continue
@@ -8096,8 +8111,8 @@ class CellMatchrLauncher:
                             cell = tk.Frame(image_row, bg=CARD)
                             cell.grid(row=position // 2, column=position % 2,
                                       sticky="nw", padx=4, pady=4)
-                            tk.Label(cell, text=name.replace("_", " ").removesuffix(".png"),
-                                     bg=CARD, fg=MUTED, font=("Segoe UI", 8)).pack(anchor="w")
+                            tk.Label(cell, text=caption, wraplength=350, justify="left",
+                                     bg=CARD, fg=SECONDARY_FG, font=FONT).pack(anchor="w")
                             tk.Label(cell, image=photo, bg=CARD).pack(anchor="w")
                         except (OSError, ValueError):
                             continue

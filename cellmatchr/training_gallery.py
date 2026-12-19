@@ -239,7 +239,7 @@ def scan_library(sources, limit_to_roi):
         item["can_reserve_patch"] = bool(item["rejected_ids"] or
                                          (item["erased_prediction_ids"] and item["prediction_baseline"]))
         item["label_counts"] = {word: len(ids) for word, ids in item.pop("label_ids").items()}
-        for key in ("accepted_ids", "rejected_ids", "manual_added_ids", "erased_prediction_ids"):
+        for key in ("accepted_ids", "validated_ids", "rejected_ids", "manual_added_ids", "erased_prediction_ids"):
             del item[key]
         item["verified"] = item["review_level"] == "cell_labels"
     return examples, unavailable, skipped, unfinished

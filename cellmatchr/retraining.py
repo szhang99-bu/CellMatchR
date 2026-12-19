@@ -483,10 +483,15 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
         label_ids = ({word: sorted(v for v in accepted if decisions[v] == word)
                       for word in sorted({decisions[v] for v in accepted})}
                      if verified else {})
+        # A label filter can narrow accepted_ids later. Keep the original review
+        # membership for the report, excluding unlabeled bulk corrections.
+        accepted_ids = sorted(accepted)
+        validated_ids = accepted_ids if verified else [v for v in accepted_ids if decisions.get(v)]
         examples.append({"sample": sample.name, "raw": raw, "mask": mask,
                          "roi_only": roi_complete,
                          "review_level": "cell_labels" if verified else "mask_correction",
-                         "accepted_ids": sorted(accepted),
+                         "accepted_ids": accepted_ids,
+                         "validated_ids": validated_ids,
                          "label_ids": label_ids,
                          "manual_added_ids": sorted(accepted_additions),
                          "erased_prediction_ids": sorted(erased_ids),

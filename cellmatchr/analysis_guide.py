@@ -162,8 +162,17 @@ TOPICS = {
          "Under “Measure intensity on”, choose the saved image to sample. For example, select "
          "Channel 1 ROI and Channel 4 to measure a second marker inside each Channel 1 object. "
          "Channel 4 only needs a saved image. Geometry uses the mask alone."),
+        ("Which cells are measured?",
+         "All includes unlabeled cells. Cells marked ARTIFACT are excluded from counts, measurements "
+         "and IoU. Choose a label or group to measure only cells with one of those saved decisions. "
+         "YES + MAYBE pools both labels in one output. All is the only full-set choice. "
+         "The menu includes custom button names and previously saved labels."),
+        ("How are labels matched?",
+         "Labels belong to the ROI source, even when measuring another intensity channel. For unions "
+         "and intersections, each source mask is filtered before the masks are combined. The separate "
+         "IoU report uses all remaining cells after artifact removal."),
         ("What gets saved?",
-         "Click “Add or update output” for each combination. If the ROI source and intensity channel "
+         "Click “Add or update output” for each combination. If the ROI source, cell labels and intensity channel "
          "match an existing row, that row is replaced. Double-click a row to edit it. Only rows in Selected outputs are "
          "scheduled. Defaults measure area, mean, minimum and maximum on each predicted channel itself."),
         ("How to use this guide",
@@ -215,12 +224,13 @@ TOPICS = {
          "in each image. The project workbook shows the total across images. For an area-only "
          "output, look for channel_1_roi_count."),
         ("What counts as one object?",
-         "Each remaining mask ID or connected region counts once per output. Saved ARTIFACT "
-         "decisions exclude predictions when applied. YES, NO and MAYBE all remain in the count. "
-         "Measuring the same objects on two intensity channels gives two counts. Avoid adding them together."),
+         "Each remaining mask ID or connected region counts once per output. The Cell counts sheet "
+         "in both workbooks counts source IDs once per channel and region, with a separate tally for "
+         "excluded artifacts. Groups can share cells. Avoid adding their counts together."),
         ("One row per object and output",
          "Open the sample’s analysis subfolder in Segmentation. In *_measurements.csv, filter "
-         "measurement first, then use roi_source, roi_id and intensity_channel. inside_roi can "
+         "measurement first, then use roi_source, roi_id and intensity_channel. cell_labels gives the "
+         "requested group. decision gives the saved label for single-channel objects. inside_roi can "
          "be blank when no boundary applies. Blank metrics can also belong to a different output."),
         ("One row per image",
          "In Analysis/combined_analysis_summary.xlsx, _count includes all measured objects for "

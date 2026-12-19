@@ -3,6 +3,7 @@
 from html import escape
 import os
 from pathlib import Path
+from urllib.parse import unquote
 
 import numpy as np
 import pandas as pd
@@ -11,8 +12,10 @@ from scipy.ndimage import binary_dilation
 from skimage.segmentation import find_boundaries
 
 if __package__:
+    from .analysis_measurements import label_title
     from .file_paths import filesystem_path
 else:
+    from analysis_measurements import label_title
     from file_paths import filesystem_path
 
 
@@ -27,8 +30,15 @@ IOU_COLORS = ((255, 220, 67), (80, 250, 213), (255, 162, 76), (249, 255, 169))
 
 
 def metric_label(key):
-    tail = key.replace("_intensity_ch", " · intensity ch ").replace("_average_", " · mean ")
-    return tail.replace("_", " ")
+    def readable(part):
+        return part.replace("_intensity_ch", " · intensity ch ").replace("_average_", " · mean ").replace("_", " ")
+
+    source, marker, rest = key.partition("_labels_")
+    if marker:
+        labels, _, result = rest.partition("_")
+        title = label_title([unquote(word) for word in labels.split("+")])
+        return f"{readable(source)} · {title} · {readable(result)}"
+    return readable(key)
 
 
 def project_statistics(images, metric_columns):
@@ -148,9 +158,29 @@ def _file_locations(items):
         for title, path in items) + "</dl>"
 
 
-def write_project_report(output, images, metric_columns, first, totals, iou=()):
+def write_counts_sheet(writer, counts):
+    counts.to_excel(writer, sheet_name="Cell counts", index=False)
+    sheet = writer.sheets["Cell counts"]
+    sheet.freeze_panes = "B2"
+    sheet.auto_filter.ref = sheet.dimensions
+    for column in sheet.columns:
+        width = max(len(str(cell.value)) for cell in column)
+        sheet.column_dimensions[column[0].column_letter].width = min(60, max(12, width + 5))
+
+
+def write_project_report(output, images, metric_columns, first, totals, iou=(), cell_counts=None):
     output = Path(output)
     numeric = project_statistics(images, metric_columns)
+    counts_html = ""
+    if cell_counts is not None and not cell_counts.empty:
+        channel_totals = (cell_counts.drop(columns=["Project", "Image"])
+                          .groupby(["Channel", "Region"], as_index=False).sum(numeric_only=True))
+        counts_html = (
+            "<section><h2>Cell counts by review label</h2>"
+            "<p>The total includes unlabeled cells. Cells marked ARTIFACT are excluded from "
+            "totals, measurements and IoU. Each source object is counted once per channel and region, "
+            "even when it appears in several outputs. Regions may overlap.</p>"
+            f'<div class="scroll">{channel_totals.to_html(index=False)}</div></section>')
     iou_notes = ""
     iou_settings = []
     if iou:
@@ -174,6 +204,8 @@ def write_project_report(output, images, metric_columns, first, totals, iou=()):
                           f"{escape(titles)}. Intensity channels {escape(intensity)}. {result}.</p>")
     with pd.ExcelWriter(filesystem_path(output / PROJECT_WORKBOOK), engine="openpyxl") as writer:
         pd.DataFrame([totals]).to_excel(writer, sheet_name="Project totals", index=False)
+        if counts_html:
+            write_counts_sheet(writer, channel_totals)
         numeric.to_excel(writer, sheet_name="Project measurements", index=False)
         if iou_settings:
             pd.DataFrame(iou_settings).to_excel(writer, sheet_name="IoU settings", index=False)
@@ -188,6 +220,7 @@ def write_project_report(output, images, metric_columns, first, totals, iou=()):
                 f'<li><i style="background:{color}"></i>{escape(label)}</li>' for label, color in legend)
             caption = ("Source channels " + ", ".join(map(str, channels)) + " · colour composite"
                        if channels else "Analyzed ROI outlines")
+            caption += " · all source outlines after artifact removal"
             preview = (f'<figure><img src="{PREVIEW}" alt="Source image with analyzed ROI and IoU outlines">'
                        f'<figcaption>{caption}</figcaption>'
                        f'<ul class="legend">{legend_html}</ul></figure>')
@@ -237,6 +270,7 @@ table{{border-collapse:collapse;width:100%;border:none}}th,td{{padding:7px 10px;
 <section aria-label="Analysis completion"><div class="cards">{cards}</div>
 <p class="location"><strong>Individual-image analysis outputs are in the Segmentation folder.</strong> Open the appropriate sample’s analysis subfolder for its per-object CSV and IoU tables. Imported samples have their own Segmentation folders under Analysis_Inputs.</p>
 {paths}</section>
+{counts_html}
 <section><h2>Project-wide measurements</h2>{iou_notes}<p>Each image contributes one value to these averages. Count totals sum the images with that result.</p><div class="scroll">{table}</div></section>
 <section><h2>First analyzed image</h2><div class="content">{preview}<div class="scroll">{first_details}</div></div></section>
 </main></body></html>''')

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from itertools import combinations
+from urllib.parse import quote
+
 if __package__:
     from .analysis_inputs import image_channels, image_folders
 else:
@@ -30,6 +33,7 @@ METRICS = {
     "kurtosis": ("Excess kurtosis", ("intensity_excess_kurtosis",), True),
 }
 DEFAULT_METRICS = ("area", "mean", "min_max")
+DEFAULT_LABELS = ("YES", "NO", "MAYBE")
 SLIDE_AXES = {"centroid_x": 0, "centroid_y": 1, "center_of_mass_x": 0,
               "center_of_mass_y": 1, "left_x": 0, "top_y": 1}
 
@@ -69,12 +73,34 @@ def discover_channels(run_folder):
     return predicted, original
 
 
+def label_order(word):
+    return (DEFAULT_LABELS.index(word) if word in DEFAULT_LABELS else len(DEFAULT_LABELS), word)
+
+
+def label_groups(words):
+    """All represents the full set. Show each smaller combination exactly once."""
+    unique = {word.strip().upper() for word in words} - {"", "ARTIFACT"}
+    ordered = sorted(unique, key=label_order)
+    return [()] + [group for size in range(1, len(ordered)) for group in combinations(ordered, size)]
+
+
+def label_title(labels):
+    return " + ".join(f'“{word}”' if "+" in word or word.upper() == "ALL" or word.startswith("=") else word
+                      for word in labels) if labels else "All"
+
+
+def label_token(word):
+    # Escape separators so a custom label like "A+B" cannot collide with A and B.
+    return quote(word, safe="").replace("_", "%5F")
+
+
 @dataclass(frozen=True)
 class Measurement:
     operation: str
     channels: tuple
     intensity_channel: int | None
     metrics: tuple
+    labels: tuple = ()
 
     @property
     def source(self):
@@ -89,7 +115,18 @@ class Measurement:
     @property
     def key(self):
         suffix = f"_intensity_ch{self.intensity_channel}" if self.intensity_channel is not None else ""
+        if self.labels:
+            suffix += "_labels_" + "+".join(map(label_token, self.labels))
         return self.source_key + suffix
+
+    @property
+    def overlay_key(self):
+        if not self.labels:
+            return self.source_key
+        # Bound filenames even with long custom labels. Intensity does not change the mask.
+        token = "+".join(map(label_token, self.labels))
+        return self.source_key + "_labels_" + (token if len(token) <= 48 else
+                                               sha256(token.encode()).hexdigest()[:16])
 
     def columns(self, *, slide=False):
         for metric in self.metrics:
@@ -99,11 +136,14 @@ class Measurement:
                     yield f"slide_{column}"
 
     def config(self):
-        return {"operation": self.operation, "channels": list(self.channels),
-                "intensity_channel": self.intensity_channel, "metrics": list(self.metrics)}
+        record = {"operation": self.operation, "channels": list(self.channels),
+                  "intensity_channel": self.intensity_channel, "metrics": list(self.metrics)}
+        if self.labels:
+            record["labels"] = list(self.labels)
+        return record
 
 
-def measurement(operation, channels, intensity_channel, metrics):
+def measurement(operation, channels, intensity_channel, metrics, labels=()):
     channels = tuple(sorted(channels))
     if (not channels or len(set(channels)) != len(channels)
             or any(type(channel) is not int or channel < 0 for channel in channels)
@@ -119,7 +159,12 @@ def measurement(operation, channels, intensity_channel, metrics):
             raise ValueError("Choose the original image channel for intensity measurements.")
     else:
         intensity_channel = None
-    return Measurement(operation, channels, intensity_channel, metrics)
+    if not isinstance(labels, (tuple, list)) or any(
+            not isinstance(word, str) or not word.strip() or word.strip().upper() == "ARTIFACT"
+            for word in labels):
+        raise ValueError("Choose valid cell labels. ARTIFACT is always excluded.")
+    chosen = tuple(sorted({word.strip().upper() for word in labels}, key=label_order))
+    return Measurement(operation, channels, intensity_channel, metrics, chosen)
 
 
 def load_measurements(records):
@@ -131,14 +176,30 @@ def load_measurements(records):
             raise ValueError("Invalid measurement in the saved plan.")
         try:
             spec = measurement(item["operation"], item["channels"],
-                               item.get("intensity_channel"), item["metrics"])
+                               item.get("intensity_channel"), item["metrics"], item.get("labels", ()))
         except (KeyError, TypeError) as exc:
             raise ValueError("Invalid measurement in the saved plan.") from exc
         previous = plan.get(spec.key)
         if previous:
-            spec = measurement(*spec.source, spec.intensity_channel, previous.metrics + spec.metrics)
+            spec = measurement(*spec.source, spec.intensity_channel, previous.metrics + spec.metrics,
+                               spec.labels)
         plan[spec.key] = spec
     return list(plan.values())
+
+
+def consolidate_groups(plan, available_labels):
+    """Collapse a redundant full group with All, without widening a lone saved filter."""
+    all_sources = {(spec.source, spec.intensity_channel) for spec in plan if not spec.labels}
+    words = {word.strip().upper() for word in available_labels} - {"", "ARTIFACT"}
+    if not all_sources or not words:
+        return plan
+    records = []
+    for spec in plan:
+        item = spec.config()
+        if (spec.source, spec.intensity_channel) in all_sources and set(spec.labels) == words:
+            item.pop("labels")
+        records.append(item)
+    return load_measurements(records)
 
 
 def default_measurements(channels):
@@ -175,13 +236,24 @@ def combine_rois(label_images, operation):
     return label(foreground, connectivity=2)
 
 
-def measure_regions(labels, intensity, tissue_mask, tissue_rule, spec, *, slide_origin=None):
+def filter_labels(labels, decisions, selected):
+    """Filter by source mask ID before combining channels or sampling raw intensity."""
+    if not selected:
+        return labels
     import numpy as np
-    import pandas as pd
+    keep = [key for key, word in decisions.items() if word in selected]
+    if not keep:
+        return np.zeros_like(labels)
+    return np.where(np.isin(labels, keep), labels, 0)
+
+
+def _source_regions(labels, tissue_mask, tissue_rule):
+    """Yield the original mask IDs and the same ROI membership for counts and measurements."""
+    import numpy as np
     from skimage.measure import regionprops
 
-    if labels.ndim != 2 or (intensity is not None and intensity.shape != labels.shape):
-        raise ValueError("The prediction mask and original intensity image must have matching 2-D dimensions.")
+    if labels.ndim != 2:
+        raise ValueError("Prediction masks must be 2-D.")
     if tissue_mask is not None and tissue_mask.shape != labels.shape:
         raise ValueError("The tissue ROI and predicted mask have different dimensions.")
     if labels.dtype.kind not in "iu" or (labels.dtype.kind == "i" and labels.min() < 0):
@@ -195,9 +267,6 @@ def measure_regions(labels, intensity, tissue_mask, tissue_rule, spec, *, slide_
     else:
         ids = None
 
-    titles = ("measurement", "roi_source", "roi_id", "intensity_channel", "inside_roi")
-    columns = list(spec.columns())
-    rows = []
     for region in regionprops(labels):
         inside = None
         if tissue_mask is not None:
@@ -207,6 +276,47 @@ def measure_regions(labels, intensity, tissue_mask, tissue_rule, spec, *, slide_
                 y, x = (int(round(value)) for value in region.centroid)
                 inside = bool(tissue_mask[y, x])
         roi_id = region.label if ids is None else int(ids[region.label - 1])
+        yield roi_id, region, inside
+
+
+def cell_counts(labels, decisions, tissue_mask, tissue_rule, label_names=None):
+    """Count each source ID once, including only artifacts present in this field."""
+    from collections import Counter
+    import numpy as np
+
+    groups = [Counter()]
+    if tissue_mask is None:
+        groups[0].update(decisions.get(i, "") for i in np.unique(labels) if i > 0)
+    else:
+        groups.append(Counter())
+        for i, _, inside in _source_regions(labels, tissue_mask, tissue_rule):
+            word = decisions.get(i, "")
+            groups[0][word] += 1
+            if inside:
+                groups[1][word] += 1
+    names = label_names or {}
+    custom = sorted((set(decisions.values()) | set(names)) - set(DEFAULT_LABELS) - {"", "ARTIFACT"})
+    for counts in groups:
+        artifacts = counts.pop("ARTIFACT", 0)
+        # Pair stable Summary column suffixes with headings for the compact counts table.
+        result = [("total_count", "Total cells", sum(counts.values()))]
+        result.extend((f"validation_{word.lower()}_count", word, counts[word]) for word in DEFAULT_LABELS)
+        result.extend((f"custom_{label_token(word)}_count", f"Label · {names.get(word, word)}", counts[word])
+                      for word in custom)
+        result.append(("unlabeled_count", "Unlabeled", counts[""]))
+        result.append(("artifacts_removed", "ARTIFACT excluded", artifacts))
+        yield result
+
+
+def measure_regions(labels, intensity, tissue_mask, tissue_rule, spec, *, slide_origin=None):
+    import numpy as np
+    import pandas as pd
+    if intensity is not None and intensity.shape != labels.shape:
+        raise ValueError("The prediction mask and original intensity image must have matching 2-D dimensions.")
+    titles = ("measurement", "roi_source", "roi_id", "intensity_channel", "inside_roi")
+    columns = list(spec.columns())
+    rows = []
+    for roi_id, region, inside in _source_regions(labels, tissue_mask, tissue_rule):
         values = ()
         if intensity is not None:
             coords = region.coords

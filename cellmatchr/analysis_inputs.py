@@ -15,14 +15,14 @@ if __package__:
     from .roi_mask_matching import roi_mask_files, roi_match_candidates
     from .roi_review import cached_roi_ids, index_review_region, roi_review_complete
     from .slide_roi_preview import DRAWN_MASK_NAME, IMPORTED_CROP, is_drawn_slide_crop, slide_crop_mask, slide_crop_xywh, slide_roi_for_sample
-    from .validation_state import get_change_state
+    from .validation_state import get_change_state, saved_review_rows
 else:
     from channel_checks import blocked_samples
     from file_paths import filesystem_path, prediction_channel, read_tiff, write_json_atomically
     from roi_mask_matching import roi_mask_files, roi_match_candidates
     from roi_review import cached_roi_ids, index_review_region, roi_review_complete
     from slide_roi_preview import DRAWN_MASK_NAME, IMPORTED_CROP, is_drawn_slide_crop, slide_crop_mask, slide_crop_xywh, slide_roi_for_sample
-    from validation_state import get_change_state
+    from validation_state import get_change_state, saved_review_rows
 
 
 IMPORTS_FOLDER = "Analysis_Inputs"
@@ -92,6 +92,23 @@ def analysis_samples(project, primary, records):
                 seen.add(canonical)
                 samples.append((title, path, run == primary))
     return samples
+
+
+def saved_label_names(samples, cancelled=None):
+    """Read historical review labels without opening or hashing the image files."""
+    names = {}
+    for path, channel in samples:
+        if cancelled is not None and cancelled():
+            break
+        try:
+            rows = saved_review_rows(path, channel)
+        except (OSError, ValueError):
+            continue
+        for row in rows.values():
+            word = row["Decision"].strip()
+            if word and word.upper() != "ARTIFACT":
+                names.setdefault(word.upper(), word)
+    return names
 
 
 def image_review_scope(sample, channels):

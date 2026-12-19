@@ -21,6 +21,9 @@ from matplotlib.colors import LinearSegmentedColormap
 if __package__:
     from .channel_checks import blocked_samples
     from .cell_mask_editor import merge_cell_crop
+    from .decision_profiles import (ARTIFACT_WORD, MAX_DECISIONS, PROFILE_SUFFIX, RESERVED_KEYS,
+                                    ROI_HIDE_KEYS, VAL_BUTTONS_FILE, active_decisions, load_profile,
+                                    save_profile, validate_decisions)
     from .file_paths import matching_paths, prediction_channel, read_tiff
     from .roi_review import cached_roi_ids, has_review_region, index_review_region, roi_review_complete
     from .validation_state import (
@@ -31,6 +34,9 @@ if __package__:
 else:
     from channel_checks import blocked_samples
     from cell_mask_editor import merge_cell_crop
+    from decision_profiles import (ARTIFACT_WORD, MAX_DECISIONS, PROFILE_SUFFIX, RESERVED_KEYS,
+                                    ROI_HIDE_KEYS, VAL_BUTTONS_FILE, active_decisions, load_profile,
+                                    save_profile, validate_decisions)
     from file_paths import matching_paths, prediction_channel, read_tiff
     from roi_review import cached_roi_ids, has_review_region, index_review_region, roi_review_complete
     from validation_state import (
@@ -130,68 +136,16 @@ CONFIG_FILE = ".roi_verifier_config"
 # Users may rename the decision words and reassign their keyboard shortcuts
 # (up to 6).  ARTIFACT is fixed: it is always present, always bound to Shift,
 # and nothing else may use Shift. Down saves and advances. Z hides outlines.
-VAL_BUTTONS_FILE = os.path.expanduser("~/.cellmatchr/validator_buttons.json")
-DEFAULT_DECISIONS = [
-    {"word": "YES",   "key": "Left"},
-    {"word": "NO",    "key": "Right"},
-    {"word": "MAYBE", "key": "Up", "review_default": True},
-]
-ARTIFACT_WORD = "ARTIFACT"
-FIXED_DECISION_KEYS = {"Shift", "Shift_L", "Shift_R", "Down"}
-ROI_HIDE_KEYS = ("z", "Z")
-RESERVED_KEYS = FIXED_DECISION_KEYS.union(ROI_HIDE_KEYS)
-MAX_DECISIONS = 6
-DECISION_COLORS = ["#40a02b", "#d20f39", "#fe640b", "#1e88e5", "#8e44ad", "#b8860b"]
 SHOW_DECISION_NOTICE = True
 
 
 def load_decisions():
-    """Load the user's custom decision buttons, or the defaults."""
-    try:
-        if os.path.exists(VAL_BUTTONS_FILE):
-            with open(VAL_BUTTONS_FILE) as f:
-                profile = json.load(f)
-            out = []
-            for c in profile.get("categories", [])[:MAX_DECISIONS]:
-                w = str(c.get("word", "")).strip()
-                k = str(c.get("key", "")).strip()
-                # Keep buttons with a legacy Z assignment available by mouse.
-                if w and k and w.upper() != ARTIFACT_WORD and k not in FIXED_DECISION_KEYS:
-                    out.append({"word": w, "key": k})
-            if out:
-                if "review_default" in profile:
-                    preferred = next((c for c in out if c["word"] == profile["review_default"]), None)
-                else:
-                    # Older profiles only saved the word and shortcut.
-                    preferred = next((c for c in out if c["word"].upper() == "MAYBE"), None)
-                    if preferred is None:
-                        preferred = next((c for c in out if c["key"] == "Up"), None)
-                    if preferred is None and len(out) >= 3:
-                        preferred = out[2]
-                if preferred is not None:
-                    preferred["review_default"] = True
-                for i, c in enumerate(out):
-                    c["color"] = DECISION_COLORS[i % len(DECISION_COLORS)]
-                return out
-    except Exception as e:
-        print(f"[validator] Could not read {VAL_BUTTONS_FILE}: {e}")
-    out = [dict(d) for d in DEFAULT_DECISIONS]
-    for i, c in enumerate(out):
-        c["color"] = DECISION_COLORS[i % len(DECISION_COLORS)]
-    return out
+    return active_decisions(VAL_BUTTONS_FILE)
 
 
 def save_decisions(cats):
-    """Persist the custom decision buttons to ~/.cellmatchr/validator_buttons.json."""
-    try:
-        os.makedirs(os.path.dirname(VAL_BUTTONS_FILE), exist_ok=True)
-        with open(VAL_BUTTONS_FILE, "w") as f:
-            json.dump({
-                "categories": [{"word": c["word"], "key": c["key"]} for c in cats],
-                "review_default": next((c["word"] for c in cats if c.get("review_default")), ""),
-            }, f, indent=2)
-    except Exception as e:
-        print(f"[validator] Could not save decision buttons: {e}")
+    Path(VAL_BUTTONS_FILE).parent.mkdir(parents=True, exist_ok=True)
+    save_profile(VAL_BUTTONS_FILE, cats, portable=False)
 
 
 # =============================================================================
@@ -731,7 +685,7 @@ class RoiVerifierApp:
         """Bind each decision's key; ARTIFACT→Shift and Save&Next→Down are fixed."""
         for k in getattr(self, "_bound_keys", []):
             try:
-                self.root.unbind(f"<{k}>")
+                self.root.unbind(f"<KeyPress-{k}>")
             except Exception:
                 pass
         self._bound_keys = []
@@ -740,7 +694,7 @@ class RoiVerifierApp:
             if key in RESERVED_KEYS:
                 continue
             try:
-                self.root.bind(f"<{key}>", lambda e, w=word: self._key_decision(w))
+                self.root.bind(f"<KeyPress-{key}>", lambda e, w=word: self._key_decision(w))
                 self._bound_keys.append(key)
             except Exception as ex:
                 print(f"[validator] Could not bind key '{key}': {ex}")
@@ -858,34 +812,61 @@ class RoiVerifierApp:
         ttk.Label(dlg, textvariable=note, wraplength=440).grid(
             row=3, column=0, columnspan=3, padx=14, sticky="w")
 
-        def do_save():
-            cats, seen_w, seen_k = [], set(), set()
-            for row in cust_rows:
-                w, k = row["word"].get().strip(), row["key"]
-                if not w or not k:
-                    messagebox.showwarning("Incomplete", "Every button needs a word and a key.", parent=dlg); return
-                if w.upper() == ARTIFACT_WORD:
-                    messagebox.showwarning("Reserved", "'ARTIFACT' is reserved — it always exists.", parent=dlg); return
-                if k in RESERVED_KEYS:
-                    messagebox.showwarning("Reserved key", "Shift, Down, and Z are reserved.", parent=dlg); return
-                if w.upper() in seen_w:
-                    messagebox.showwarning("Duplicate word", f"'{w}' is used more than once.", parent=dlg); return
-                if k.lower() in seen_k:
-                    messagebox.showwarning("Duplicate key", f"Key '{k}' is used more than once.", parent=dlg); return
-                seen_w.add(w.upper()); seen_k.add(k.lower())
-                cats.append({"word": w, "key": k, "review_default": row["review_default"]})
-            if not (1 <= len(cats) <= MAX_DECISIONS):
-                messagebox.showwarning("Count", f"Use between 1 and {MAX_DECISIONS} buttons.", parent=dlg); return
-            for i, c in enumerate(cats):
-                c["color"] = DECISION_COLORS[i % len(DECISION_COLORS)]
-            self.decisions = cats
+        def draft():
+            stop_capture()
+            return validate_decisions([{"word": row["word"].get(), "key": row["key"],
+                                        "review_default": row["review_default"]} for row in cust_rows])
+
+        def apply_profile(cats):
             save_decisions(cats)
+            self.decisions = cats
             self._build_decision_buttons()
+            if self.decision_var.get() and self.decision_var.get() not in self._decision_btns:
+                self.decision_var.set("")
+                self.decision_status_label.config(text="Choose a decision", foreground=FG_COLOR)
             dlg.destroy()
 
-        btns = ttk.Frame(dlg); btns.grid(row=4, column=0, columnspan=3, padx=14, pady=(8, 14), sticky="e")
+        def do_save():
+            try:
+                apply_profile(draft())
+            except (OSError, ValueError) as exc:
+                messagebox.showwarning("Could not apply decisions", str(exc), parent=dlg)
+
+        types = [("CellMatchR decision profile", f"*{PROFILE_SUFFIX}")]
+
+        def export_profile():
+            try:
+                cats = draft()
+                path = filedialog.asksaveasfilename(parent=dlg, title="Save decision profile",
+                                                   defaultextension=PROFILE_SUFFIX, filetypes=types)
+                if path:
+                    save_profile(path, cats)
+                    note.set(f"Saved {Path(path).name}. Click Apply to use these buttons.")
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Could not save profile", str(exc), parent=dlg)
+
+        def import_profile():
+            path = filedialog.askopenfilename(parent=dlg, title=f"Load decision profile ({PROFILE_SUFFIX})",
+                                              filetypes=types)
+            if not path:
+                return
+            try:
+                apply_profile(load_profile(path))
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Could not load profile", str(exc), parent=dlg)
+
+        profiles = ttk.LabelFrame(dlg, text=f"Decision profiles ({PROFILE_SUFFIX})", padding=8)
+        profiles.grid(row=4, column=0, columnspan=3, padx=14, pady=(6, 0), sticky="ew")
+        ttk.Button(profiles, text="Save profile…", command=export_profile).grid(row=0, column=0, sticky="w")
+        ttk.Button(profiles, text="Load profile…", command=import_profile).grid(row=0, column=1, sticky="w")
+        ttk.Label(profiles, text=f"Load a {PROFILE_SUFFIX} file to apply its labels and shortcuts.\n"
+                                 "Previously saved decisions stay unchanged.",
+                  justify="left").grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        btns = ttk.Frame(dlg)
+        btns.grid(row=5, column=0, columnspan=3, padx=14, pady=(8, 14), sticky="e")
         ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(btns, text="Save", command=do_save).pack(side=tk.LEFT)
+        ttk.Button(btns, text="Apply", command=do_save).pack(side=tk.LEFT)
 
     def on_slider_change(self, val):
         if not self.is_updating and not self._slider_entry_syncing:

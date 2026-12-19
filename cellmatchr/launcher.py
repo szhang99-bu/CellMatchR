@@ -19,9 +19,11 @@ from tkinter import ttk, filedialog, scrolledtext, messagebox, simpledialog
 
 from .analysis_guide import TOPICS, guide_sections
 from .analysis_import_dialog import AnalysisMaskDialog
+from .analysis_label_picker import LabelPicker
 from .analysis_inputs import (analysis_samples, image_review_scope, image_channels, import_external_images,
                               import_project_run, sample_output_subfolder)
-from .analysis_measurements import (DEFAULT_METRICS, METRICS, default_measurements, iou_input_channels,
+from .analysis_measurements import (DEFAULT_METRICS, METRICS, consolidate_groups, default_measurements,
+                                    iou_input_channels,
                                     load_iou_reports, load_measurements, measurement, measurement_plan_problem,
                                     parse_iou, roi_sources, roi_title)
 from .batch_processing import (BATCH_FOLDER, automatic_batch_masks, batch_input_folder,
@@ -2103,7 +2105,7 @@ class CellMatchrLauncher:
                 rf"^{re.escape(sample)}_(?:summary\.csv|measurements\.csv|iou(?:_ch\d+_ch\d+)?_matches\.csv|"
                 r"(?:channel_\d+|cell_of_interest|protein_marker)_object_table\.csv|"
                 r"channel_\d+_to_channel_\d+_(?:matches|iou_candidates)\.csv|"
-                r"(?:channel_\d+_roi|(?:intersection|union)_ch[\d_]+)_QC_overlay\.tif|"
+                r"(?:channel_\d+_roi|(?:intersection|union)_ch[\d_]+(?:_labels_[a-zA-Z0-9%+~.-]+)?)_QC_overlay\.tif|"
                 r"roi_mask_resized\.tif|QC_(?:overlay|roi_preview)\.(?:tif|png))$"
             )
             for base in bases:
@@ -5808,6 +5810,15 @@ class CellMatchrLauncher:
                            bg=CARD, fg=FG, activebackground=CARD, selectcolor=CARD,
                            font=FONT, command=lambda: update_form()).grid(
                                row=index // 2, column=index % 2, sticky="w")
+        label_row = tk.Frame(right, bg=CARD)
+        label_row.pack(fill="x", pady=(10, 4))
+        tk.Label(label_row, text="Cell labels", bg=CARD, fg=FG, font=FONT_BOLD).pack(side="left", padx=(0, 8))
+        label_picker = LabelPicker(label_row)
+        label_picker.pack(side="left")
+        self._bind_combobox_scroll(label_picker)
+        tk.Label(right, text="All includes unlabeled cells. Cells marked ARTIFACT are automatically "
+                            "excluded from counts, measurements and IoU.",
+                 bg=CARD, fg=SECONDARY_FG, font=FONT, wraplength=430, justify="left").pack(anchor="w")
         ttk.Button(right, text="Add or update output", command=lambda: add_output()).pack(anchor="w", pady=(6, 8))
 
         tk.Frame(card, bg=SECONDARY_FG, height=1).pack(fill="x", pady=(12, 14))
@@ -5826,11 +5837,12 @@ class CellMatchrLauncher:
         empty_sources.heading("source", text="ROI source", anchor="w")
         empty_sources.column("source", width=1, stretch=True)
         plan_list = ttk.Treeview(table_frame, style="Analysis.Treeview", show="headings",
-                                 columns=("source", "intensity", "metrics"), height=4,
+                                 columns=("source", "labels", "intensity", "metrics"), height=4,
                                  selectmode="browse")
-        for key, title, width in (("source", "ROI source", 255),
-                                   ("intensity", "Intensity channel", 150),
-                                   ("metrics", "Measurements", 430)):
+        for key, title, width in (("source", "ROI source", 175),
+                                   ("labels", "Cell labels", 156),
+                                   ("intensity", "Intensity channel", 134),
+                                   ("metrics", "Measurements", 370)):
             plan_list.heading(key, text=title, anchor="w")
             plan_list.column(key, width=width, minwidth=90, stretch=key == "metrics")
         ybar = ttk.Scrollbar(table_frame, orient="vertical", command=plan_list.yview)
@@ -5855,7 +5867,7 @@ class CellMatchrLauncher:
             needs_raw = any(checked[key].get() for key, value in METRICS.items() if value[2])
             raw_picker.config(state="readonly" if needs_raw and originals else "disabled")
 
-        def show_plan():
+        def show_plan(review_sources=None):
             plan_list.delete(*plan_list.get_children())
             try:
                 records = self.config.get("ana_measurements")
@@ -5863,16 +5875,24 @@ class CellMatchrLauncher:
                 problem = measurement_plan_problem(plan, self._ana_predicted, self._ana_original) if plan else ""
             except ValueError as exc:
                 plan, problem = [], str(exc)
+            if review_sources is not None:
+                label_picker.reset(review_sources, plan)
+            if label_picker.worker is None:
+                plan = consolidate_groups(plan, label_picker.names)
             displayed[:] = plan
+            plan_list.configure(height=min(8, max(4, len(plan))))
             for index, spec in enumerate(plan):
                 labels = "Count, " + ", ".join(METRICS[key][0] for key in spec.metrics)
                 intensity = f"Channel {spec.intensity_channel}" if spec.intensity_channel is not None else "—"
-                plan_list.insert("", tk.END, iid=str(index), values=(roi_title(*spec.source), intensity, labels))
+                plan_list.insert("", tk.END, iid=str(index),
+                                 values=(roi_title(*spec.source), label_picker.title(spec.labels), intensity, labels))
             remove_button.config(state="disabled")
             hint.config(text=problem if self._ana_predicted else "Choose a run with saved prediction masks.")
             on_change()
 
         def save_plan(plan):
+            if plan is None:
+                label_picker.select(())
             self.config["ana_measurements"] = None if plan is None else [spec.config() for spec in plan]
             self.config["ana_measurement_output"] = True
             show_plan()
@@ -5892,7 +5912,7 @@ class CellMatchrLauncher:
                 return
             try:
                 spec = measurement(*available_sources[selection[0]], originals.get(raw_var.get()),
-                                   [key for key, option in checked.items() if option.get()])
+                                   [key for key, option in checked.items() if option.get()], label_picker.selected)
             except ValueError as exc:
                 hint.config(text=str(exc))
                 return
@@ -5918,16 +5938,18 @@ class CellMatchrLauncher:
             sources_list.see(index)
             if spec.intensity_channel is not None:
                 raw_var.set(f"Channel {spec.intensity_channel}")
+            label_picker.select(spec.labels)
             for metric, option in checked.items():
                 option.set(metric in spec.metrics)
             update_form()
 
+        label_picker.bind("<<LabelsReady>>", lambda _: show_plan())
         sources_list.bind("<<ListboxSelect>>", select_source)
         plan_list.bind("<Double-Button-1>", load_output)
         plan_list.bind("<<TreeviewSelect>>", lambda _: remove_button.config(
             state="normal" if plan_list.selection() else "disabled"))
 
-        def set_channels(predicted, raw):
+        def set_channels(predicted, raw, review_sources=()):
             self._ana_predicted, self._ana_original = predicted, raw
             available_sources[:] = list(roi_sources(predicted))
             originals.clear()
@@ -5944,7 +5966,7 @@ class CellMatchrLauncher:
             else:
                 empty_sources.place(relwidth=1, relheight=1, bordermode="ignore")
             update_form()
-            show_plan()
+            show_plan(review_sources)
 
         return set_channels
 
@@ -6428,6 +6450,7 @@ class CellMatchrLauncher:
             if run:
                 self._pair_roi_masks_with_run(run)
             review_inputs.clear()
+            review_sources = []
             predicted, raw = set(), set()
             for title, path, primary in self._analysis_inputs(run):
                 masks, originals = image_channels(path)
@@ -6435,11 +6458,12 @@ class CellMatchrLauncher:
                     continue
                 predicted.update(masks)
                 raw.update(originals)
+                review_sources.extend((path, channel) for channel in sorted(masks))
                 review_inputs.append((title, primary, image_review_scope(path, masks)))
             refresh_review_counts()
             names = list(dict.fromkeys(title for title, primary, _ in self._ana_samples if not primary))
             self._ana_imported_label.config(text="Imported sources   " + ", ".join(names) if names else "")
-            set_measurement_channels(predicted, raw)
+            set_measurement_channels(predicted, raw, review_sources)
             if len(predicted) > 1:
                 set_iou_channels(predicted, raw)
                 iou_section.pack(fill="x", before=run_card)

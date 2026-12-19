@@ -202,6 +202,9 @@ available across upgrades. [Troubleshooting](docs/usage.md#troubleshooting-by-sy
 5. In **Analysis**, choose which images and ROI measurements to include. Set
    **Region for all images** to **Auto**, **Use ROI**, or **Use whole image**. For
    multichannel segmentation, you can add more than one IoU comparison.
+   **Cell labels** lets you measure all cells, one label or combinations
+   such as **YES + MAYBE**. Both workbooks include a **Cell counts** sheet
+   that lists excluded artifacts separately.
    Click the circled **?** beside **What to extract** for the
    [measurement reference](docs/usage.md#measurement-reference) with units,
    examples and CSV column names.

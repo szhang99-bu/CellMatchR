@@ -854,6 +854,14 @@ shortcut. Your button names and shortcuts carry over to other images and
 sessions on the same machine. Use notes and **Go Back** to revise an earlier
 object. Decisions save as TSV files alongside the prediction files.
 
+To share a set of buttons, open **Edit decision buttons…** and choose
+**Save profile…**. Pick a folder and file name. The **`.cmrlabels`** file
+contains the button names, shortcuts and default review label. Click **Apply**
+to use any edits on this computer. On another computer, use **Load profile…**
+and select the `.cmrlabels` file. Loading applies the profile immediately
+and remembers it for the next image and session. It leaves previously saved
+cell decisions unchanged. The fixed shortcuts stay the same for every profile.
+
 To revisit saved decisions, select an image and click **Review completed labels
 (e.g. Maybe)…**. To review a channel across the run, use **Review → Review
 completed labels across images…**. Finish individual review for the channel
@@ -949,7 +957,26 @@ full-width table. Double-click a row to edit it. **Use defaults** restores
 area and mean, minimum, and maximum intensity for each predicted channel
 measured on its own image.
 
-Adding the same ROI source and intensity channel again replaces that row.
+Choose **Cell labels** just above **Add or update output**.
+
+- **All** includes unlabeled cells and cells with any saved classification.
+  CellMatchR automatically excludes **ARTIFACT** from cell totals, measurements
+  and IoU. It reports excluded artifacts separately.
+- **YES** measures only objects labeled YES. **YES + MAYBE** pools objects
+  with either label in one output. Custom labels appear here too.
+- **All** is the only full-set option. For YES, NO and MAYBE, the menu also
+  offers three single labels and three pairs. With four labels, it adds
+  three-label groups too. For projects with more than six labels across
+  different profiles, use **Choose a combination…** to select a group.
+  Previously saved labels remain available after a button is renamed.
+
+For example, choose **Channel 1 ROI**, measure **Channel 4** and select
+**YES + MAYBE**. CellMatchR uses the saved Channel 1 classifications and
+samples Channel 4 pixels. For intersections and unions, the label selection
+applies to each source mask before combination. The separate IoU report
+uses all cells remaining after artifact removal.
+
+Adding the same ROI source, label group and intensity channel again replaces that row.
 To measure the same cells on two channels, add one output for each channel.
 Geometry alone needs no intensity channel. Check **Selected outputs** before
 running the analysis.
@@ -1083,6 +1110,16 @@ unavailable and retains the outputs that can be calculated.
 
 - The Analysis folder includes `project_analysis_summary.xlsx` for project
   totals and averages. The averages give each image equal weight.
+- Both workbooks have a **Cell counts** sheet. The combined workbook lists
+  each image by source channel and region. The project workbook and HTML
+  report show totals by channel and region. These include YES, NO, MAYBE,
+  custom labels, unlabeled cells and a separate tally of excluded artifacts.
+  Different outputs can share the same cells. Use **Total cells** for the
+  count before splitting by label. Avoid adding overlapping groups or regions.
+- In `*_measurements.csv`, `cell_labels` identifies the requested group.
+  `decision` gives the original single-channel label. It stays blank for
+  unlabeled cells and for combined regions with new IDs. A group with no
+  matching cells has count zero and blank averages in the image summary.
 - `combined_analysis_summary.xlsx` has one row per image, with clickable
   links to the sample folder, object table, and IoU matches where available.
 - **Individual-image analysis outputs are in the Segmentation folder** for

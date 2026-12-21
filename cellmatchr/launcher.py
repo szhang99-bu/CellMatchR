@@ -7534,7 +7534,7 @@ class CellMatchrLauncher:
         advanced_vars = {key: tk.StringVar(value="") for key in
                          ("learning_rate", "batch_size")}
         sampling_focus_var = tk.StringVar(value="none")
-        from .retraining import TRAINING_PRESETS
+        from .retraining import MISSING_TRAINING_ROI, TRAINING_PRESETS
         preset_var = tk.StringVar(value="Default training")
         preset_card = tk.Frame(card, bg=CARD)
         tk.Label(preset_card, text="Training preset", bg=CARD, fg=FG,
@@ -8032,12 +8032,26 @@ class CellMatchrLauncher:
         label_help.pack(anchor="w", pady=(0, 5))
 
         def show_training_scope(items):
+            messages = []
+            limited = limit_training_to_roi_var.get()
+            missing = sum(MISSING_TRAINING_ROI in item.get("unavailable", "") for item in items)
+            whole = sum(bool(item.get("training_roi_warning")) for item in items)
+            if limited and missing:
+                unit = "image" if missing == 1 else "images"
+                messages.append(f"⚠  Missing or ambiguous slide ROI for {missing} {unit}. "
+                                "Restore the matching masks or uncheck the ROI limit to use whole crops.")
+            if not limited and whole:
+                unit = "image" if whole == 1 else "images"
+                messages.append(f"⚠  Could not verify the slide ROI for {whole} eligible {unit}. "
+                                "Training will use the entire crop for each image.")
             n_roi = sum(bool(item.get("roi_only")) for item in items)
-            if n_roi and not limit_training_to_roi_var.get():
+            if n_roi and not limited:
                 unit = "image" if n_roi == 1 else "images"
-                training_warning.config(text=f"⚠  Whole-image training excludes {n_roi} {unit} reviewed "
-                                        "inside the ROI only. Limit training to the drawn ROI or finish "
-                                        "reviewing the remaining cells in Step 4.")
+                messages.append(f"⚠  Whole-image training excludes {n_roi} {unit} reviewed "
+                                "inside the ROI only. Limit training to the drawn ROI or finish "
+                                "reviewing the remaining cells in Step 4.")
+            if messages:
+                training_warning.config(text="\n".join(messages))
                 training_warning.pack(anchor="w", before=label_help, pady=(2, 6))
             else:
                 training_warning.pack_forget()
@@ -8462,6 +8476,11 @@ class CellMatchrLauncher:
 
         def begin_loading():
             library_job.cancel()
+            # Replace only the previous library check. Preserve the actual training log.
+            ranges = log_box.tag_ranges("library_check")
+            for start, end in reversed(list(zip(ranges[::2], ranges[1::2]))):
+                log_box.delete(start, end)
+            training_warning.pack_forget()
             gallery_state["generation"] += 1
             gallery_state.update(loading=True, sources="", examples=[], unfinished=[], items=[],
                                  page=0, photos={})
@@ -8485,7 +8504,6 @@ class CellMatchrLauncher:
         def refresh_gallery(*_):
             if gallery_state["checking_channels"]:
                 return
-            show_training_scope(gallery_state["items"])
             begin_loading()
             limit = limit_training_to_roi_var.get()
             try:
@@ -8526,8 +8544,12 @@ class CellMatchrLauncher:
                                     f"{len(unfinished)} not ready, "
                                     f"{len(skipped) - len(unfinished)} other skipped."),
                               fg=GREEN if examples else YELLOW)
-                if skipped:
-                    log("\n".join("Skipped: " + reason for reason in skipped))
+                notes = ["Skipped: " + reason for reason in skipped]
+                notes.extend(f"Warning: {item['sample']}: {item['training_roi_warning']}"
+                             for item in examples if item.get("training_roi_warning"))
+                if notes:
+                    log_box.insert("end", "\n".join(notes) + "\n", "library_check")
+                    log_box.see("end")
 
             library_job.start(lambda cancelled: read_library(specs, limit, cancelled), finished, failed)
 

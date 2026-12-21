@@ -1432,8 +1432,13 @@ The before/after report also uses the project tile geometry.
 
 **Limit training to the drawn slide ROI** is enabled by default. It blanks
 pixels outside the saved outline in training tiles and measures validation
-scores inside that outline. If a crop's ROI mask is missing, restore it or
-uncheck this option to train using the entire exported crop.
+scores inside that outline. With this option on, a missing or ambiguous
+slide ROI excludes the affected crop. Restore the matching mask and refresh
+the library, or uncheck the option to train on whole crops. In whole-image
+mode CellMatchR warns about missing slide ROIs and includes otherwise eligible
+crops. This also includes pixels outside the original outlines. Each crop
+still needs its image and an edited or verified cell mask. Bulk corrections
+can be used without individual labels when no label filter is selected.
 
 Images marked **Fully reviewed · ROI only** are eligible for training inside
 their drawn regions. If you uncheck the limit, a yellow warning appears and

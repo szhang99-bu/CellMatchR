@@ -96,6 +96,8 @@ class TrainingWorkflowTests(unittest.TestCase):
         self.assertEqual(scoped[0]["original_count"], 2)
         unrestricted, _ = collect_source_examples(sources, limit_training_to_roi=False)
         self.assertEqual(unrestricted[0]["erased_prediction_ids"], [2, 3])
+        self.assertFalse(unrestricted[0]["training_roi_warning"])
+        self.assertIsNone(unrestricted[0]["training_roi_path"])
         roi, _ = training_roi_mask(scoped[0]["training_roi_path"], edited.shape)
         crop = (16, 720, 8, 752)
         y0, y1, x0, x1 = crop
@@ -122,6 +124,43 @@ class TrainingWorkflowTests(unittest.TestCase):
         self.assertEqual(no_examples, [])
         self.assertIn("drawn slide ROI missing or ambiguous", reasons[0])
 
+    def test_missing_slide_roi_warns_only_when_using_whole_crop(self):
+        project, run = self.project("copied")
+        name = "Slide_slice01_roi01_FULLRES_test"
+        folder, mask, _ = self.corrected_without_cell_review(run, name)
+        source = [{"project": str(project), "seg_run": run.name, "channel": 1}]
+        examples, unavailable, skipped, _ = scan_library(source, True)
+        self.assertFalse(examples)
+        self.assertEqual(len(skipped), 1)
+        self.assertIn("drawn slide ROI missing or ambiguous", unavailable[0]["unavailable"])
+        examples, unavailable, skipped, unfinished = scan_library(source, False)
+        self.assertEqual((unavailable, skipped, unfinished), ([], [], []))
+        self.assertIn("whole crop", examples[0]["training_roi_warning"])
+        self.assertIsNone(examples[0]["training_roi_path"])
+        self.assertEqual(examples[0]["final_count"], 3)
+
+        def fake_trainer(train, val, output, *_args):
+            self.assertEqual(set(np.unique(tifffile.imread(train[0][1]))), {0, 1, 3, 4})
+            model = output / "weights.pth"
+            model.touch()
+            return str(model)
+
+        with patch.dict(os.environ, {"CELLMATCHR_MODEL_LIBRARY": str(self.root / "models")}), \
+             patch.dict("cellmatchr.retraining.TRAINERS", {"cellpose": fake_trainer}), \
+             patch("cellmatchr.training_report._predict_mask", return_value=tifffile.imread(mask)):
+            result = train_model(str(project), run.name, 1, "cellpose", 1,
+                                 validation_mode="training_image", limit_training_to_roi=False,
+                                 generate_report=True)
+        self.assertEqual(result["skipped"], [])
+        self.assertEqual(len(result["training_roi_warnings"]), 1)
+        self.assertIn(name, result["training_roi_warnings"][0])
+        report = json.loads(Path(result["report_path"]).read_text())
+        self.assertEqual(report["training_roi_warnings"], result["training_roi_warnings"])
+        (folder / f"{name}_split_ch1.tif").unlink()
+        examples, skipped = collect_source_examples(source, limit_training_to_roi=False)
+        self.assertFalse(examples)
+        self.assertTrue(skipped)
+
     def test_saved_erase_and_draw_can_train_without_cell_review(self):
         project, run = self.project("current")
         folder, mask_path, baseline_path = self.corrected_without_cell_review(run, "edited")
@@ -131,6 +170,7 @@ class TrainingWorkflowTests(unittest.TestCase):
         self.assertEqual((skipped, unfinished), ([], []))
         example = examples[0]
         self.assertEqual(example["review_level"], "mask_correction")
+        self.assertFalse(example["training_roi_warning"])
         self.assertEqual(example["accepted_ids"], [1, 3, 4])
         self.assertEqual(example["label_ids"], {})
         self.assertEqual(example["manual_added_ids"], [4])

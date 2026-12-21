@@ -357,14 +357,29 @@ def collect_source_examples(sources: list[dict], *, with_review_status: bool = F
     return (examples, skipped, unfinished) if with_review_status else (examples, skipped)
 
 
-def _training_roi_path(sample: Path, run: Path):
+MISSING_TRAINING_ROI = "drawn slide ROI missing or ambiguous"
+
+
+def _training_roi_path(sample: Path, run: Path, limit_to_roi: bool):
+    """Report a missing boundary without ever applying it to a whole crop."""
     imported = sample / DRAWN_MASK_NAME
     if imported.is_file():
-        return str(imported)
-    path = slide_roi_for_sample(sample.name, run=run)
-    if not path and (is_drawn_slide_crop(sample.name) or (sample / DRAWN_MASK_MISSING).is_file()):
-        raise ValueError("drawn slide ROI missing or ambiguous; restore its matching ROI mask")
-    return path
+        return (str(imported) if limit_to_roi else None), ""
+    expected = is_drawn_slide_crop(sample.name) or (sample / DRAWN_MASK_MISSING).is_file()
+    if not limit_to_roi and not expected:
+        return None, ""
+    try:
+        path = slide_roi_for_sample(sample.name, run=run)
+    except OSError as exc:
+        if limit_to_roi:
+            raise
+        return None, f"Could not check the drawn ROI ({exc}). Using the whole crop."
+    if not path and expected:
+        if limit_to_roi:
+            raise ValueError(f"{MISSING_TRAINING_ROI}. Restore the matching mask or turn off "
+                             "‘Limit training to the drawn slide ROI’ to use the whole crop.")
+        return None, f"{MISSING_TRAINING_ROI}. Using the whole crop, including pixels outside the ROI."
+    return (path if limit_to_roi else None), ""
 
 
 def training_roi_mask(path, shape):
@@ -424,7 +439,7 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
             continue
         labels = read_tiff(mask)
         try:
-            roi_path = _training_roi_path(sample, root) if limit_training_to_roi else None
+            roi_path, roi_warning = _training_roi_path(sample, root, limit_training_to_roi)
             roi, roi_alignment = training_roi_mask(roi_path, labels.shape)
         except (OSError, ValueError) as exc:
             reason = f"{sample.name}: {exc}"
@@ -503,6 +518,7 @@ def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool 
                          "final_count": len(accepted),
                          "deletion_count": len(erased_ids),
                          "training_roi_path": roi_path,
+                         "training_roi_warning": roi_warning,
                          "training_roi_alignment": roi_alignment,
                          "prediction_baseline": baseline_path if baseline_exists else ""})
     return (examples, skipped, unfinished) if with_review_status else (examples, skipped)
@@ -1053,6 +1069,13 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
     if not examples:
         raise ValueError("No corrected or verified images contain training targets "
                          "for the chosen labels")
+    roi_warnings = [
+        f"{item['project_name']} / {item['seg_run']} / ch{item['channel']} / "
+        f"{item['sample']}: {item['training_roi_warning']}"
+        for item in examples if item.get("training_roi_warning")
+    ]
+    for warning in roi_warnings:
+        print(f"[WARNING] {warning}", flush=True)
     train_examples, val_examples, split = plan_examples(
         examples, validation_mode, validation_key, patch_target_incorrect,
         advanced.get("validation_percent", 20))
@@ -1148,6 +1171,7 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
                                                   for word in (selected_labels or [])}),
                   "excluded_keys": sorted(excluded), "validation_plan": split,
                   "limit_training_to_roi": limit_training_to_roi,
+                  "training_roi_warnings": roi_warnings,
                   "skipped": skipped, "unfinished_review": unfinished,
                   "allow_completed_only": allow_completed_only,
                   "base_model": base_model,

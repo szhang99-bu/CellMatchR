@@ -14,10 +14,34 @@ from PIL import Image
 
 from cellmatchr.analysis_inputs import image_channel_files, image_channels, import_external_images, import_project_run
 from cellmatchr.analysis_report import CHANNEL_COLORS, IOU_COLORS, composite_preview
+from cellmatchr.slide_roi_preview import DRAWN_MASK_NAME, slide_outline
 from cellmatchr.training_gallery import split_previews
 
 
 class AnalysisInputReportTests(unittest.TestCase):
+    def test_inline_channel_preview_shares_size_and_reuses_the_cropped_outline(self):
+        from cellmatchr.launcher import _ChannelPreview
+
+        with TemporaryDirectory() as temporary:
+            sample = Path(temporary)
+            pixels = np.arange(400 * 560, dtype=np.uint16).reshape(400, 560)
+            mask = np.zeros_like(pixels, dtype=np.uint8)
+            mask[100:300, 140:420] = 1
+            tifffile.imwrite(sample / DRAWN_MASK_NAME, mask)
+            files = {ch: sample / f"test_split_ch{ch}.tif" for ch in (8, 0, 3)}
+            for path in files.values():
+                tifffile.imwrite(path, pixels)
+            with patch("cellmatchr.slide_roi_preview.slide_outline", wraps=slide_outline) as outline:
+                results = list(split_previews(files, lambda: False, size=_ChannelPreview.SIZE,
+                                              sample=sample, primary=False))
+                outline.assert_called_once()
+            self.assertEqual([channel for channel, _, _ in results], [0, 3, 8])
+            for _, preview, error in results:
+                self.assertEqual(error, "")
+                self.assertEqual(preview.size, (280, 200))
+                self.assertEqual(preview.getpixel((70, 100)), (56, 228, 237))
+                self.assertNotEqual(preview.getpixel((0, 100)), (56, 228, 237))
+
     def test_preview_is_lazy_and_uses_original_channel_ids_and_full_field(self):
         with TemporaryDirectory() as temporary:
             sample = Path(temporary)

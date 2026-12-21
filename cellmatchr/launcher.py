@@ -872,126 +872,10 @@ def _training_comparison(parent, report):
         line("Open validation_metrics.csv in the report folder for all images and measurements.", SECONDARY_FG)
 
 
-class _AnalysisChannelPreview(tk.Toplevel):
-    """Read-only, full-field previews from the selected analysis run and its imports."""
-
-    PAGE_SIZE = 4
-
-    def __init__(self, parent, samples, job):
-        super().__init__(parent, bg=BG)
-        self.title("CellMatchR — Analysis channel preview")
-        self.transient(parent.winfo_toplevel())
-        self.geometry(f"{min(980, self.winfo_screenwidth() - 60)}x{min(680, self.winfo_screenheight() - 110)}")
-        self.minsize(520, 360)
-        self.samples = samples
-        self.job = job
-        self.bind("<Destroy>", lambda event: job.cancel() if event.widget is self else None)
-        self.bind("<Escape>", lambda _: self.destroy())
-        header = tk.Frame(self, bg=BG)
-        header.pack(fill="x", padx=16, pady=(14, 8))
-        tk.Label(header, text="Image", bg=BG, fg=FG, font=FONT_BOLD).pack(side="left", padx=(0, 10))
-        self.picker = ttk.Combobox(header, state="readonly", width=22,
-                                   values=[f"{i}.  {sample[0]}" for i, sample in enumerate(samples, 1)])
-        self.picker.pack(side="left", fill="x", expand=True)
-        self.picker.current(0)
-        self.picker.bind("<<ComboboxSelected>>", lambda _: self._load(0))
-        self.previous = ttk.Button(header, text="◀", width=3, command=lambda: self._load(self.page - 1))
-        self.page_text = tk.Label(header, bg=BG, fg=FG, font=FONT)
-        self.next = ttk.Button(header, text="▶", width=3, command=lambda: self._load(self.page + 1))
-        self.tiles = tk.Frame(self, bg=BG)
-        self.tiles.pack(fill="both", expand=True, padx=12)
-        footer = tk.Frame(self, bg=BG)
-        footer.pack(fill="x", padx=16, pady=(8, 12))
-        ttk.Button(footer, text="Close", command=self.destroy).pack(side="right")
-        tk.Label(footer, text="Click a channel to enlarge it. Click again to compare.\n"
-                              "Each preview uses its own contrast. Measurements use the original values.",
-                 bg=BG, fg=SECONDARY_FG, font=FONT, justify="left", wraplength=405).pack(side="left")
-        self._load(0)
-
-    def _load(self, page):
-        from .training_gallery import split_previews
-
-        _, masks, files, names = self.samples[self.picker.current()]
-        self.page = page
-        start = page * self.PAGE_SIZE
-        channels = sorted(files)[start:start + self.PAGE_SIZE]
-        for control in (self.previous, self.page_text, self.next):
-            if len(files) > self.PAGE_SIZE:
-                control.pack(side="left", padx=(6, 0))
-            else:
-                control.pack_forget()
-        self.previous.config(state="normal" if page else "disabled")
-        self.next.config(state="normal" if start + len(channels) < len(files) else "disabled")
-        self.page_text.config(text=f"{start + 1}–{start + len(channels)} of {len(files)}")
-        for widget in self.tiles.winfo_children():
-            widget.destroy()
-        self.cards, self.views, self.images = {}, {}, {}
-        self.focused = None
-        for channel in channels:
-            card = self.cards[channel] = tk.Frame(self.tiles, bg=CARD)
-            title = tk.Frame(card, bg=CARD)
-            title.pack(fill="x", padx=10, pady=6)
-            if channel in masks:
-                tk.Label(title, text="ROI available", font=FONT, fg=GREEN, bg=CARD).pack(side="right")
-            label = f"Channel {channel}"
-            if names.get(channel) and names[channel] != label:
-                label += f"  ·  {names[channel]}"
-            tk.Label(title, text=label, font=FONT_CARD_TITLE, fg=ACCENT, bg=CARD).pack(side="left")
-            panel = tk.Frame(card, bg="#090a10")
-            panel.pack(fill="both", expand=True)
-            view = self.views[channel] = tk.Label(panel, bg="#090a10", fg=FG, font=FONT,
-                                                 text="Loading…", wraplength=200)
-            view.place(relwidth=1, relheight=1)
-            view.bind("<Configure>", lambda _, ch=channel: self._draw(ch))
-            view.bind("<Button-1>", lambda _, ch=channel: self._toggle(ch))
-        self._layout()
-        selected = {ch: files[ch] for ch in channels}
-        self.job.start(lambda cancelled: split_previews(selected, cancelled), self._receive, self._failed)
-
-    def _failed(self, message):
-        for channel in self.views.keys() - self.images.keys():
-            self.views[channel].configure(text=f"Preview unavailable\n{message}", fg=YELLOW)
-
-    def _layout(self):
-        visible = [self.focused] if self.focused is not None else list(self.cards)
-        columns = 1 if len(visible) == 1 else 2
-        rows = (len(visible) + columns - 1) // columns
-        for channel, card in self.cards.items():
-            if channel not in visible:
-                card.place_forget()
-                continue
-            row, column = divmod(visible.index(channel), columns)
-            card.place(relx=column / columns, rely=row / rows, relwidth=1 / columns,
-                       relheight=1 / rows, x=4, y=4, width=-8, height=-8)
-
-    def _toggle(self, channel):
-        if channel in self.images and len(self.cards) > 1:
-            self.focused = channel if self.focused is None else None
-            self._layout()
-
-    def _receive(self, result):
-        channel, image, message = result
-        if image is None:
-            self.views[channel].configure(text=message, fg=YELLOW)
-            return
-        self.images[channel] = image
-        if len(self.cards) > 1:
-            self.views[channel].config(cursor="hand2")
-        self._draw(channel)
-
-    def _draw(self, channel):
-        if channel not in self.images:
-            return
-        view, image = self.views[channel], self.images[channel]
-        scale = min(view.winfo_width() / image.width, view.winfo_height() / image.height)
-        size = max(1, round(image.width * scale)), max(1, round(image.height * scale))
-        view.photo = ImageTk.PhotoImage(image.resize(size, Image.Resampling.BILINEAR), master=view)
-        view.configure(image=view.photo, text="")
-
-
 class _ChannelPreview(tk.Frame):
-    """Shared channel preview controls for Segmentation and Review Segmentation."""
+    """Shared channel preview controls for Segmentation, Review and Analysis."""
 
+    SIZE = (280, 200)
     _LOAD_TEXT = "⟳  Load Preview"
 
     def __init__(self, parent, *, has_input, navigate, load, select=None):
@@ -1046,9 +930,12 @@ class _ChannelPreview(tk.Frame):
         self.previous.config(state="normal" if previous else "disabled")
         self.next.config(state="normal" if next_channel else "disabled")
 
-    def show_channel(self, photos, index, *, indicator="", color=FG):
+    def show_channel(self, photos, index, *, indicator="", color=FG, channel_ids=None):
         last = len(photos) - 1
-        label = f"Channel {index}" if last == 0 else f"Channel {index} of {last}"
+        channel = index if channel_ids is None else channel_ids[index]
+        label = f"Channel {channel}"
+        if last > 0 and (channel_ids is None or list(channel_ids) == list(range(last + 1))):
+            label += f" of {last}"
         self.show(label + indicator, photos[index], color=color, previous=index > 0,
                   next_channel=index < last)
 
@@ -3293,6 +3180,14 @@ class CellMatchrLauncher:
                     widget.configure(state="disabled")
                 CellMatchrLauncher._disable_seg_controls(widget, exclude=exclude)
 
+    def _channel_preview_card(self, parent, hint, **options):
+        card = self._card(parent, "Channel Preview")
+        preview = _ChannelPreview(card, **options)
+        preview.pack(anchor="w")
+        caption = tk.Label(card, text=hint, bg=CARD, fg=SECONDARY_FG, font=FONT)
+        caption.pack(anchor="w")
+        return preview, caption
+
     def _build_segmentation_step(self, parent) -> None:
         self._section_header(parent, 3, "Choose a model and segment cells in your images.")
         selected_run, self._seg_settings_locked, unreadable_run, completed_run = self._seg_run_header(parent)
@@ -3399,25 +3294,16 @@ class CellMatchrLauncher:
                 _toggle_seg_src()
 
         # ── Channel preview + picker ─────────────────────────────────
-        ch_card = self._card(parent, "Channel Preview")
         self._ch_images: list = []
         self._ch_index: int = 0
         self._ch_selected: set = set()
 
-        self._ch_preview = _ChannelPreview(
-            ch_card, has_input=input_ok, navigate=self._ch_navigate,
+        self._ch_preview, self._ch_field_lbl = self._channel_preview_card(
+            parent, "The channels saved for this run are selected." if self._seg_model_locked else
+            "Click the preview to add or remove this channel from prediction.",
+            has_input=input_ok, navigate=self._ch_navigate,
             load=self._trigger_ch_preview_load, select=self._ch_toggle_current,
         )
-        self._ch_preview.pack(anchor="w")
-
-        self._ch_field_lbl = tk.Label(
-            ch_card,
-            text=("The channels saved for this run are selected."
-                  if self._seg_model_locked else
-                  "Click the preview to add or remove this channel from prediction."),
-            bg=CARD, fg=SECONDARY_FG, font=FONT,
-        )
-        self._ch_field_lbl.pack(anchor="w")
 
         # ── Channels field ───────────────────────────────────────────
         model_card = self._card(parent, "Segmentation Settings")
@@ -4596,7 +4482,7 @@ class CellMatchrLauncher:
                     lo, hi = np.percentile(ch, [1, 99.5])
                     ch = np.uint8(np.clip((ch.astype(float) - lo) / max(hi - lo, 1) * 255, 0, 255))
                 img = PILImage.fromarray(ch)
-                img.thumbnail((280, 200), PILImage.LANCZOS)
+                img.thumbnail(_ChannelPreview.SIZE, PILImage.LANCZOS)
                 img = overlay_slide_outline(img, roi_path)
                 photos.append(ImageTk.PhotoImage(img))
 
@@ -6404,6 +6290,75 @@ class CellMatchrLauncher:
 
         return set_channels
 
+    def _build_analysis_preview(self, parent):
+        """Use the first eligible image and keep preview navigation independent of analysis settings."""
+        sample = job = None
+        channels, photos, errors = [], [], []
+        index = 0
+        hint = "Use the arrows to check each channel. Channels with a saved mask are marked as selected."
+
+        def navigate(delta):
+            nonlocal index
+            if not photos:
+                return
+            index = max(0, min(index + delta, len(photos) - 1))
+            path, primary, masks, _ = sample
+            channel = channels[index]
+            selected = channel in masks
+            preview.show_channel(photos, index, channel_ids=channels,
+                                 indicator="  ✔ selected" if selected else "",
+                                 color=GREEN if selected else FG)
+            names = self._vars["val_channel_names"].get().split(",")
+            # Never assume that imported or sparse channel IDs match the active project.
+            name = names[channel].strip() if primary and channels == list(range(len(names))) else ""
+            info = f"{name}  ·  " if name and name != f"Channel {channel}" else ""
+            caption.config(text=errors[index] or info + os.path.basename(path),
+                           fg=YELLOW if errors[index] else SECONDARY_FG)
+
+        def failed(message):
+            preview.finish_load()
+            preview.show("Preview unavailable", color=SECONDARY_FG)
+            caption.config(text=message, fg=YELLOW)
+
+        def load():
+            nonlocal job
+            from .training_gallery import GalleryJob, split_previews
+            if job is None:
+                job = GalleryJob(preview)
+            reset(sample)
+            path, primary, _, files = sample
+
+            def receive(item):
+                channel, image, error = item
+                channels.append(channel)
+                photos.append(ImageTk.PhotoImage(image, master=preview) if image is not None else "")
+                errors.append(error)
+                if len(photos) == len(files):
+                    preview.finish_load()
+                    navigate(0)
+
+            preview.start_load()
+            job.start(lambda cancelled: split_previews(files, cancelled, size=_ChannelPreview.SIZE,
+                                                       sample=path, primary=primary), receive, failed)
+
+        preview, caption = self._channel_preview_card(
+            parent, hint, has_input=False, navigate=navigate, load=load)
+        self._ana_preview = preview
+        caption.config(wraplength=660, justify="left")
+
+        def reset(source):
+            nonlocal sample, index
+            if job is not None:
+                job.cancel()
+            sample, index = source, 0
+            channels.clear()
+            photos.clear()
+            errors.clear()
+            preview.reset(source is not None)
+            caption.config(text=hint, fg=SECONDARY_FG)
+
+        return reset
+
     def _build_analysis_step(self, parent) -> None:
         self._section_header(parent, 5, "Measure predicted objects and compare overlapping cells.", optional=True)
         runs = self._find_variants(SUBFOLDER["seg"])
@@ -6413,30 +6368,8 @@ class CellMatchrLauncher:
         self._ana_predicted, self._ana_original = set(), set()
         self._ana_samples = []
 
-        input_card = self._card(parent)
-        input_header = tk.Frame(input_card, bg=CARD)
-        input_header.pack(fill="x", pady=(0, 8))
-        tk.Label(input_header, text="Images to analyze", bg=CARD, fg=ACCENT,
-                 font=FONT_CARD_TITLE).pack(side="left")
-        preview_samples = []
-        preview_job = None
-
-        def preview_window():
-            return next((widget for widget in input_card.winfo_children()
-                         if isinstance(widget, _AnalysisChannelPreview)), None)
-
-        def show_preview():
-            nonlocal preview_job
-            if window := preview_window():
-                window.lift()
-                return
-            if preview_job is None:
-                from .training_gallery import GalleryJob
-                preview_job = GalleryJob(input_card)
-            _AnalysisChannelPreview(input_card, preview_samples, preview_job)
-
-        preview_button = ttk.Button(input_header, text="Preview channels…", command=show_preview)
-        preview_button.pack(side="left", padx=(14, 0))
+        reset_preview = self._build_analysis_preview(parent)
+        input_card = self._card(parent, "Images to analyze")
         source_row = tk.Frame(input_card, bg=CARD)
         source_row.pack(fill="x")
         tk.Label(source_row, text="Segmentation run", bg=CARD, fg=FG, font=FONT_BOLD).pack(side="left", padx=(0, 10))
@@ -6574,21 +6507,15 @@ class CellMatchrLauncher:
 
         def refresh_review_counts():
             within_roi = region.get() != "whole"
-            if window := preview_window():
-                window.destroy()
             self._ana_samples = []
-            preview_samples.clear()
-            names = dict(enumerate(name.strip() for name in self._vars["val_channel_names"].get().split(",")))
+            sample = None
             only_reviewed = reviewed_only.get()
             for title, primary, scope, path, masks, files in review_inputs:
                 reviewed = scope == "whole" or (within_roi and scope == "roi")
                 self._ana_samples.append((title, primary, reviewed))
-                if not files or (only_reviewed and not reviewed):
-                    continue
-                # Never apply this project's Step 4 names to imports or a different set of IDs.
-                display = names if primary and names.keys() == files.keys() else {}
-                preview_samples.append((f"{title}  /  {os.path.basename(path)}", masks, files, display))
-            preview_button.config(state="normal" if _PIL and preview_samples else "disabled")
+                if sample is None and files and (reviewed or not only_reviewed):
+                    sample = path, primary, masks, files
+            reset_preview(sample)
             n_reviewed = sum(reviewed for _, _, reviewed in self._ana_samples)
             n_imported = sum(not primary for _, primary, _ in self._ana_samples)
             n_roi = sum(scope == "roi" for _, _, scope, *_ in review_inputs)

@@ -140,11 +140,23 @@ def _small_array(path: Path, max_side: int) -> np.ndarray:
             return np.asarray(tif.asarray()[::stride, ::stride])
 
 
-def split_previews(files, cancelled):
-    """Stream full-field previews of one page of saved channels, independent of the ROI masks."""
+def split_previews(files, cancelled, *, size=None, sample=None, primary=True):
+    """Read saved channels in ID order and resize them before returning them to Tk."""
     from .file_paths import filesystem_path
+    from .slide_roi_preview import DRAWN_MASK_NAME, is_drawn_slide_crop
 
-    for channel, path in files.items():
+    outline = None
+    outline_cache = {}
+    if sample and not cancelled():
+        folder = Path(sample)
+        if primary and is_drawn_slide_crop(folder.name):
+            outline = slide_roi_for_sample(folder.name, run=folder.parent)
+        elif not primary:
+            imported = folder / DRAWN_MASK_NAME
+            if imported.is_file():
+                outline = imported
+
+    for channel, path in sorted(files.items()):
         if cancelled():
             return
         if path is None:
@@ -165,6 +177,10 @@ def split_previews(files, cancelled):
                 continue
             scaled = np.clip((pixels - lo) / (hi - lo), 0, 1)
             image = Image.fromarray(np.uint8(np.nan_to_num(scaled) * 255))
+            if size:
+                image.thumbnail(size, Image.Resampling.LANCZOS)
+            if outline:
+                image = overlay_slide_outline(image, outline, cache=outline_cache)
         except Exception as exc:
             yield channel, None, f"Preview unavailable\n{exc}"
         else:

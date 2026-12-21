@@ -891,16 +891,12 @@ is the default. Choose **Fully reviewed images only** to exclude partial and
 unreviewed images. Analysis applies saved mask corrections and excludes
 objects marked **ARTIFACT** when using valid saved decisions.
 
-Click **Preview channels…** beside **Images to analyze** to check which
-channel contains each marker. Select an image to compare its saved channels,
-including those without a segmentation mask. **ROI available** identifies
-channels with a prediction mask. Click a channel to enlarge it and click
-again to compare. Use the arrows for more than four channels.
-
-Previews load in the background only after you open the window. Each shows
-the full saved field or slide crop with its own display contrast. Analysis
-uses the original intensity values. The preview follows the selected run,
-imported images and review filter.
+Click **Load Preview** in **Channel Preview** above **Images to analyze**.
+As in Segmentation, use **◀** and **▶** to check one channel at a time.
+The preview uses the first eligible image with saved channels in the selected
+run or imported projects. **✔ selected** marks channels with a saved mask.
+The preview is read-only and loads in the background only when requested.
+Each channel has its own display contrast. Analysis uses the original values.
 
 The fully reviewed count includes **ROI only** images when you select
 **Auto** or **Use ROI**. With **Use whole image**, a yellow warning indicates

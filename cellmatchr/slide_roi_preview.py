@@ -226,7 +226,7 @@ def slide_outline(path, size):
         ImageDraw.Draw(outline).line([tuple(point) for point in display], fill=1, width=2)
         return np.asarray(outline)
 
-    if str(path).lower().endswith(FULLRES_MASK_SUFFIXES):
+    if str(path).lower().endswith(FULLRES_MASK_SUFFIXES) or Path(path).name == DRAWN_MASK_NAME:
         # Without the vector file, retain the crop margins in the preview.
         mask = Image.fromarray(read_tiff(path)).resize(size, Image.Resampling.NEAREST)
     else:
@@ -239,10 +239,16 @@ def slide_outline(path, size):
     return outline
 
 
-def overlay_slide_outline(image, path):
+def overlay_slide_outline(image, path, *, cache=None):
     if not path:
         return image
-    outline = slide_outline(path, image.size)
+    key = (path, image.size)
+    if cache is not None and key in cache:
+        outline = cache[key]
+    else:
+        outline = slide_outline(path, image.size)
+        if cache is not None:
+            cache[key] = outline
     if outline is None:
         return image
     image = image.convert("RGB")

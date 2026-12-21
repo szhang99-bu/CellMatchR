@@ -658,11 +658,11 @@ wizard looks for it in later images and names the sample it uses. It lists
 channels it could not find and keeps their existing thresholds.
 For brightfield it shows the original stain brightness.
 
-**Allow 15% leeway for this channel** starts checked for both slide scanner
+**Allow 15% leeway (recommended)** starts checked for both slide scanner
 and confocal images. The wizard shows the picked value and the resulting
-limit. Uncheck it to use the exact values for that channel. You can switch
-back and forth without picking again. The wizard always recalculates from
-the original picks.
+limit. If precision is your top priority, uncheck it to use the exact values
+for that channel. You can switch back and forth without picking again.
+The wizard always recalculates from the original picks.
 
 | Pick | With 15% leeway | What this allows |
 |---|---|---|

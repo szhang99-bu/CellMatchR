@@ -452,11 +452,12 @@ class ParameterWizardApp:
             unavailable.setWordWrap(True)
             layout.addWidget(unavailable)
 
-        leeway = QCheckBox(f"Allow {MARGIN_PERCENT}% leeway for this channel")
+        leeway = QCheckBox(f"Allow {MARGIN_PERCENT}% leeway (recommended)")
         leeway.setChecked(self._leeway[ch])
         leeway.toggled.connect(self._set_leeway)
         layout.addWidget(leeway)
-        hint = QLabel("Lowers minimums and raises maximums. Uncheck for exact limits.")
+        hint = QLabel("Leeway lowers minimums and raises maximums for this channel. "
+                      "If precision is your top priority, uncheck this to use the exact limits you picked.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
 

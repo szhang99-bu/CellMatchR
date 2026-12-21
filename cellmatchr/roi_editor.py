@@ -401,6 +401,7 @@ class RoiEditorApp:
         self._finish_btn = None
         self._colour_btns: dict = {}  # label_value → QPushButton
         self._add_btn = None
+        self._tool_hint = None
         self._autofill_enclosed = True
         self._autofill_box = None
         self._erase_btn = None
@@ -432,8 +433,6 @@ class RoiEditorApp:
         except (ImportError, AttributeError, TypeError, RuntimeError) as exc:
             print(f"[roi_editor] Sidecar controls unavailable: {exc}")
         napari.run()
-
-    PAN_HINT = "Right-drag to pan, or hold Shift and left-drag."
 
     def _setup_canvas_pan(self) -> None:
         from qtpy.QtCore import QEvent, QObject, Qt
@@ -486,9 +485,64 @@ class RoiEditorApp:
 
     # ── Dock widget ──────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _shortcut_panel():
+        """Keep keyboard, mouse and Sidecar gestures on the same two columns."""
+        from qtpy.QtCore import Qt
+        from qtpy.QtWidgets import QFrame, QGridLayout, QLabel
+
+        panel = QFrame()
+        panel.setObjectName("roiShortcuts")
+        panel.setStyleSheet(
+            "#roiShortcuts { background:#20232b; border-radius:6px; }"
+            "#roiShortcuts QLabel { background:transparent; color:#e2e6ee; font-size:11px; }"
+            "#roiShortcuts QLabel[role=key] { background:#363d49; color:#f2f5fb; "
+            "font-weight:bold; border-radius:3px; padding:2px 5px; }"
+            "#roiShortcuts QLabel[role=heading] { color:#a7c8fa; font-weight:bold; }"
+        )
+        grid = QGridLayout(panel)
+        grid.setContentsMargins(9, 8, 9, 8)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(3)
+        grid.setColumnStretch(1, 1)
+
+        def section(title, rows):
+            heading = QLabel(title)
+            heading.setProperty("role", "heading")
+            grid.addWidget(heading, grid.rowCount() if grid.count() else 0, 0, 1, 2)
+            for keys, action in rows:
+                row = grid.rowCount()
+                shortcut = QLabel(keys)
+                shortcut.setProperty("role", "key")
+                shortcut.setAlignment(Qt.AlignCenter)
+                grid.addWidget(shortcut, row, 0)
+                description = QLabel(action)
+                description.setWordWrap(True)
+                grid.addWidget(description, row, 1)
+
+        # Napari maps Control bindings to Command on macOS.
+        mod = "Cmd" if sys.platform == "darwin" else "Ctrl"
+        section("Shortcuts", [
+            ("T", "Switch Add / Remove"),
+            ("Tab", "Next brush colour"),
+            ("P", "Paint mode"),
+            ("[  /  ]", "Smaller / larger brush"),
+            ("H", "Show or hide predictions"),
+            (f"{mod}+Z", "Undo last stroke"),
+            (f"{mod}+Shift+Z", "Redo removal"),
+            ("Right-drag\nShift + drag", "Pan the image"),
+        ])
+        if sys.platform == "darwin":
+            section("iPad", [
+                ("Double-tap", "Switch tools with Pencil"),
+                ("Drag / pinch", "Pan / zoom"),
+            ])
+        return panel
+
     def _build_dock(self):
         from qtpy.QtWidgets import (
-            QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFrame, QCheckBox, QSpinBox,
+            QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QCheckBox, QSpinBox,
+            QSizePolicy, QScrollArea, QFrame,
         )
         from qtpy.QtCore import Qt
         from qtpy.QtGui import QFont
@@ -515,119 +569,69 @@ class RoiEditorApp:
             sub.setAlignment(Qt.AlignCenter)
             sub.setStyleSheet("color:#fab387; font-size:10px;")
             lay.addWidget(sub)
-            lay.addWidget(self._hr())
 
-        # ── Title ──
+        # ── Current image ──
+        header = QHBoxLayout()
         title = QLabel("ROI Editor")
         title.setFont(QFont("", 13, QFont.Bold))
-        lay.addWidget(title)
+        header.addWidget(title)
+        header.addStretch()
+        self._prog_lbl = QLabel()
+        self._prog_lbl.setStyleSheet("font-size:11px; font-weight:bold; color:#a7c8fa;")
+        header.addWidget(self._prog_lbl)
+        lay.addLayout(header)
+        class SampleLabel(QLabel):
+            """Keep both ends of long slide names visible without widening the dock."""
+            def set_sample(self, name):
+                self.setToolTip(name)
+                self.setText(self.fontMetrics().elidedText(name, Qt.ElideMiddle, self.contentsRect().width()))
+
+            def resizeEvent(self, event):
+                super().resizeEvent(event)
+                self.set_sample(self.toolTip())
+
+        self._sample_lbl = SampleLabel()
+        self._sample_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self._sample_lbl.setTextFormat(Qt.PlainText)
+        self._sample_lbl.setStyleSheet("color:#bec5d1; font-size:11px;")
+        lay.addWidget(self._sample_lbl)
+        lay.addSpacing(3)
 
         # Keep the two correction modes visible at the top of the right dock.
-        tool_lbl = QLabel("Press T to switch between Add and Remove")
-        tool_lbl.setStyleSheet("font-size:11px; font-weight:bold;")
-        lay.addWidget(tool_lbl)
-
-        self._add_btn = QPushButton("＋  ADD MISSED CELLS\nPaint new cells")
+        self._add_btn = QPushButton("＋  Add missed cells")
+        self._add_btn.setToolTip("Paint a new cell on empty pixels. Use napari’s eraser to edit a new stroke.")
         self._add_btn.setCheckable(True)
         self._add_btn.setChecked(True)
-        self._add_btn.setMinimumHeight(48)
+        self._add_btn.setFixedHeight(36)
         self._add_btn.setStyleSheet(
             "QPushButton { background:#285e52; color:white; font-size:12px; "
-            "font-weight:bold; padding:8px; border-radius:5px; }"
-            "QPushButton:checked { border:3px solid #9df5cf; }"
+            "font-weight:bold; border:2px solid transparent; border-radius:5px; }"
+            "QPushButton:checked { border-color:#9df5cf; }"
         )
         self._add_btn.clicked.connect(self._select_add_brush)
         lay.addWidget(self._add_btn)
 
-        self._autofill_box = QCheckBox("Autofill in enclosed shape")
-        self._autofill_box.setChecked(self._autofill_enclosed)
-        self._autofill_box.setToolTip(
-            "Release the brush after closing an outline to fill it. Open gaps stay open. "
-            "Ctrl+Z undoes the stroke and its fill together."
-        )
-        self._autofill_box.toggled.connect(self._set_autofill_enclosed)
-        lay.addWidget(self._autofill_box)
-
-        self._erase_btn = QPushButton(
-            "−  REMOVE SAVED OBJECTS\nClick here, then brush any part of one")
+        self._erase_btn = QPushButton("−  Remove saved objects")
         self._erase_btn.setCheckable(True)
-        self._erase_btn.setMinimumHeight(52)
+        self._erase_btn.setFixedHeight(36)
         self._erase_btn.setToolTip(
             "Touch an existing manual or predicted ROI to remove the whole object. "
             "You can redraw in its place before saving.")
         self._erase_btn.setStyleSheet(
             "QPushButton { background:#9b3546; color:white; font-size:12px; "
-            "font-weight:bold; padding:10px; border-radius:5px; }"
-            "QPushButton:checked { border:3px solid #ffb0bc; }"
+            "font-weight:bold; border:2px solid transparent; border-radius:5px; }"
+            "QPushButton:checked { border-color:#ffb0bc; }"
         )
         self._erase_btn.clicked.connect(self._select_eraser)
         lay.addWidget(self._erase_btn)
 
-        tool_hint = QLabel(
-            "Remove deletes a whole saved ROI. Napari’s eraser edits your new drawing.")
-        tool_hint.setWordWrap(True)
-        tool_hint.setStyleSheet("font-size:10px; color:#aaaaaa;")
-        lay.addWidget(tool_hint)
-
-        grid_row = QHBoxLayout()
-        self._grid_box = QCheckBox("Show dotted grid")
-        self._grid_size = QSpinBox()
-        self._grid_size.setRange(2, 100)
-        self._grid_size.setValue(5)
-        self._grid_size.setKeyboardTracking(False)
-        self._grid_size.setToolTip("Number of rows and columns across the full image")
-        self._grid_size.setAccessibleName("Grid rows and columns")
-        self._grid_label = QLabel("× 5")
-        grid_row.addWidget(self._grid_box)
-        grid_row.addStretch()
-        grid_row.addWidget(self._grid_size)
-        grid_row.addWidget(self._grid_label)
-        lay.addLayout(grid_row)
-        self._grid_box.toggled.connect(self._update_grid)
-        self._grid_size.valueChanged.connect(self._update_grid)
-
-        lay.addWidget(self._hr())
-
-        # ── Instructions ──
-        sidecar_hint = (
-            "<br>iPad · Double-tap Pencil to switch tools. Drag to pan or pinch to zoom."
-            if sys.platform == "darwin" else ""
-        )
-        instr = QLabel(
-            "<b>P</b> · Paint &nbsp; <b>Tab</b> · Change brush colour<br>"
-            f"{self.PAN_HINT}<br>"
-            "<b>H</b> · Toggle predictions &nbsp; <b>[ ]</b> · Resize brush<br>"
-            f"<b>Ctrl+Z</b> · Undo before saving.<i>{sidecar_hint}</i>"
-        )
-        instr.setWordWrap(True)
-        instr.setTextFormat(Qt.RichText)
-        instr.setStyleSheet("font-size: 11px;")
-        lay.addWidget(instr)
-
-        lay.addWidget(self._hr())
-
-        # ── Progress / status ──
-        self._prog_lbl = QLabel()
-        self._prog_lbl.setFont(QFont("", 10, QFont.Bold))
-        lay.addWidget(self._prog_lbl)
-
-        self._sample_lbl = QLabel()
-        self._sample_lbl.setWordWrap(True)
-        self._sample_lbl.setStyleSheet("color:#aaaaaa; font-size:10px;")
-        lay.addWidget(self._sample_lbl)
-
-        self._status_lbl = QLabel("")
-        self._status_lbl.setWordWrap(True)
-        self._status_lbl.setStyleSheet("font-size:11px;")
-        lay.addWidget(self._status_lbl)
-
-        lay.addWidget(self._hr())
-
         # ── Colour picker ──
-        colour_lbl = QLabel("Brush colour · Use Tab to separate touching cells")
-        colour_lbl.setWordWrap(True)
-        colour_lbl.setStyleSheet("font-size:10px; color:#aaaaaa;")
-        lay.addWidget(colour_lbl)
+        self._tool_hint = QLabel()
+        self._tool_hint.setWordWrap(True)
+        self._tool_hint.setStyleSheet("font-size:11px; color:#bec5d1;")
+        lay.addSpacing(3)
+        lay.addWidget(self._tool_hint)
+        self._sync_tool_buttons()
 
         colour_row = QWidget()
         colour_row_lay = QHBoxLayout()
@@ -652,10 +656,49 @@ class RoiEditorApp:
             self._colour_btns[lv] = btn
 
         lay.addWidget(colour_row)
-        lay.addWidget(self._hr())
+        self._autofill_box = QCheckBox("Autofill enclosed shapes")
+        self._autofill_box.setChecked(self._autofill_enclosed)
+        self._autofill_box.setToolTip(
+            "Close an outline and release the brush to fill it. Undo removes the stroke and fill together."
+        )
+        self._autofill_box.toggled.connect(self._set_autofill_enclosed)
+        lay.addWidget(self._autofill_box)
+
+        grid_row = QHBoxLayout()
+        self._grid_box = QCheckBox("Show dotted grid")
+        self._grid_size = QSpinBox()
+        self._grid_size.setRange(2, 100)
+        self._grid_size.setValue(5)
+        self._grid_size.setKeyboardTracking(False)
+        self._grid_size.setToolTip("Number of rows and columns across the full image")
+        self._grid_size.setAccessibleName("Grid rows and columns")
+        self._grid_label = QLabel("× 5")
+        grid_row.addWidget(self._grid_box)
+        grid_row.addStretch()
+        grid_row.addWidget(self._grid_size)
+        grid_row.addWidget(self._grid_label)
+        lay.addLayout(grid_row)
+        self._grid_box.toggled.connect(self._update_grid)
+        self._grid_size.valueChanged.connect(self._update_grid)
+
+        lay.addSpacing(3)
+        # On short displays only the reference scrolls. Actions remain reachable.
+        shortcuts = QScrollArea()
+        shortcuts.setWidgetResizable(True)
+        shortcuts.setFrameShape(QFrame.NoFrame)
+        shortcuts.setWidget(self._shortcut_panel())
+        shortcuts.setMinimumHeight(110)
+        shortcuts.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        lay.addWidget(shortcuts)
+        self._status_lbl = QLabel()
+        self._status_lbl.setWordWrap(True)
+        self._status_lbl.setTextFormat(Qt.PlainText)
+        self._status_lbl.hide()
+        lay.addWidget(self._status_lbl)
+        lay.addStretch()
 
         # ── Buttons ──
-        save_label = "🧪  Test Save" if self.test_mode else "💾  Save & Next  →"
+        save_label = "Test Save" if self.test_mode else "Save && Next  →"
         self._save_btn = QPushButton(save_label)
         self._save_btn.setStyleSheet(
             "QPushButton { background:#2a7f4f; color:white; font-weight:bold;"
@@ -673,14 +716,13 @@ class RoiEditorApp:
                 "QPushButton:disabled { background:#333; color:#666; }"
             )
             self._skip_btn.clicked.connect(self._skip)
-            lay.addWidget(self._skip_btn)
-
             prev_btn = QPushButton("←  Previous")
             prev_btn.setStyleSheet("QPushButton { padding:6px; border-radius:4px; }")
             prev_btn.clicked.connect(self._prev)
-            lay.addWidget(prev_btn)
-
-        lay.addStretch()
+            navigation = QHBoxLayout()
+            navigation.addWidget(prev_btn)
+            navigation.addWidget(self._skip_btn)
+            lay.addLayout(navigation)
 
         self._finish_btn = QPushButton("Finish  ✓")
         self._finish_btn.setStyleSheet(
@@ -694,14 +736,6 @@ class RoiEditorApp:
 
         self._refresh_labels()
         return root
-
-    @staticmethod
-    def _hr():
-        from qtpy.QtWidgets import QFrame
-        f = QFrame()
-        f.setFrameShape(QFrame.HLine)
-        f.setStyleSheet("color:#555;")
-        return f
 
     # ── Sample loading ───────────────────────────────────────────────────────
 
@@ -893,6 +927,10 @@ class RoiEditorApp:
             self._add_btn.setChecked(active is self._add_lyr)
         if self._erase_btn is not None:
             self._erase_btn.setChecked(active is self._erase_lyr)
+        if self._tool_hint is not None:
+            self._tool_hint.setText("Brush any part of a saved ROI to remove it."
+                                    if active is self._erase_lyr else
+                                    "Use different brush colours for touching cells.")
 
     def _set_autofill_enclosed(self, enabled: bool) -> None:
         self._autofill_enclosed = enabled
@@ -903,7 +941,6 @@ class RoiEditorApp:
         if label is None:
             label = self._add_lyr.selected_label if self._add_lyr is not None else 1
         self._set_brush_colour(label)
-        self._set_status("Paint on empty pixels. Press Tab for the next colour.")
 
     def _cycle_brush_colour(self) -> None:
         """Advance through the same palette as the colour buttons, wrapping at the end."""
@@ -933,8 +970,6 @@ class RoiEditorApp:
         for btn in self._colour_btns.values():
             btn.setChecked(False)
         self._sync_tool_buttons()
-        self._set_status("Touch a saved ROI to remove it. You can redraw in the freed area. "
-                         "Ctrl+Z restores the last removal.")
 
     def _toggle_correction_tool(self, _viewer=None) -> None:
         """Use the same two tools for T and a Sidecar Pencil double-tap."""
@@ -964,7 +999,7 @@ class RoiEditorApp:
         if ids:
             preview = np.where(np.isin(preview, list(ids)), 0, preview)
         self._mask_lyr.data = preview
-        self._set_status(f"{len(ids)} saved object(s) marked for removal. Ctrl+Z restores the last stroke.")
+        self._set_status(f"{len(ids)} saved object(s) marked for removal.")
 
     def _undo_eraser(self, layer=None):
         self._erase_lyr.undo()
@@ -1031,7 +1066,7 @@ class RoiEditorApp:
         if self._save_btn is not None:
             self._save_btn.setEnabled(enabled)
             if enabled and not self.test_mode:
-                self._save_btn.setText("💾  Save & Next  →")
+                self._save_btn.setText("Save && Next  →")
         if self._skip_btn is not None:
             self._skip_btn.setEnabled(enabled)
         if self._erase_btn is not None:
@@ -1248,17 +1283,15 @@ class RoiEditorApp:
         if self._prog_lbl is None:
             return
         n = len(self.samples)
-        if self.test_mode:
-            self._prog_lbl.setText(f"Image 1 of {n}  (test: 1st only)")
-        else:
-            self._prog_lbl.setText(f"Image {self.idx + 1} of {n}")
-        self._sample_lbl.setText(self.samples[self.idx]["name"])
+        self._prog_lbl.setText(f"Image {self.idx + 1} of {n}")
+        self._sample_lbl.set_sample(self.samples[self.idx]["name"])
 
     def _set_status(self, text: str, colour: str = "#cdd6f4") -> None:
         if self._status_lbl is None:
             return
         self._status_lbl.setStyleSheet(f"font-size:11px; color:{colour};")
         self._status_lbl.setText(text)
+        self._status_lbl.setVisible(bool(text))
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

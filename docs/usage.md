@@ -764,14 +764,15 @@ overview. Brush edits are always saved on the original image's pixel grid.
 
 | Task | Action |
 |---|---|
-| Add a missed cell | Click the large **ADD MISSED CELLS** button on the right and paint it. Each disconnected painted area becomes a separate object. For touching cells, use different label colors. |
-| Fill a closed outline | **Autofill in enclosed shape** is on by default. Close the loop and release to fill it. Open strokes stay open. Both the outline and the fill preserve occupied pixels. |
-| Remove or replace a saved cell | Click **REMOVE SAVED OBJECTS** and touch the ROI. The entire manual or predicted object immediately disappears. Switch back to **ADD MISSED CELLS** to redraw in the freed space before saving. |
+| Add a missed cell | Click **Add missed cells** and paint it. Each disconnected painted area becomes a separate object. For touching cells, use different label colors. |
+| Fill a closed outline | **Autofill enclosed shapes** is on by default. Close the loop and release to fill it. Open strokes stay open. Both the outline and the fill preserve occupied pixels. |
+| Remove or replace a saved cell | Click **Remove saved objects** and touch the ROI. The entire manual or predicted object immediately disappears. Switch back to **Add missed cells** to redraw in the freed space before saving. |
 | Switch tools | With the image in focus, press **T** to switch between the green Add and red Remove tools. Switching back restores your brush colour. |
 | Switch brush colour | With the image in focus, press **Tab** to cycle yellow → cyan → magenta → yellow. This selects the Add brush. Use different colours for touching cells to keep them separate. |
 | Check coverage | Enable **Show dotted grid** on the right. Change the number of rows and columns together from 2 × 2 to 100 × 100. The default is 5 × 5. The grid follows the image as you pan or zoom and never appears in saved masks. |
 | Hide or show predicted ROIs | Press **H** to toggle the **Existing ROIs** layer. Your current brush marks stay visible. |
-| Undo a stroke | Press **Ctrl+Z** before saving. |
+| Undo a stroke | Press **Cmd+Z** on Mac or **Ctrl+Z** on Windows and Linux before saving. |
+| Redo a removal | Press **Cmd+Shift+Z** on Mac or **Ctrl+Shift+Z** on Windows and Linux. |
 | Paint or navigate | Right-drag, or hold **Shift** and left-drag, to pan. Your next plain left-drag uses the same tool. Press **P** for paint mode and use `[` and `]` to change brush size. |
 | Save changes | Click **Save & Next** to move forward, **Skip** to leave the current image untouched, or **Previous** to go back. **Finish** becomes available on the last image. |
 
@@ -1662,9 +1663,10 @@ maximum size, shape ratio, and intensity/brightness bounds. Set a suspect
 filter to `0` to disable it, then rerun a test image. For Cellpose, also check
 cell-probability and flow thresholds.
 
-**Can I delete only part of a bad prediction?** **REMOVE PREDICTED OBJECTS** marks
-the entire touched predicted object for removal on save. Use **Ctrl+Z** to
-undo a stroke before saving. This prevents a partial fragment from silently
+**Can I delete only part of a bad prediction?** **Remove saved objects** marks
+the entire touched predicted object for removal on save. Use **Cmd+Z** on
+Mac or **Ctrl+Z** on Windows and Linux to undo a stroke before saving.
+This prevents a partial fragment from silently
 remaining as a cell.
 
 **Why does validation say some objects need review again?** A corrected mask

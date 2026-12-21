@@ -28,7 +28,7 @@ class NativeBrushTests(unittest.TestCase):
         )
         editor._add_lyr = SimpleNamespace(selected_label=1)
         editor._erase_lyr = object()
-        editor._add_btn = editor._erase_btn = None
+        editor._add_btn = editor._erase_btn = editor._tool_hint = None
         editor._colour_btns = {label: Mock() for label in (1, 2, 3)}
         for label, button in editor._colour_btns.items():
             button.click.side_effect = lambda lv=label: editor._set_brush_colour(lv)

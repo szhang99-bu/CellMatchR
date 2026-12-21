@@ -431,7 +431,8 @@ class ParameterWizardApp:
                 widget.deleteLater()
 
     def _populate_dock(self, ch: int) -> None:
-        from qtpy.QtWidgets import QCheckBox, QLabel, QPushButton, QGroupBox, QVBoxLayout, QHBoxLayout
+        from qtpy.QtCore import Qt
+        from qtpy.QtWidgets import QCheckBox, QLabel, QPushButton, QGroupBox, QVBoxLayout, QHBoxLayout, QWidget
 
         self._clear_dock_layout()
         layout = self._dock_layout
@@ -452,14 +453,20 @@ class ParameterWizardApp:
             unavailable.setWordWrap(True)
             layout.addWidget(unavailable)
 
-        leeway = QCheckBox(f"Allow {MARGIN_PERCENT}% leeway (recommended)")
+        leeway = QCheckBox(f"Allow {MARGIN_PERCENT}% leeway (recommended) ★")
         leeway.setChecked(self._leeway[ch])
         leeway.toggled.connect(self._set_leeway)
         layout.addWidget(leeway)
+        note = QWidget()
+        note_row = QHBoxLayout(note)
+        note_row.setContentsMargins(0, 0, 0, 0)
+        note_row.setSpacing(6)
+        note_row.addWidget(QLabel("★"), 0, Qt.AlignTop)
         hint = QLabel("Leeway lowers minimums and raises maximums for this channel. "
                       "If precision is your top priority, uncheck this to use the exact limits you picked.")
         hint.setWordWrap(True)
-        layout.addWidget(hint)
+        note_row.addWidget(hint, 1)
+        layout.addWidget(note)
 
         self._pick_btns = {}
         self._pick_value_lbls = {}

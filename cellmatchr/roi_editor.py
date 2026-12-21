@@ -597,8 +597,8 @@ class RoiEditorApp:
         self._sample_lbl.setStyleSheet("color:#bec5d1; font-size:11px;")
         lay.addWidget(self._sample_lbl)
         display_tip = QLabel(
-            "Select the image layer on the left. Keep <b>contrast limits</b> "
-            "and <b>gamma</b> consistent across images."
+            "Adjust <b>contrast limits</b> and <b>gamma</b> on the image layer. "
+            "Use consistent contrast limits across images."
         )
         display_tip.setWordWrap(True)
         display_tip.setStyleSheet("font-size:11px; color:#bec5d1;")

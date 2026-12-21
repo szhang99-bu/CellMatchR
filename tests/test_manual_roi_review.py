@@ -91,6 +91,16 @@ class WholeImageRepairTests(unittest.TestCase):
         (self.field / "_manual_deletions_ch0.tsv").write_text("label_id\n7\n")
         self.assertFalse(_has_original_additions(sample, 0))
 
+    def test_review_dock_opens_with_saved_additions(self):
+        self.app._region_lyr = None
+        self.app._groups = _saved_objects(self.app.samples[0], 0, self.mask)
+        # Exercise the real dock builder without starting Qt in the Tk test process.
+        widgets = ("QCheckBox", "QHBoxLayout", "QLabel", "QPushButton", "QVBoxLayout", "QWidget")
+        with patch.multiple("qtpy.QtWidgets", **dict.fromkeys(widgets, lambda *_: Mock())):
+            self.app._build_dock()
+        self.app._sample_lbl.setText.assert_called_once_with("one")
+        self.assertIn("Earlier manual additions (2)", self.app._legend.setText.call_args.args[0])
+
     def test_no_additions_popup_without_opening_or_writing_a_mask(self):
         (self.field / "_manual_additions_ch0.tsv").unlink()
         before = self.path.read_bytes()

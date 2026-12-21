@@ -196,8 +196,9 @@ available across upgrades. [Troubleshooting](docs/usage.md#troubleshooting-by-sy
    then **Individual Object Review** for per-cell decisions. For drawn slide
    regions, **Review inside ROI only** starts checked and includes cells touching
    the boundary. Uncheck it to review the entire crop. In the bulk editor,
-   press **T** to switch between adding and removing cells, **H** to toggle
-   predictions, or enable **Show dotted grid**. Hold **Z** in the ROI Verifier
+   press **Tab** to cycle brush colours for touching cells, **T** to switch
+   between adding and removing cells, or **H** to toggle predictions. Enable
+   **Show dotted grid** to track coverage. Hold **Z** in the ROI Verifier
    to hide outlines until you release it. [Review guide](docs/usage.md#step-4-correct-and-validate-predictions)
 5. In **Analysis**, choose which images and ROI measurements to include. Set
    **Region for all images** to **Auto**, **Use ROI**, or **Use whole image**. For

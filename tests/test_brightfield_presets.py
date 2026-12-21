@@ -151,22 +151,84 @@ class BrightfieldCompatibilityTests(unittest.TestCase):
                     str(weights)))
 
     def test_brightfield_wizard_writes_visible_global_brightness_filter(self):
-        wizard = object.__new__(ParameterWizardApp)
-        wizard.cfg = {"seg_per_channel_filters": "{}"}
-        wizard.brightfield = True
-        wizard.channels = [0]
-        wizard.pick_order = ["min_size", "max_size", "max_ratio", "max_intensity"]
+        wizard = ParameterWizardApp({"seg_per_channel_filters": "{}"},
+                                    {"channels": [{"channel": 0}], "slide_signal_type": "brightfield"})
         wizard.results = {0: {"min_size": 40, "max_size": None,
                               "max_ratio": None, "max_intensity": 100}}
-        wizard._finished = False
-        wizard.viewer = None
         with patch("cellmatchr.parameter_wizard.save_config"), \
              patch("cellmatchr.parameter_wizard.save_project_config"):
             wizard._finish()
         self.assertFalse(wizard.cfg["seg_per_channel_filters_enabled"])
-        self.assertGreater(wizard.cfg["seg_raw_mean_max"], 100)
+        self.assertEqual(wizard.cfg["seg_raw_mean_max"], 115)
+        self.assertEqual(wizard.cfg["seg_min_object_size"], 34)
         self.assertEqual(wizard.cfg["seg_raw_mean_min"], 0)
         self.assertEqual(wizard.cfg["seg_per_channel_filters"], "{}")
+
+    def test_leeway_admits_borderline_cells_in_the_correct_direction_only(self):
+        # A 10 x 11 cell has 110 pixels and an axis ratio of about 1.10.
+        labels = np.ones((10, 11), dtype=np.int32)
+        fields = {"min_size": "MIN_OBJECT_SIZE", "max_size": "MAX_OBJECT_SIZE",
+                  "max_ratio": "MAX_MAJOR_MINOR_RATIO", "min_intensity": "RAW_MEAN_MIN",
+                  "max_intensity": "RAW_MEAN_MAX"}
+        for key, pick, expected, signal, too_strict in (
+            ("min_size", 120, 102, 100, 140),
+            ("max_size", 100, 115, 100, 90),
+            ("max_ratio", 1, 1.15, 100, 0.9),
+            ("min_intensity", 100, 85, 90, 110),
+            ("max_intensity", 100, 115, 110, 90),
+            ("min_intensity", 0.04, 0.034, 0.036, 0.05),
+        ):
+            with self.subTest(key=key, pick=pick):
+                raw = np.full(labels.shape, signal, dtype=np.float64)
+                def kept(limit):
+                    settings = dict.fromkeys(fields.values(), 0)
+                    settings[fields[key]] = limit
+                    with patch.multiple(seg, **settings):
+                        return seg.filter_labeled_tile_by_raw_mean_and_shape(labels, raw).any()
+
+                self.assertEqual(_apply_margin(key, pick, enabled=False), pick)
+                self.assertFalse(kept(_apply_margin(key, pick, enabled=False)))
+                self.assertAlmostEqual(_apply_margin(key, pick), expected)
+                self.assertTrue(kept(_apply_margin(key, pick)))
+                self.assertFalse(kept(_apply_margin(key, too_strict)))
+                for enabled in (False, True):
+                    self.assertEqual(_apply_margin(key, 0, enabled=enabled), 0)
+                    self.assertTrue(kept(_apply_margin(key, 0, enabled=enabled)))
+        self.assertEqual(_apply_margin("min_size", 1), 1)
+
+    def test_strict_and_relaxed_channels_are_saved_independently(self):
+        for kind in ("confocal", "vsi"):
+            with self.subTest(kind=kind):
+                wizard = ParameterWizardApp({"input_type": kind}, {"channels": [{"channel": 1}, {"channel": 3}]})
+                picks = {"min_size": 100, "max_size": 0, "max_ratio": 1.23456789, "min_intensity": 100}
+                wizard._set_leeway(False)
+                wizard._set_leeway(True)
+                wizard._set_leeway(False)
+                wizard.results = {1: dict(picks), 3: dict(picks)}
+                with patch("cellmatchr.parameter_wizard.save_config"), \
+                     patch("cellmatchr.parameter_wizard.save_project_config"):
+                    wizard._finish()
+                saved = json.loads(wizard.cfg["seg_per_channel_filters"])
+                self.assertEqual(saved["1"], dict(picks, max_intensity=0))
+                self.assertEqual(saved["3"]["min_size"], 85)
+                self.assertEqual(saved["3"]["min_intensity"], 85)
+                self.assertEqual(saved["3"]["max_size"], 0)
+                self.assertAlmostEqual(saved["3"]["max_ratio"], picks["max_ratio"] * 1.15)
+
+    def test_explicit_off_can_save_zero_without_picking_any_cell(self):
+        for signal in ("brightfield", "fluorescence"):
+            with self.subTest(signal=signal):
+                wizard = ParameterWizardApp({"seg_min_object_size": 35, "seg_raw_mean_max": 140},
+                                            {"channels": [{"channel": 0}], "slide_signal_type": signal})
+                wizard.results = {0: {"min_size": 0}}
+                with patch("cellmatchr.parameter_wizard.save_config"), \
+                     patch("cellmatchr.parameter_wizard.save_project_config"):
+                    wizard._finish()
+                if signal == "brightfield":
+                    self.assertEqual(wizard.cfg["seg_min_object_size"], 0)
+                    self.assertEqual(wizard.cfg["seg_raw_mean_max"], 0)
+                else:
+                    self.assertEqual(set(json.loads(wizard.cfg["seg_per_channel_filters"])["0"].values()), {0})
 
     def test_closing_filter_wizard_without_a_pick_preserves_existing_settings(self):
         for brightfield in (False, True):

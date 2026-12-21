@@ -37,15 +37,14 @@ matching object's outline in the image:
 Leaving any of the four unset means "no filter" for that criterion --
 matches CellMatchR's existing "0 = disabled" convention.
 
-Every threshold gets a safety margin (see MARGIN_FRACTION) so eyeballing
-the 2nd- or 3rd-most-extreme object instead of the literal extreme still
-keeps the true extreme inside the kept range.
+By default the wizard widens the picked limits by 15%. Unchecking leeway
+uses the exact measurements of the selected cells for that channel.
 
 Closing the window (or clicking "Save & Next Channel" / "Save & Finish")
-writes thresholds for channels with at least one picked object. Fluorescence
+writes thresholds for channels with a pick or an explicit Off. Fluorescence
 uses seg_per_channel_filters. Brightfield has one combined channel, so its
-picks update Step 3's global fields instead. If nothing was picked, the
-existing filter settings are preserved.
+picks update Step 3's global fields instead. Untouched channels keep their
+existing filter settings.
 
 Launched from the CellMatchR launcher (Step 3 -> "Parameter Wizard"),
 after parameter_wizard_compute.py has produced a manifest. Can also be
@@ -76,16 +75,13 @@ from cellmatchr.config import DEFAULT_CONFIG, save_config, save_project_config, 
 from cellmatchr.file_paths import filesystem_path, read_tiff
 from cellmatchr.sidecar_input import install_sidecar_controls
 
-# Every picked threshold is padded by this fraction so a by-eye pick of the
-# 2nd/3rd-most-extreme object doesn't accidentally cut off the actual
-# most-extreme one the user meant to keep.
-MARGIN_FRACTION = 0.15
+MARGIN_PERCENT = 15
 
 PICK_ORDER = ["min_size", "max_size", "max_ratio", "min_intensity"]
 PICK_LABELS = {
     "min_size":      "Smallest valid cell",
     "max_size":      "Biggest valid cell",
-    "max_ratio":     "Least round (most elongated) valid cell",
+    "max_ratio":     "Least round cell (maximum axis ratio)",
     "min_intensity": "Faintest valid cell",
     "max_intensity": "Faintest valid dark-stained cell",
 }
@@ -114,23 +110,24 @@ BBOX_PAD = 4
 ARMED_BTN_STYLE = "background-color: #5a4a1a; font-weight: bold;"
 
 
-def _apply_margin(key, value):
-    """Pad a picked statistic into a final filter threshold. Returns 0 (the
-    "no filter" sentinel used throughout CellMatchR) only when nothing was
-    picked -- a real pick never rounds down to the disabled value."""
-    if value is None:
+def _apply_margin(key, value, *, enabled=True):
+    """Compute the displayed and saved limit from the original pick, once."""
+    if value is None or value == 0:
         return 0
-    if key == "min_size":
-        return max(1, int(value * (1 - MARGIN_FRACTION)))
-    if key == "max_size":
-        return max(1, int(value * (1 + MARGIN_FRACTION)))
-    if key == "max_ratio":
-        return max(0.01, round(value * (1 + MARGIN_FRACTION), 2))
-    if key == "min_intensity":
-        return max(0.1, round(value * (1 - MARGIN_FRACTION), 1))
-    if key == "max_intensity":
-        return max(0.1, round(value * (1 + MARGIN_FRACTION), 1))
-    raise ValueError(key)
+    if key in ("min_size", "min_intensity"):
+        percent = 100 - MARGIN_PERCENT
+    elif key in ("max_size", "max_ratio", "max_intensity"):
+        # A larger axis ratio admits longer cells. For a dark stain a higher
+        # raw brightness ceiling admits fainter (lighter) cells.
+        percent = 100 + MARGIN_PERCENT
+    else:
+        raise ValueError(key)
+    if key in ("min_size", "max_size"):
+        # Integer arithmetic avoids truncating 100 * 1.15 to 114 pixels.
+        return max(1, int(value) * percent // 100) if enabled else int(value)
+    # Round only for display. Rounding a strict limit or a very dim signal
+    # before filtering could exclude the very cell the user picked.
+    return value * percent / 100 if enabled else value
 
 
 def _load_cfg(path: str) -> dict:
@@ -205,8 +202,9 @@ class ParameterWizardApp:
         self.brightfield = manifest.get("slide_signal_type") == "brightfield"
         self.pick_order = ["min_size", "max_size", "max_ratio",
                            "max_intensity" if self.brightfield else "min_intensity"]
+        self._leeway = {ch: True for ch in self.channels}
 
-        self.results: dict = {}          # {channel: {key: raw_picked_value_or_None}}
+        self.results: dict = {}          # None = untouched, 0 = explicitly disabled
         self._current_picks: dict = {}   # in-progress picks for the channel on screen (values)
         self._current_pick_ids: dict = {}  # in-progress picks' object label ids (display only)
         self._pick_shape_boxes: dict = {}  # in-progress picks' marker rectangles (display only)
@@ -317,8 +315,7 @@ class ParameterWizardApp:
         if not first_time:
             self.viewer.reset_view()
 
-        self.viewer.status = ("Click a 'Pick ...' button below, then click the matching "
-                               "object's outline in the image.")
+        self.viewer.status = "Choose Pick cell, then click the matching outline in the image."
 
     def _on_click(self, viewer_arg, event) -> None:
         if event.button != 1 or self._pick_target is None or self._label_lyr is None:
@@ -378,17 +375,22 @@ class ParameterWizardApp:
         lbl = self._pick_value_lbls.get(key)
         if lbl is None:
             return
+        lbl.setToolTip("")
         if self._pick_target == key:
             lbl.setText("●  Currently picking — click an object outline…")
             lbl.setStyleSheet("color: #ffaa00; font-weight: bold;")
             return
         value = self._current_picks.get(key)
-        if value is None:
-            lbl.setText("(not set — no filter)")
+        if value is None or value == 0:
+            changed = any(v is not None for v in self._current_picks.values())
+            lbl.setText("Off (0)" if changed else "No pick")
             lbl.setStyleSheet("")
         else:
             label_id = self._current_pick_ids.get(key)
-            lbl.setText(self._format_pick(key, value, label_id))
+            limit = _apply_margin(key, value, enabled=self._leeway[self.channels[self._ch_idx]])
+            unit = " px" if key in ("min_size", "max_size") else ""
+            lbl.setText(f"Object {label_id} · {value:.6g}{unit} → limit {limit:.6g}{unit}")
+            lbl.setToolTip(f"Picked {value} · Saved limit {limit}")
             lbl.setStyleSheet(f"color: {PICK_COLORS[key]}; font-weight: bold;")
 
     def _arm_pick(self, key: str) -> None:
@@ -402,13 +404,10 @@ class ParameterWizardApp:
         if self.viewer is not None:
             self.viewer.status = f"Click the object you want as '{PICK_LABELS[key]}'."
 
-    @staticmethod
-    def _format_pick(key: str, raw_value: float, label_id) -> str:
-        if key in ("min_size", "max_size"):
-            return f"object {label_id}: {raw_value:.0f} px"
-        if key == "max_ratio":
-            return f"object {label_id}: ratio {raw_value:.2f}"
-        return f"object {label_id}: mean {raw_value:.0f}"
+    def _set_leeway(self, checked: bool) -> None:
+        self._leeway[self.channels[self._ch_idx]] = checked
+        for key in self.pick_order:
+            self._refresh_pick_label(key)
 
     # ── Qt dock panel ────────────────────────────────────────────────────
     # The dock widget is created once and its layout is cleared + rebuilt
@@ -419,6 +418,7 @@ class ParameterWizardApp:
         from qtpy.QtWidgets import QWidget, QVBoxLayout
         w = QWidget()
         self._dock_layout = QVBoxLayout(w)
+        self._dock_layout.setSpacing(5)
         return w
 
     def _clear_dock_layout(self) -> None:
@@ -431,7 +431,7 @@ class ParameterWizardApp:
                 widget.deleteLater()
 
     def _populate_dock(self, ch: int) -> None:
-        from qtpy.QtWidgets import QLabel, QPushButton, QGroupBox, QVBoxLayout, QHBoxLayout, QWidget
+        from qtpy.QtWidgets import QCheckBox, QLabel, QPushButton, QGroupBox, QVBoxLayout, QHBoxLayout
 
         self._clear_dock_layout()
         layout = self._dock_layout
@@ -441,10 +441,8 @@ class ParameterWizardApp:
         instructions = QLabel(
             f"<b>Channel {ch} · {self._ch_idx + 1} of {len(self.channels)}</b><br>"
             f"{sample_line}"
-            "Click a button, then click the matching object's outline in the "
-            "image -- a colored box marks it there.<br>"
-            "When you pick at least one cell, blank criteria are disabled. "
-            "Leave every criterion blank to keep the existing settings."
+            "Pick an outline for each limit you need. Other limits are off (0). "
+            "Reset to keep existing filters."
         )
         instructions.setWordWrap(True)
         layout.addWidget(instructions)
@@ -454,50 +452,68 @@ class ParameterWizardApp:
             unavailable.setWordWrap(True)
             layout.addWidget(unavailable)
 
+        leeway = QCheckBox(f"Allow {MARGIN_PERCENT}% leeway for this channel")
+        leeway.setChecked(self._leeway[ch])
+        leeway.toggled.connect(self._set_leeway)
+        layout.addWidget(leeway)
+        hint = QLabel("Lowers minimums and raises maximums. Uncheck for exact limits.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
         self._pick_btns = {}
         self._pick_value_lbls = {}
         for key in self.pick_order:
             box = QGroupBox(PICK_LABELS[key])
             box_layout = QVBoxLayout(box)
+            box_layout.setContentsMargins(8, 6, 8, 6)
+            box_layout.setSpacing(4)
 
             btn_row = QHBoxLayout()
             swatch = QLabel()
             swatch.setFixedSize(14, 14)
             swatch.setStyleSheet(f"background-color: {PICK_COLORS[key]}; border-radius: 3px;")
-            btn = QPushButton(f"Pick {PICK_LABELS[key].lower()}…")
+            btn = QPushButton("Pick cell…")
+            btn.setMinimumHeight(24)
+            btn.setAccessibleName(f"Pick {PICK_LABELS[key].lower()}")
             btn.clicked.connect(lambda _checked=False, k=key: self._arm_pick(k))
             self._pick_btns[key] = btn
             btn_row.addWidget(swatch)
-            btn_row.addWidget(btn)
-            btn_row_widget = QWidget()
-            btn_row_widget.setLayout(btn_row)
+            btn_row.addWidget(btn, 1)
+            off = QPushButton("Off (0)")
+            off.setMinimumHeight(24)
+            off.setAccessibleName(f"Disable {FILTER_NAMES[key]}")
+            off.clicked.connect(lambda _checked=False, k=key: self._clear_picks(k))
+            btn_row.addWidget(off)
 
             val_lbl = QLabel()
+            val_lbl.setWordWrap(True)
             self._pick_value_lbls[key] = val_lbl
 
-            box_layout.addWidget(btn_row_widget)
+            box_layout.addLayout(btn_row)
             box_layout.addWidget(val_lbl)
             layout.addWidget(box)
 
         for key in self.pick_order:
             self._refresh_pick_label(key)
 
-        clear_btn = QPushButton("Clear all picks for this channel")
-        clear_btn.clicked.connect(self._clear_picks)
+        clear_btn = QPushButton("Reset picks · Keep existing filters")
+        clear_btn.clicked.connect(lambda: self._clear_picks())
         layout.addWidget(clear_btn)
 
         is_last = self._ch_idx >= len(self.channels) - 1
-        next_btn = QPushButton("Save & Finish" if is_last else "Save & Next Channel →")
+        next_btn = QPushButton("Save && Finish" if is_last else "Save && Next Channel →")
         next_btn.clicked.connect(self._save_and_advance)
         layout.addWidget(next_btn)
         layout.addStretch()
 
-    def _clear_picks(self) -> None:
+    def _clear_picks(self, disable=None) -> None:
+        """Disable one bound explicitly, or reset the whole channel to untouched."""
         self._pick_target = None
         for key in self.pick_order:
-            self._current_picks[key] = None
-            self._current_pick_ids[key] = None
-            self._pick_shape_boxes[key] = None
+            if disable is None or key == disable:
+                self._current_picks[key] = None if disable is None else 0
+                self._current_pick_ids[key] = None
+                self._pick_shape_boxes[key] = None
             self._pick_btns[key].setStyleSheet("")
             self._refresh_pick_label(key)
         self._refresh_pick_shapes()
@@ -543,7 +559,7 @@ class ParameterWizardApp:
                 pass
 
     def _save_picked_filters(self, picked) -> None:
-        print("[parameter_wizard] Computing filter thresholds (with safety margin)...")
+        print("[parameter_wizard] Computing filter thresholds...")
         try:
             existing = json.loads(self.cfg.get("seg_per_channel_filters", "{}") or "{}")
         except (TypeError, ValueError):
@@ -552,7 +568,8 @@ class ParameterWizardApp:
             existing = {}
 
         for ch, picks in picked.items():
-            entry = {key: _apply_margin(key, picks.get(key)) for key in self.pick_order}
+            leeway = self._leeway[ch]
+            entry = {key: _apply_margin(key, picks.get(key), enabled=leeway) for key in self.pick_order}
             entry["min_intensity" if self.brightfield else "max_intensity"] = 0
             if self.brightfield:
                 # Brightfield has one combined signal; expose the picked
@@ -568,7 +585,8 @@ class ParameterWizardApp:
                 f"{FILTER_NAMES[k]}={entry[k]}" if entry[k] else f"{FILTER_NAMES[k]}=disabled"
                 for k in self.pick_order
             )
-            print(f"[parameter_wizard] Channel {ch}: {summary}")
+            mode = f"{MARGIN_PERCENT}% leeway" if leeway else "strict"
+            print(f"[parameter_wizard] Channel {ch} ({mode}): {summary}")
 
         if not self.brightfield:
             self.cfg["seg_per_channel_filters"] = json.dumps(existing)

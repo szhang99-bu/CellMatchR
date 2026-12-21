@@ -656,10 +656,26 @@ For multi-channel fluorescence, click **Save & Next Channel** to calibrate
 each selected channel. If the first image lacks a selected channel, the
 wizard looks for it in later images and names the sample it uses. It lists
 channels it could not find and keeps their existing thresholds.
-For brightfield it shows the original stain brightness. You can leave a bound
-unset to keep that filter off when you make a selection. Closing the wizard
-without picking an object keeps your existing filters. Use a representative
-image and inspect its results before processing a full batch.
+For brightfield it shows the original stain brightness.
+
+**Allow 15% leeway for this channel** starts checked for both slide scanner
+and confocal images. The wizard shows the picked value and the resulting
+limit. Uncheck it to use the exact values for that channel. You can switch
+back and forth without picking again. The wizard always recalculates from
+the original picks.
+
+| Pick | With 15% leeway | What this allows |
+|---|---|---|
+| Smallest valid cell | 100 pixels → minimum 85 | Smaller cells |
+| Biggest valid cell | 600 pixels → maximum 690 | Larger cells |
+| Least round cell | Axis ratio 2 → maximum 2.3 | More elongated cells |
+| Faintest fluorescent cell | Mean intensity 100 → minimum 85 | Dimmer cells |
+| Faintest dark-stained cell | Mean brightness 100 → maximum 115 | Lighter staining |
+
+Use **Off (0)** to remove a pick. Once you pick a cell or choose **Off (0)**,
+any remaining blank criteria for that channel also save as zero. To keep the
+existing settings, leave the channel untouched or click **Reset picks**.
+Use a representative image and check the results before processing a full batch.
 
 **Preprocessing mode** changes model input. For brightfield, inversion is
 handled in the backend as needed; the visible image is not inverted. **Tiling**
@@ -752,6 +768,7 @@ overview. Brush edits are always saved on the original image's pixel grid.
 | Fill a closed outline | **Autofill in enclosed shape** is on by default. Close the loop and release to fill it. Open strokes stay open. Both the outline and the fill preserve occupied pixels. |
 | Remove or replace a saved cell | Click **REMOVE SAVED OBJECTS** and touch the ROI. The entire manual or predicted object immediately disappears. Switch back to **ADD MISSED CELLS** to redraw in the freed space before saving. |
 | Switch tools | With the image in focus, press **T** to switch between the green Add and red Remove tools. Switching back restores your brush colour. |
+| Switch brush colour | With the image in focus, press **Tab** to cycle yellow → cyan → magenta → yellow. This selects the Add brush. Use different colours for touching cells to keep them separate. |
 | Check coverage | Enable **Show dotted grid** on the right. Change the number of rows and columns together from 2 × 2 to 100 × 100. The default is 5 × 5. The grid follows the image as you pan or zoom and never appears in saved masks. |
 | Hide or show predicted ROIs | Press **H** to toggle the **Existing ROIs** layer. Your current brush marks stay visible. |
 | Undo a stroke | Press **Ctrl+Z** before saving. |

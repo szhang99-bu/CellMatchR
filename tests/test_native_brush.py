@@ -16,6 +16,40 @@ from cellmatchr.roi_editor import RoiEditorApp, _display_scale, _grid_segments, 
 
 
 class NativeBrushTests(unittest.TestCase):
+    def test_plain_tab_cycles_the_bulk_palette_on_the_canvas(self):
+        from qtpy.QtCore import QEvent, QObject, Qt
+        from qtpy.QtGui import QKeyEvent
+
+        canvas = QObject()
+        editor = RoiEditorApp.__new__(RoiEditorApp)
+        editor.viewer = SimpleNamespace(
+            window=SimpleNamespace(_qt_viewer=SimpleNamespace(canvas=SimpleNamespace(native=canvas))),
+            layers=SimpleNamespace(selection=SimpleNamespace(active=None)),
+        )
+        editor._add_lyr = SimpleNamespace(selected_label=1)
+        editor._erase_lyr = object()
+        editor._add_btn = editor._erase_btn = None
+        editor._colour_btns = {label: Mock() for label in (1, 2, 3)}
+        for label, button in editor._colour_btns.items():
+            button.click.side_effect = lambda lv=label: editor._set_brush_colour(lv)
+        editor._setup_canvas_pan()
+
+        def send(kind=QEvent.KeyPress, mods=Qt.NoModifier, repeat=False):
+            event = QKeyEvent(kind, Qt.Key_Tab, mods, "", repeat)
+            return editor._canvas_pan_filter.eventFilter(canvas, event)
+
+        self.assertTrue(send(QEvent.ShortcutOverride))
+        self.assertFalse(send(mods=Qt.ControlModifier))
+        self.assertFalse(send(mods=Qt.ShiftModifier))
+        self.assertTrue(send(repeat=True))
+        self.assertEqual(editor._add_lyr.selected_label, 1)
+        for expected in (2, 3, 1):
+            self.assertTrue(send())
+            self.assertEqual(editor._add_lyr.selected_label, expected)
+            self.assertIs(editor.viewer.layers.selection.active, editor._add_lyr)
+            for label, button in editor._colour_btns.items():
+                button.setChecked.assert_called_with(label == expected)
+
     def test_grid_divides_native_pixel_edges_even_on_large_rectangular_images(self):
         points = _grid_segments(4201, 907, 5)
         self.assertEqual(points.shape, (16, 2))

@@ -5,8 +5,8 @@ Napari-based pre-validation ROI editor for CellMatchR.
 
 Opens a napari viewer for every sample in a segmentation folder so you can
 paint any cells the model missed before running the validator.  Each
-disconnected brush region is automatically treated as a separate ROI — you
-never need to change the label colour between cells.
+disconnected brush region is automatically treated as a separate ROI.
+Press Tab to switch brush colours between touching cells.
 
 Test mode  (--test-mode)
     Does NOT write to the original mask TIF.  Instead:
@@ -440,6 +440,7 @@ class RoiEditorApp:
 
         viewer = self.viewer
         canvas = viewer.window._qt_viewer.canvas.native
+        cycle_colour = self._cycle_brush_colour
 
         class CanvasPanFilter(QObject):
             # Consume the whole gesture before napari's brush or camera receives
@@ -448,6 +449,14 @@ class RoiEditorApp:
 
             def eventFilter(self, watched, event):
                 kind = event.type()
+                # Qt normally consumes Tab for focus traversal before napari
+                # sees it. Intercept only plain Tab on the drawing canvas.
+                if (kind in (QEvent.ShortcutOverride, QEvent.KeyPress)
+                        and event.key() == Qt.Key_Tab and event.modifiers() == Qt.NoModifier):
+                    event.accept()
+                    if kind == QEvent.KeyPress and not event.isAutoRepeat():
+                        cycle_colour()
+                    return True
                 if kind in (QEvent.FocusOut, QEvent.Hide, QEvent.UngrabMouse):
                     self.button = Qt.NoButton
                 elif kind in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
@@ -486,7 +495,7 @@ class RoiEditorApp:
 
         root = QWidget()
         lay  = QVBoxLayout()
-        lay.setSpacing(6)
+        lay.setSpacing(4)
         root.setLayout(lay)
 
         # ── Test mode banner ──
@@ -521,7 +530,7 @@ class RoiEditorApp:
         self._add_btn = QPushButton("＋  ADD MISSED CELLS\nPaint new cells")
         self._add_btn.setCheckable(True)
         self._add_btn.setChecked(True)
-        self._add_btn.setMinimumHeight(58)
+        self._add_btn.setMinimumHeight(48)
         self._add_btn.setStyleSheet(
             "QPushButton { background:#285e52; color:white; font-size:12px; "
             "font-weight:bold; padding:8px; border-radius:5px; }"
@@ -542,7 +551,7 @@ class RoiEditorApp:
         self._erase_btn = QPushButton(
             "−  REMOVE SAVED OBJECTS\nClick here, then brush any part of one")
         self._erase_btn.setCheckable(True)
-        self._erase_btn.setMinimumHeight(68)
+        self._erase_btn.setMinimumHeight(52)
         self._erase_btn.setToolTip(
             "Touch an existing manual or predicted ROI to remove the whole object. "
             "You can redraw in its place before saving.")
@@ -555,8 +564,7 @@ class RoiEditorApp:
         lay.addWidget(self._erase_btn)
 
         tool_hint = QLabel(
-            "The removal brush hides a whole saved ROI as soon as you touch "
-            "one pixel. Napari's eraser on the Add layer only edits your new drawing.")
+            "Remove deletes a whole saved ROI. Napari’s eraser edits your new drawing.")
         tool_hint.setWordWrap(True)
         tool_hint.setStyleSheet("font-size:10px; color:#aaaaaa;")
         lay.addWidget(tool_hint)
@@ -582,12 +590,11 @@ class RoiEditorApp:
 
         # ── Instructions ──
         sidecar_hint = (
-            "<br>iPad · Draw with Pencil, double-tap to switch tools. "
-            "Pan with one finger or pinch to zoom."
+            "<br>iPad · Double-tap Pencil to switch tools. Drag to pan or pinch to zoom."
             if sys.platform == "darwin" else ""
         )
         instr = QLabel(
-            "<b>P</b> · Left-drag to paint. Use different colours for touching cells.<br>"
+            "<b>P</b> · Paint &nbsp; <b>Tab</b> · Change brush colour<br>"
             f"{self.PAN_HINT}<br>"
             "<b>H</b> · Toggle predictions &nbsp; <b>[ ]</b> · Resize brush<br>"
             f"<b>Ctrl+Z</b> · Undo before saving.<i>{sidecar_hint}</i>"
@@ -617,7 +624,7 @@ class RoiEditorApp:
         lay.addWidget(self._hr())
 
         # ── Colour picker ──
-        colour_lbl = QLabel("Brush colour  (use different colours for touching cells):")
+        colour_lbl = QLabel("Brush colour · Use Tab to separate touching cells")
         colour_lbl.setWordWrap(True)
         colour_lbl.setStyleSheet("font-size:10px; color:#aaaaaa;")
         lay.addWidget(colour_lbl)
@@ -640,7 +647,7 @@ class RoiEditorApp:
                 f"QPushButton:hover {{ opacity:0.85; }}"
             )
             # Capture lv in default arg to avoid closure issue
-            btn.clicked.connect(lambda _, label=lv: self._set_brush_colour(label))
+            btn.clicked.connect(lambda _, label=lv: self._select_add_brush(label=label))
             colour_row_lay.addWidget(btn)
             self._colour_btns[lv] = btn
 
@@ -827,9 +834,7 @@ class RoiEditorApp:
                 layer.reset_canvas((h,w))
         self._mask_lyr.scale = (self._scale,) * 2
         self._add_lyr.existing_labels = msk
-        self._add_lyr.selected_label = 1
-        self._add_lyr.mode = "paint"
-        self.viewer.layers.selection.active = self._add_lyr
+        self._set_brush_colour(BRUSH_COLOURS[0][0])
 
         if region is not None:
             self._region_lyr = self.viewer.add_image(overlay, name="Drawn slide region", rgb=True, scale=(self._scale,)*2)
@@ -894,10 +899,20 @@ class RoiEditorApp:
         if self._add_lyr is not None:
             self._add_lyr.autofill_enclosed = enabled
 
-    def _select_add_brush(self) -> None:
-        label = self._add_lyr.selected_label if self._add_lyr is not None else 1
+    def _select_add_brush(self, *, label=None) -> None:
+        if label is None:
+            label = self._add_lyr.selected_label if self._add_lyr is not None else 1
         self._set_brush_colour(label)
-        self._set_status("Paint on empty pixels. Use a different colour for each touching cell.")
+        self._set_status("Paint on empty pixels. Press Tab for the next colour.")
+
+    def _cycle_brush_colour(self) -> None:
+        """Advance through the same palette as the colour buttons, wrapping at the end."""
+        labels = list(self._colour_btns)
+        if not labels or self._add_lyr is None:
+            return
+        current = self._add_lyr.selected_label
+        index = labels.index(current) + 1 if current in labels else 0
+        self._colour_btns[labels[index % len(labels)]].click()
 
     def _set_brush_colour(self, label: int) -> None:
         """Switch the active brush label and update button checked states."""

@@ -24,6 +24,26 @@ def resize_overview(image, height, width):
     return image[np.ix_(rows, cols)]
 
 
+def read_slide_preview(path, *, brightfield=False, expected_shape=None):
+    """Sample the same field for Segmentation and Analysis, preserving brightfield colour."""
+    slide = TiffSlide(path)
+    try:
+        scene = slide.get_scene(0)
+        w, h = scene.size
+        if expected_shape is not None and (h, w) != expected_shape:
+            raise ValueError("The slide crop and measurement channel have different dimensions.")
+        factor = min(1, 640 / max(w, h))
+        data = scene.read_block(size=(max(1, round(w * factor)), max(1, round(h * factor))))
+    finally:
+        slide.close()
+    if brightfield and data.ndim == 3:
+        data = data[..., :3] if data.shape[-1] >= 3 else data[..., 0]
+        if data.dtype != np.uint8:
+            lo, hi = np.percentile(data, [1, 99.5])
+            data = np.uint8(np.clip((data.astype(float) - lo) / max(hi - lo, 1) * 255, 0, 255))
+    return data
+
+
 class TiffSlide:
     """Expose TIFF and NDPI images as slide scenes."""
 

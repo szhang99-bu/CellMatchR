@@ -19,6 +19,53 @@ from cellmatchr.training_gallery import split_previews
 
 
 class AnalysisInputReportTests(unittest.TestCase):
+    def test_brightfield_preview_uses_only_the_paired_colour_crop(self):
+        with TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            sample = project / "Segmentation" / "stain"
+            sample.mkdir(parents=True)
+            source = project / "VSI_Converted_TIFF" / "exports" / "stain.tif"
+            source.parent.mkdir(parents=True)
+            rgb = np.full((25, 33, 3), (160, 85, 40), dtype=np.uint8)
+            tifffile.imwrite(source, rgb, photometric="rgb")
+            files = {ch: sample / f"stain_split_ch{ch}.tif" for ch in range(3)}
+            for path in files.values():
+                tifffile.imwrite(path, np.arange(25 * 33, dtype=np.uint16).reshape(25, 33))
+            record = {
+                "run_identity": {"slide_signal_type": "brightfield"},
+                "input_sources": {"converter_run": "VSI_Converted_TIFF",
+                                  "samples": [{"sample_name": "stain", "path": source.name}],
+                                  "files": [{"path": source.name, "size_bytes": source.stat().st_size}]},
+            }
+            progress = sample.parent / "_run_progress.json"
+            progress.write_text(json.dumps(record))
+
+            def previews():
+                return list(split_previews(files, lambda: False, sample=sample,
+                                           settings={"input_type": "vsi", "slide_signal_type": "brightfield"}))
+
+            with patch("cellmatchr.training_gallery._small_array") as read:
+                (channel, preview, error), = previews()
+                read.assert_not_called()
+            self.assertEqual((channel, preview.mode, error), (0, "RGB", ""))
+            np.testing.assert_array_equal(np.asarray(preview), rgb)
+
+            # A different run in the same project can still have independent channels.
+            record["run_identity"]["slide_signal_type"] = "fluorescence"
+            progress.write_text(json.dumps(record))
+            self.assertEqual([(ch, im.mode) for ch, im, _ in previews()], [(0, "L"), (1, "L"), (2, "L")])
+
+            record["run_identity"] = {"preprocess": "brightfield_invert"}
+            progress.write_text(json.dumps(record))
+            tifffile.imwrite(source, rgb.transpose(1, 0, 2), photometric="rgb")
+            for missing in (False, True):
+                with self.subTest(missing=missing):
+                    if missing:
+                        source.unlink()
+                    (channel, preview, message), = previews()
+                    self.assertEqual((channel, preview.mode), (0, "L"))
+                    self.assertIn("grayscale", message)
+
     def test_inline_channel_preview_shares_size_and_reuses_the_cropped_outline(self):
         from cellmatchr.launcher import _ChannelPreview
 

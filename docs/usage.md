@@ -896,7 +896,11 @@ As in Segmentation, use **◀** and **▶** to check one channel at a time.
 The preview uses the first eligible image with saved channels in the selected
 run or imported projects. **✔ selected** marks channels with a saved mask.
 The preview is read-only and loads in the background only when requested.
-Each channel has its own display contrast. Analysis uses the original values.
+Each fluorescence channel has its own display contrast. Brightfield slides
+appear as one **Channel 0** in the original colour, with the drawn ROI
+outlined. If the matching colour crop is unavailable, as can happen with
+imported projects, the preview uses the saved grayscale image. Brightfield
+intensity measurements always use that same grayscale channel.
 
 The fully reviewed count includes **ROI only** images when you select
 **Auto** or **Use ROI**. With **Use whole image**, a yellow warning indicates

@@ -4301,20 +4301,11 @@ class CellMatchrLauncher:
 
             if self.config.get("input_type") == "vsi" and path.lower().endswith((".tif", ".tiff")):
                 from .slide_roi_preview import slide_roi_for_sample
-                from .slide_tiff import TiffSlide
+                from .slide_tiff import read_slide_preview
 
-                slide = TiffSlide(path)
-                try:
-                    scene = slide.get_scene(0)
-                    w, h = scene.size
-                    factor = min(1, 640 / max(w, h))
-                    data = scene.read_block(size=(max(1, round(w * factor)), max(1, round(h * factor))))
-                finally:
-                    slide.close()
                 display_native = is_brightfield(self.config)
-                channels_np = ([data[..., :3] if data.ndim == 3 and data.shape[-1] >= 3
-                                else data[..., 0] if data.ndim == 3 else data]
-                               if display_native or data.ndim == 2
+                data = read_slide_preview(path, brightfield=display_native)
+                channels_np = ([data] if display_native or data.ndim == 2
                                else [data[..., i] for i in range(data.shape[-1])])
                 roi_path = slide_roi_for_sample(os.path.basename(path), source=path)
             elif path.lower().endswith(".czi"):
@@ -6327,19 +6318,23 @@ class CellMatchrLauncher:
                 job = GalleryJob(preview)
             reset(sample)
             path, primary, _, files = sample
+            settings = self.config.copy()
 
-            def receive(item):
-                channel, image, error = item
-                channels.append(channel)
-                photos.append(ImageTk.PhotoImage(image, master=preview) if image is not None else "")
-                errors.append(error)
-                if len(photos) == len(files):
-                    preview.finish_load()
-                    navigate(0)
+            def read(cancelled):
+                # One brightfield preview can represent several saved RGB components.
+                yield list(split_previews(files, cancelled, size=_ChannelPreview.SIZE,
+                                          sample=path, primary=primary, settings=settings))
+
+            def receive(items):
+                for channel, image, error in items:
+                    channels.append(channel)
+                    photos.append(ImageTk.PhotoImage(image, master=preview) if image is not None else "")
+                    errors.append(error)
+                preview.finish_load()
+                navigate(0)
 
             preview.start_load()
-            job.start(lambda cancelled: split_previews(files, cancelled, size=_ChannelPreview.SIZE,
-                                                       sample=path, primary=primary), receive, failed)
+            job.start(read, receive, failed)
 
         preview, caption = self._channel_preview_card(
             parent, hint, has_input=False, navigate=navigate, load=load)

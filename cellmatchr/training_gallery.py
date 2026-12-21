@@ -12,7 +12,7 @@ import tifffile
 from PIL import Image
 
 from .slide_roi_preview import overlay_slide_outline, slide_roi_for_sample
-from .slide_signal import run_is_brightfield
+from .slide_signal import brightfield_source, preview_is_brightfield, read_run_progress, run_is_brightfield
 
 
 CHANNEL_COLORS = {
@@ -140,15 +140,44 @@ def _small_array(path: Path, max_side: int) -> np.ndarray:
             return np.asarray(tif.asarray()[::stride, ::stride])
 
 
-def split_previews(files, cancelled, *, size=None, sample=None, primary=True):
+def _brightfield_color(folder, split, record, settings):
+    """Use a verified original TIFF only for display. The saved split holds intensities."""
+    from .file_paths import filesystem_path
+    from .slide_tiff import read_slide_preview
+
+    sources = record.get("input_sources", {})
+    if not isinstance(sources, dict):
+        return None
+    try:
+        source = brightfield_source(folder.name, folder.parent.parent,
+                                    settings.get("input_root_folder"), sources)
+        if source:
+            with tifffile.TiffFile(filesystem_path(split)) as tif:
+                shape = tif.series[0].shape
+            pixels = read_slide_preview(source, brightfield=True, expected_shape=shape)
+            if pixels.ndim == 3:
+                return Image.fromarray(pixels)
+    except (OSError, ValueError, TypeError, IndexError, ImportError, RuntimeError):
+        # Moved projects may retain only their measurement TIFFs.
+        pass
+    return None
+
+
+def split_previews(files, cancelled, *, size=None, sample=None, primary=True, settings=None):
     """Read saved channels in ID order and resize them before returning them to Tk."""
     from .file_paths import filesystem_path
     from .slide_roi_preview import DRAWN_MASK_NAME, is_drawn_slide_crop
 
     outline = None
     outline_cache = {}
+    brightfield = False
     if sample and not cancelled():
         folder = Path(sample)
+        if primary and 0 in files:
+            record = read_run_progress(folder.parent)
+            brightfield = preview_is_brightfield(record, settings)
+            if brightfield:
+                files = {0: files[0]}
         if primary and is_drawn_slide_crop(folder.name):
             outline = slide_roi_for_sample(folder.name, run=folder.parent)
         elif not primary:
@@ -163,20 +192,27 @@ def split_previews(files, cancelled, *, size=None, sample=None, primary=True):
             yield channel, None, "Multiple images found for this channel."
             continue
         try:
-            pixels = _small_array(Path(filesystem_path(path)), 1200).astype(np.float32)
+            image = _brightfield_color(folder, path, record, settings or {}) if brightfield else None
+            message = ""
+            if image is None:
+                if brightfield:
+                    message = "Original colour unavailable. Showing the grayscale measurement channel."
+                pixels = _small_array(Path(filesystem_path(path)), 1200).astype(np.float32)
+                if cancelled():
+                    return
+                finite = pixels[np.isfinite(pixels)]
+                if not finite.size:
+                    raise ValueError("No finite pixels.")
+                lo, hi = np.percentile(finite, (1, 99.5))
+                if hi <= lo:
+                    lo, hi = finite.min(), finite.max()
+                if hi <= lo:
+                    yield channel, None, f"Uniform image (value {lo:g})"
+                    continue
+                scaled = np.clip((pixels - lo) / (hi - lo), 0, 1)
+                image = Image.fromarray(np.uint8(np.nan_to_num(scaled) * 255))
             if cancelled():
                 return
-            finite = pixels[np.isfinite(pixels)]
-            if not finite.size:
-                raise ValueError("No finite pixels.")
-            lo, hi = np.percentile(finite, (1, 99.5))
-            if hi <= lo:
-                lo, hi = finite.min(), finite.max()
-            if hi <= lo:
-                yield channel, None, f"Uniform image (value {lo:g})"
-                continue
-            scaled = np.clip((pixels - lo) / (hi - lo), 0, 1)
-            image = Image.fromarray(np.uint8(np.nan_to_num(scaled) * 255))
             if size:
                 image.thumbnail(size, Image.Resampling.LANCZOS)
             if outline:
@@ -184,7 +220,7 @@ def split_previews(files, cancelled, *, size=None, sample=None, primary=True):
         except Exception as exc:
             yield channel, None, f"Preview unavailable\n{exc}"
         else:
-            yield channel, image, ""
+            yield channel, image, message
 
 
 def composite_preview(sample_dir: str, size: tuple[int, int] = (340, 230),

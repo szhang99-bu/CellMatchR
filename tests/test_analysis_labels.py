@@ -9,12 +9,60 @@ import numpy as np
 import pandas as pd
 import tifffile
 
+from cellmatchr.analysis_guide import guide_sections
 from cellmatchr.analysis_measurements import (DEFAULT_LABELS, cell_counts, consolidate_groups, label_groups,
                                              label_title, load_measurements, measurement)
 from cellmatchr.analysis_report import metric_label
 
 
 class AnalysisLabelTests(unittest.TestCase):
+    def test_cell_label_guide_explains_counts_and_object_columns(self):
+        title, sections = guide_sections("labels")
+        self.assertEqual(title, "Cell labels")
+        text = " ".join(body for _, body in sections)
+        for term in ("All", "ARTIFACT", "Unlabeled", "custom", "Cell counts", "cell_labels", "decision"):
+            self.assertIn(term, text)
+
+    def test_all_and_single_label_produce_the_same_full_source_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            run, out = project / "Segmentation", project / "Analysis"
+            for name in ("a", "b"):
+                folder = run / name
+                folder.mkdir(parents=True)
+                mask = np.arange(12, dtype=np.uint16).reshape(3, 4)
+                mask[mask > 6] = 0
+                tifffile.imwrite(folder / f"{name}_predict_original_ch1.tif", mask)
+            review = run / "b" / "ROI Validation Results"
+            review.mkdir()
+            (review / "roi_verification_results_ch1.tsv").write_text(
+                "ROI_ID\tDecision\n1\tYES\n2\tNO\n3\tMAYBE\n4\tARTIFACT\n5\tDim\n6\t\n")
+            cfg = project / "settings.json"
+            script = Path(__file__).resolve().parents[1] / "cellmatchr" / "analysis.py"
+            for selected in ((), ("YES",)):
+                spec = measurement("channel", [1], None, ["area"], selected)
+                cfg.write_text(json.dumps({
+                    "ana_microsam_output_root": str(run), "output_root_folder": str(out),
+                    "ana_measurements": [spec.config()], "ana_save_qc": False,
+                    "ana_subfolder_name": "analysis_results",
+                }))
+                subprocess.run([sys.executable, str(script), "--config", str(cfg), "--measurement-output"],
+                               capture_output=True, text=True, check=True)
+                counts = pd.read_excel(out / "combined_analysis_summary.xlsx", sheet_name="Cell counts")
+                counts = counts.set_index("Image")
+                for name, expected in (("a", [6, 0, 0, 0, 0, 6, 0]), ("b", [5, 1, 1, 1, 1, 1, 1])):
+                    output = run / name / "analysis_results"
+                    summary = pd.read_csv(output / f"{name}_summary.csv").iloc[0]
+                    suffixes = ("total_count", "validation_yes_count", "validation_no_count",
+                                "validation_maybe_count", "custom_DIM_count", "unlabeled_count", "artifacts_removed")
+                    self.assertEqual([summary["channel_1_" + key] for key in suffixes], expected)
+                    headings = ["Total cells", "YES", "NO", "MAYBE", "Label · Dim", "Unlabeled", "ARTIFACT excluded"]
+                    self.assertEqual(counts.loc[name, headings].tolist(), expected)
+                objects = pd.read_csv(run / "b" / "analysis_results" / "b_measurements.csv")
+                self.assertEqual(objects.decision.tolist(),
+                                 ["YES"] if selected else ["YES", "NO", "MAYBE", "DIM", "Unlabeled"])
+                self.assertEqual(objects.cell_labels.unique().tolist(), [label_title(selected)])
+
     def test_all_combinations_and_legacy_plan(self):
         groups = label_groups(("MAYBE", "NO", "YES", "YES", "ARTIFACT"))
         self.assertEqual([label_title(g) for g in groups],
@@ -113,6 +161,13 @@ class AnalysisLabelTests(unittest.TestCase):
             self.assertEqual(row[specs[-2].key + "_count"], 1)
             self.assertEqual(row[specs[-2].key + "_average_mean_intensity"], 30)
             self.assertEqual(row[specs[-1].key + "_count"], 4)
+            self.assertEqual(objects.loc[objects.measurement == specs[-1].key, "decision"].tolist(),
+                             ["Ch 1 #1 YES", "Ch 2 #2 YES", "Ch 1 #3 MAYBE | Ch 2 #3 MAYBE", "Ch 2 #4 YES"])
+            self.assertEqual(objects.loc[objects.measurement == specs[-2].key, "decision"].tolist(),
+                             ["Ch 1 #3 MAYBE | Ch 2 #3 MAYBE"])
+            pairs = pd.read_csv(out / row.iou_matched_objects_file, keep_default_na=False).set_index("ch1_label")
+            self.assertEqual((pairs.loc[1, "ch1_decision"], pairs.loc[1, "ch2_decision"]), ("YES", "NO"))
+            self.assertEqual((pairs.loc[5, "ch1_decision"], pairs.loc[5, "ch2_decision"]), ("NA", "Unlabeled"))
             other = summary.loc["unreviewed"]
             self.assertEqual(other[specs[0].key + "_count"], 0)
             self.assertTrue(pd.isna(other[specs[0].key + "_average_mean_intensity"]))
@@ -124,7 +179,8 @@ class AnalysisLabelTests(unittest.TestCase):
             self.assertEqual([counts[k] for k in ("Total cells", "YES", "NO", "MAYBE", "Label · NA",
                                                    "Unlabeled", "ARTIFACT excluded")], [11, 1, 1, 1, 1, 7, 1])
             html = (out / "analysis_report.html").read_text(encoding="utf-8")
-            for text in ("Cell counts by review label", "ARTIFACT excluded", "YES + MAYBE", "tissue ROI"):
+            for text in ("Cell counts by review label", "Cell counts for each image", "ARTIFACT excluded",
+                         "YES + MAYBE", "tissue ROI"):
                 self.assertIn(text, html)
 
 

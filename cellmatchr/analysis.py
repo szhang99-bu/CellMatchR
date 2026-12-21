@@ -17,7 +17,7 @@ if __package__:
                                   analysis_samples, fully_reviewed, image_channels, imported_tissue_mask, saved_label_names,
                                   sample_output_subfolder)
     from .analysis_measurements import (METRICS, SLIDE_AXES, add_slide_coordinates, cell_counts, combine_rois,
-                                        consolidate_groups, default_measurements, filter_labels, label_title,
+                                        consolidate_groups, default_measurements, filter_labels, label_title, label_token,
                                         iou_input_channels, load_iou_reports, load_measurements, measure_regions, roi_title)
     from .analysis_report import add_output_hyperlinks, composite_preview, relative_output_link, write_counts_sheet, write_project_report
     from .slide_signal import read_run_progress, run_is_brightfield
@@ -35,7 +35,7 @@ else:
                                  analysis_samples, fully_reviewed, image_channels, imported_tissue_mask, saved_label_names,
                                  sample_output_subfolder)
     from analysis_measurements import (METRICS, SLIDE_AXES, add_slide_coordinates, cell_counts, combine_rois,
-                                       consolidate_groups, default_measurements, filter_labels, label_title,
+                                       consolidate_groups, default_measurements, filter_labels, label_title, label_token,
                                        iou_input_channels, load_iou_reports, load_measurements, measure_regions, roi_title)
     from analysis_report import add_output_hyperlinks, composite_preview, relative_output_link, write_counts_sheet, write_project_report
     from slide_signal import read_run_progress, run_is_brightfield
@@ -74,16 +74,12 @@ NO_IOU_FOUND = "No IoU found"
 # "any_pixel" = object inside ROI if any pixel touches ROI
 ROI_CELL_RULE = "centroid"
 
-# When True, validation filtering is applied even if only some (not all) images
-# for a channel have been reviewed.  Default False — a channel is filtered only
-# when EVERY image in the run has been validated for it, so a partially-reviewed
-# channel does not mix validated and unvalidated images (which would bias the
-# dataset).  Enable this to opt into partial filtering.
+# Legacy CLI only, when --use-saved-reviews is omitted. The measurement
+# workflow always uses the current saved decisions for each image.
 APPLY_PARTIAL_VALIDATION = False
 
 # Populated in main(): {channel:int -> bool} — True only when every image in the
-# run carries the completion marker for that channel.  Gates auto-filtering so
-# we never filter a channel that is only partially validated across images.
+# run carries the completion marker for that channel.
 CHANNEL_FULLY_VALIDATED = {}
 MEASUREMENT_PLAN = None
 MEASUREMENT_OUTPUT_DEFAULT = False
@@ -435,15 +431,17 @@ def read_validation_tsv(project_folder, channel, *, tsv_path=None):
     if tsv_path is None:
         return None
     try:
-        df = pd.read_csv(tsv_path, sep="\t", keep_default_na=False)
+        # Keep custom decisions such as "NA" and "001" intact.
+        df = pd.read_csv(tsv_path, sep="\t", keep_default_na=False, dtype=str)
         df.columns = [c.strip() for c in df.columns]
         df = df.rename(columns={c: c.lower() for c in df.columns})
         if "decision" not in df.columns or "roi_id" not in df.columns:
             print(f"  [WARNING] Validation TSV missing expected columns: {list(df.columns)}")
             return None
+        df["roi_id"] = pd.to_numeric(df["roi_id"]).astype(int)
         df = df.drop_duplicates(subset="roi_id", keep="last")
         decisions = df["decision"].astype(str).str.upper().str.strip()
-        labels    = df["roi_id"].astype(int)
+        labels = df["roi_id"]
         return {
             "label_decisions": dict(zip(labels, decisions)),
             "artifact_labels": set(labels[decisions == "ARTIFACT"]),
@@ -787,7 +785,31 @@ def apply_saved_review(project_folder, label_img, channel, ch_token, mask_path, 
           f"{len(artifacts)} ARTIFACT")
     return label_img, val_data, status
 
-def analyze_project_folder(project_folder, *, use_saved_reviews=False):
+def _object_decisions(ids, decisions):
+    """Display missing reviews explicitly, including blank decisions in older TSVs."""
+    return ids.map(decisions).fillna("Unlabeled").replace("", "Unlabeled")
+
+
+def _combined_decisions(regions, sources, decisions):
+    """A new connected component can contain several differently labeled objects."""
+    from scipy.ndimage import find_objects
+
+    result = {}
+    for region_id, bounds in enumerate(find_objects(regions), start=1):
+        if bounds is None:
+            continue
+        component = regions[bounds] == region_id
+        contributors = []
+        for channel, source in sources.items():
+            for roi_id in np.unique(source[bounds][component]):
+                if roi_id:
+                    word = decisions[channel].get(roi_id) or "Unlabeled"
+                    contributors.append(f"Ch {channel} #{roi_id} {word}")
+        result[region_id] = " | ".join(contributors)
+    return result
+
+
+def analyze_project_folder(project_folder, *, use_saved_reviews=False, label_names=None):
     project_name = os.path.basename(project_folder)
     print(f"\n--- Analyzing: {project_name} ---")
 
@@ -835,34 +857,24 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
 
     def _add_val_columns(summary, ch_token, val_status, val_data, props):
         summary[f"{ch_token}_validation_status"] = val_status
-        if val_status in ("complete", "partial_applied") and val_data is not None:
-            summary[f"{ch_token}_artifacts_removed"] = len(val_data["artifact_labels"])
-            label_to_roi = dict(
-                zip(props["label"].astype(int), props["inside_roi"].astype(bool))
-            ) if "inside_roi" in props.columns else {}
-
-            def _val_count(label_set, in_roi=None):
-                n = 0
-                for lbl in label_set:
-                    if lbl in label_to_roi:
-                        if in_roi is None or label_to_roi[lbl] == in_roi:
-                            n += 1
-                return n
-
-            summary[f"{ch_token}_validation_yes_whole_image"]   = _val_count(val_data["yes_labels"])
-            summary[f"{ch_token}_validation_no_whole_image"]     = _val_count(val_data["no_labels"])
-            summary[f"{ch_token}_validation_maybe_whole_image"]  = _val_count(val_data["maybe_labels"])
-            summary[f"{ch_token}_validation_yes_in_roi"]         = _val_count(val_data["yes_labels"],   in_roi=True) if have_roi else None
-            summary[f"{ch_token}_validation_no_in_roi"]          = _val_count(val_data["no_labels"],    in_roi=True) if have_roi else None
-            summary[f"{ch_token}_validation_maybe_in_roi"]       = _val_count(val_data["maybe_labels"], in_roi=True) if have_roi else None
-        else:
-            summary[f"{ch_token}_artifacts_removed"]             = 0
-            summary[f"{ch_token}_validation_yes_whole_image"]    = None
-            summary[f"{ch_token}_validation_no_whole_image"]     = None
-            summary[f"{ch_token}_validation_maybe_whole_image"]  = None
-            summary[f"{ch_token}_validation_yes_in_roi"]         = None
-            summary[f"{ch_token}_validation_no_in_roi"]          = None
-            summary[f"{ch_token}_validation_maybe_in_roi"]       = None
+        applied = val_status in ("complete", "partial_applied") and val_data is not None
+        decisions = val_data["label_decisions"] if applied else {}
+        summary[f"{ch_token}_artifacts_removed"] = len(val_data["artifact_labels"]) if applied else 0
+        props.insert(1, "decision", _object_decisions(props["label"], decisions))
+        if val_status == "partial_skipped":
+            # The legacy CLI can explicitly ignore partial reviews.
+            props["decision"] = "Review not applied"
+            return
+        whole = props["decision"].value_counts()
+        inside = props.loc[props["inside_roi"].astype(bool), "decision"].value_counts() if have_roi else None
+        names = {"YES": "validation_yes", "NO": "validation_no", "MAYBE": "validation_maybe"}
+        for word in sorted(set(label_names or {}) | set(decisions.values())):
+            if word and word != "ARTIFACT":
+                names.setdefault(word, f"custom_{label_token(word)}")
+        names["Unlabeled"] = "unlabeled"
+        for word, suffix in names.items():
+            summary[f"{ch_token}_{suffix}_whole_image"] = whole.get(word, 0)
+            summary[f"{ch_token}_{suffix}_in_roi"] = inside.get(word, 0) if have_roi else None
 
     coi_labels, coi_val_data, coi_val_status = apply_saved_review(
         project_folder, coi_labels, COI_CHANNEL, coi_ch, coi_label_path, use_saved_reviews=use_saved_reviews)
@@ -1031,6 +1043,11 @@ def analyze_project_folder(project_folder, *, use_saved_reviews=False):
     add_slide_coordinates(coi_props, origin)
     add_slide_coordinates(pm_props, origin)
 
+    for token, props in ((coi_ch, coi_props), (pm_ch, pm_props)):
+        by_id = props.set_index("label")["decision"]
+        for pairs in (coi_to_pm_matches, pm_to_coi_matches, coi_to_pm_iou, pm_to_coi_iou):
+            pairs[f"{token}_decision"] = pairs[f"{token}_label"].map(by_id)
+
     if roi_info:
         summary.update(roi_info)
 
@@ -1109,7 +1126,7 @@ def _measurement_summary(project_name, plan):
     return row
 
 
-def _iou_output(project_folder, predictions, report, prefix, summary, original, slide_origin=None):
+def _iou_output(project_folder, predictions, decisions, report, prefix, summary, original, slide_origin=None):
     first, second = report.channels
     left, right = f"ch{first}", f"ch{second}"
     masks = predictions[first], predictions[second]
@@ -1123,10 +1140,11 @@ def _iou_output(project_folder, predictions, report, prefix, summary, original, 
     for channel, mask, token in zip(report.channels, masks, (left, right)):
         summary[f"{report.key}_{token}_roi_count"] = int(np.count_nonzero(np.unique(mask)))
         summary[f"{report.key}_{token}_matched_roi_count"] = len(pairs)
+        label_col = f"{token}_label"
+        pairs[f"{token}_decision"] = _object_decisions(pairs[label_col], decisions[channel])
         specs = list(report.measurements_for(channel))
         if not specs:
             continue
-        label_col = f"{token}_label"
         keep = np.where(np.isin(mask, pairs[label_col].to_numpy()), mask, 0) if not pairs.empty else None
         for spec in specs:
             columns = report.matched_columns(channel, spec, slide=slide_origin is not None)
@@ -1271,7 +1289,7 @@ def _measurement_regions(project_folder, name, shape, primary_input, summary):
     return boundary, tissue_mask
 
 
-def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(), primary_input=True,
+def analyze_measurements(project_folder, plan, *, use_saved_reviews=True, iou=(), primary_input=True,
                          report_preview=None, count_rows=None, label_names=None):
     name = os.path.basename(project_folder)
     print(f"\n--- Analyzing: {name} ---")
@@ -1340,8 +1358,11 @@ def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(
     for ((operation, channels), selected), specs in grouped.items():
         if operation == "channel" and all(spec.labels for spec in specs):
             selected = {word for spec in specs for word in spec.labels}
-        labels = combine_rois([filter_labels(predictions[ch], decisions[ch], selected)
-                               for ch in channels], operation)
+        sources = {ch: filter_labels(predictions[ch], decisions[ch], selected) for ch in channels}
+        labels = combine_rois(list(sources.values()), operation)
+        object_labels = (decisions[channels[0]] if operation == "channel"
+                         else _combined_decisions(labels, sources, decisions))
+        del sources
         preview = None
         measured = {}
         for spec in specs:
@@ -1356,8 +1377,8 @@ def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(
                                        slide_origin=slide_origin)
                 if boundary is not None and tissue_mask is None:
                     base["inside_roi"] = True
-                base["decision"] = (base["roi_id"].map(decisions[channels[0]]).fillna("")
-                                    if operation == "channel" else "")
+                base.insert(base.columns.get_loc("roi_id") + 1, "decision",
+                            _object_decisions(base["roi_id"], object_labels))
                 measured[cache_key] = base
             table = measured[cache_key]
             if operation == "channel" and spec.labels:
@@ -1399,7 +1420,7 @@ def analyze_measurements(project_folder, plan, *, use_saved_reviews=False, iou=(
     matches = []
     original = image_channels(project_folder)[1] if iou or report_preview is not None else set()
     for report in iou:
-        pairs = _iou_output(project_folder, predictions, report, prefix, summary, original, slide_origin)
+        pairs = _iou_output(project_folder, predictions, decisions, report, prefix, summary, original, slide_origin)
         if report_preview is not None:
             matches.append((report.channels, pairs))
     if report_preview is not None:
@@ -1522,23 +1543,24 @@ def main(*, use_saved_reviews=False, measurement_output=False, legacy_output=Fal
         )
         return
 
+    # Keep custom count columns even on images with zero cells of that type.
+    # Read only saved labels here, never whole images or prediction masks.
+    samples = ((path, ch) for path in project_folders
+               for ch in (inventory[path][0] if configured_outputs else _analysis_channels()))
+    label_names = saved_label_names(samples)
+    label_names.update({row["word"].upper(): row["word"] for row in active_decisions()})
     plan = None
     iou = []
     if configured_outputs:
         predicted = set().union(*(masks for masks, _ in inventory.values()))
         plan = default_measurements(predicted) if MEASUREMENT_PLAN is None else load_measurements(MEASUREMENT_PLAN)
         iou = load_iou_reports(IOU_REPORT) if len(predicted) > 1 else []
-        label_names = {row["word"].upper(): row["word"] for row in active_decisions()}
         for spec in plan:
             for word in spec.labels:
                 label_names.setdefault(word, word)
-        # Only a saved plan predating the picker can contain both All and the full set.
-        # Check for historical labels before consolidating those rows.
-        if any(not spec.labels for spec in plan) and any(set(spec.labels) == set(label_names) for spec in plan):
-            samples = ((path, ch) for path, (masks, _) in inventory.items() for ch in masks)
-            label_names = {**saved_label_names(samples), **label_names}
-            plan = consolidate_groups(plan, label_names)
-        use_saved_reviews = use_saved_reviews or any(spec.labels for spec in plan)
+        plan = consolidate_groups(plan, label_names)
+        # All and IoU-only runs use the same per-image decisions as a label subset.
+        use_saved_reviews = True
         if not plan and not iou:
             raise ValueError("No ROI measurements are configured, or the run has no prediction masks.")
     print(f"Found {len(project_folders)} project folder(s).")
@@ -1547,8 +1569,7 @@ def main(*, use_saved_reviews=False, measurement_output=False, legacy_output=Fal
 
     missing_inputs = {pf: _missing_channel_inputs(pf) for pf in project_folders} if plan is None else {}
 
-    # A channel is auto-filtered only when EVERY image in the run is validated
-    # for it; otherwise filtering is skipped (unless APPLY_PARTIAL_VALIDATION).
+    # Preserve the all-images validation gate for legacy CLI runs.
     global CHANNEL_FULLY_VALIDATED
     CHANNEL_FULLY_VALIDATED = {}
     review_channels = _analysis_channels() if plan is None else sorted({ch for spec in plan for ch in spec.channels})
@@ -1641,7 +1662,8 @@ def main(*, use_saved_reviews=False, measurement_output=False, legacy_output=Fal
         try:
             preview = {} if plan is not None and first is None else None
             if plan is None:
-                summary_df = analyze_project_folder(project_folder, use_saved_reviews=use_saved_reviews)
+                summary_df = analyze_project_folder(project_folder, use_saved_reviews=use_saved_reviews,
+                                                    label_names=label_names)
             else:
                 sample_counts = []
                 summary_df = analyze_measurements(project_folder, selected_plan, use_saved_reviews=use_saved_reviews,
@@ -1688,7 +1710,7 @@ def main(*, use_saved_reviews=False, measurement_output=False, legacy_output=Fal
         if column.startswith("Label · "):
             per_image_counts[column] = per_image_counts[column].astype(int)
     for column in combined:
-        if column.startswith("channel_") and "_custom_" in column:
+        if column.startswith("channel_") and "_custom_" in column and column.endswith("_count"):
             total = column.partition("_custom_")[0] + "_total_count"
             combined.loc[combined[total].notna() & combined[column].isna(), column] = 0
     no_iou_samples = (

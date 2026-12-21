@@ -180,7 +180,9 @@ def write_project_report(output, images, metric_columns, first, totals, iou=(), 
             "<p>The total includes unlabeled cells. Cells marked ARTIFACT are excluded from "
             "totals, measurements and IoU. Each source object is counted once per channel and region, "
             "even when it appears in several outputs. Regions may overlap.</p>"
-            f'<div class="scroll">{channel_totals.to_html(index=False)}</div></section>')
+            f'<div class="scroll">{channel_totals.to_html(index=False)}</div>'
+            '<details><summary>Cell counts for each image</summary>'
+            f'<div class="scroll">{cell_counts.to_html(index=False)}</div></details></section>')
     iou_notes = ""
     iou_settings = []
     if iou:
@@ -263,6 +265,7 @@ a{{color:#164f98}}.cards{{display:flex;gap:16px;flex-wrap:wrap}}.cards div{{padd
 strong,span{{display:block}}.cards strong{{font-size:1.6rem}}.location{{border-left:5px solid #365783;padding:12px 16px;background:#edf3fb}}
 .location strong{{display:inline}}.content{{display:flex;gap:26px;align-items:start;flex-wrap:wrap}}.content>div{{flex:1;min-width:290px}}figure{{margin:22px 0 0;max-width:45%;min-width:260px}}img{{max-width:100%;border-radius:4px}}figcaption{{color:#475569}}
 table{{border-collapse:collapse;width:100%;border:none}}th,td{{padding:7px 10px;border:0;border-bottom:1px solid #e2e8f0;text-align:left}}th{{background:#eff3f9}}.scroll{{overflow:auto}}
+summary{{margin:16px 0 8px;color:#164f98;font-weight:600;cursor:pointer}}details .scroll{{max-height:60vh}}details th{{position:sticky;top:0}}
 .legend{{list-style:none;padding:0}}.legend li{{display:flex;gap:8px;align-items:center}}.legend i{{width:14px;height:14px;border:1px solid #64748b;border-radius:3px}}
 .paths dt{{font-weight:600;margin-top:9px}}.paths dd{{margin:2px 0;overflow-wrap:anywhere}}.paths code{{color:#334155}}
 </style></head><body><main>

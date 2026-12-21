@@ -958,6 +958,7 @@ area and mean, minimum, and maximum intensity for each predicted channel
 measured on its own image.
 
 Choose **Cell labels** just above **Add or update output**.
+Open **? → Cell labels** in the Analysis guide for a worked example.
 
 - **All** includes unlabeled cells and cells with any saved classification.
   CellMatchR automatically excludes **ARTIFACT** from cell totals, measurements
@@ -969,6 +970,10 @@ Choose **Cell labels** just above **Add or update output**.
   three-label groups too. For projects with more than six labels across
   different profiles, use **Choose a combination…** to select a group.
   Previously saved labels remain available after a button is renamed.
+- The full count breakdown is automatic. For example, an image with 12 YES,
+  5 NO, 3 MAYBE, 2 unlabeled cells and 1 ARTIFACT has **22 total cells**.
+  **YES + MAYBE** measures 15 of those cells. Both selections report all
+  label counts and the one excluded artifact.
 
 For example, choose **Channel 1 ROI**, measure **Channel 4** and select
 **YES + MAYBE**. CellMatchR uses the saved Channel 1 classifications and
@@ -1116,9 +1121,15 @@ unavailable and retains the outputs that can be calculated.
   custom labels, unlabeled cells and a separate tally of excluded artifacts.
   Different outputs can share the same cells. Use **Total cells** for the
   count before splitting by label. Avoid adding overlapping groups or regions.
+  Expand **Cell counts for each image** in the HTML report to see the same
+  breakdown. Each image’s `*_summary.csv` includes the total and label counts
+  for every analyzed source channel, including zero counts.
 - In `*_measurements.csv`, `cell_labels` identifies the requested group.
-  `decision` gives the original single-channel label. It stays blank for
-  unlabeled cells and for combined regions with new IDs. A group with no
+  The `decision` column beside `roi_id` gives the saved label or **Unlabeled**.
+  For unions and intersections, it lists the channel, object ID and decision
+  of each contributing cell, for example `Ch 1 #12 YES | Ch 2 #4 NO`.
+  IoU match tables give each partner’s decision in a separate column,
+  such as `ch1_decision` and `ch2_decision`. A group with no
   matching cells has count zero and blank averages in the image summary.
 - `combined_analysis_summary.xlsx` has one row per image, with clickable
   links to the sample folder, object table, and IoU matches where available.

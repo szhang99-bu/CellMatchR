@@ -163,14 +163,8 @@ TOPICS = {
          "Channel 1 ROI and Channel 4 to measure a second marker inside each Channel 1 object. "
          "Channel 4 only needs a saved image. Geometry uses the mask alone."),
         ("Which cells are measured?",
-         "All includes unlabeled cells. Cells marked ARTIFACT are excluded from counts, measurements "
-         "and IoU. Choose a label or group to measure only cells with one of those saved decisions. "
-         "YES + MAYBE pools both labels in one output. All is the only full-set choice. "
-         "The menu includes custom button names and previously saved labels."),
-        ("How are labels matched?",
-         "Labels belong to the ROI source, even when measuring another intensity channel. For unions "
-         "and intersections, each source mask is filtered before the masks are combined. The separate "
-         "IoU report uses all remaining cells after artifact removal."),
+         "Choose All, a single label or a group. The Cell labels topic explains how the selection "
+         "affects measurements and where to find the full breakdown for each image."),
         ("What gets saved?",
          "Click “Add or update output” for each combination. If the ROI source, cell labels and intensity channel "
          "match an existing row, that row is replaced. Double-click a row to edit it. Only rows in Selected outputs are "
@@ -178,6 +172,29 @@ TOPICS = {
         ("How to use this guide",
          "Select a measurement on the left for its calculation, units, worked example and CSV "
          "columns. You can keep this window open while setting up Analysis."),
+    )),
+    "labels": ("Cell labels", (
+        ("What does All include?",
+         "All measures every cell in the analysis region, including unlabeled cells. CellMatchR "
+         "excludes ARTIFACT from cell totals, measurements and IoU and reports it separately."),
+        ("Do I need to add each label to get counts?",
+         "No. Every image gets a total and counts for YES, NO, MAYBE, custom labels and unlabeled "
+         "cells. Each source cell counts once per channel and region, even if you add several outputs."),
+        ("When should I choose a label?",
+         "Choose a label or group to restrict a measurement. With 12 YES, 5 NO, 3 MAYBE and 2 unlabeled "
+         "cells, All measures 22 cells. YES + MAYBE measures 15. Both give the same full breakdown. "
+         "Earlier labels remain available after you rename a button."),
+        ("Where are the counts?",
+         "Open the Cell counts sheet in combined_analysis_summary.xlsx for each image or "
+         "project_analysis_summary.xlsx for totals. Each image’s *_summary.csv also includes its counts."),
+        ("Which label belongs to each object?",
+         "Open *_measurements.csv in the image’s analysis subfolder under Segmentation. "
+         "The cell_labels column shows the selected group. The decision beside roi_id gives "
+         "the ROI’s saved label or Unlabeled, even when you measure another channel’s intensity."),
+        ("What if I combine channels?",
+         "Unions and intersections filter each source before combining masks. The decision lists "
+         "each contributing channel, object ID and label. IoU considers all cells remaining after "
+         "artifact removal and reports both decisions for each match."),
     )),
     "pixels": ("Regions and intensity", (
         ("Region for all images",
@@ -212,7 +229,7 @@ TOPICS = {
          "twice, once inside each partner’s mask. In the example above that means 80 and 60 pixels. "
          "Choose an Intersection output instead to measure only the 40 shared pixels."),
         ("Reading the matches",
-         "Each *_iou_ch1_ch2_matches.csv row contains both label IDs and areas, intersection, union, "
+         "Each *_iou_ch1_ch2_matches.csv row contains both object IDs, decisions and areas, intersection, union, "
          "iou and match_rank. For example, ch1_matched_mean_intensity_ch4 is the Channel 4 mean "
          "inside the matched Channel 1 object. The image summary averages each measurement over "
          "accepted pairs. No IoU found means zero accepted pairs. Their measurements stay blank."),
@@ -230,7 +247,7 @@ TOPICS = {
         ("One row per object and output",
          "Open the sample’s analysis subfolder in Segmentation. In *_measurements.csv, filter "
          "measurement first, then use roi_source, roi_id and intensity_channel. cell_labels gives the "
-         "requested group. decision gives the saved label for single-channel objects. inside_roi can "
+         "requested group. decision gives the saved label or the contributing objects’ labels. inside_roi can "
          "be blank when no boundary applies. Blank metrics can also belong to a different output."),
         ("One row per image",
          "In Analysis/combined_analysis_summary.xlsx, _count includes all measured objects for "

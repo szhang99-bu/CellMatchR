@@ -147,6 +147,7 @@ class AnalysisReportingTests(unittest.TestCase):
                     f"channel_{source}_label", f"channel_{target}_label", "intersection",
                     f"channel_{source}_area", f"channel_{target}_area", "union", "iou",
                     "match_rank", "channel_1_inside_roi", "channel_3_inside_roi",
+                    "channel_1_decision", "channel_3_decision",
                 ])
         candidates = pd.read_csv(weak / "analysis_results" /
                                  "below_threshold_channel_1_to_channel_3_iou_candidates.csv")
@@ -481,6 +482,41 @@ class AnalysisReportingTests(unittest.TestCase):
         self.assertNotIn("channel_0_colocalized_whole_image", table)
         self.assertEqual((report["analyzed"], report["errors"]), (2, 0))
         self.assertIn("Single-channel analysis on channel 0", console)
+
+    def test_counts_only_iou_keeps_decisions_without_any_measurement_rows(self):
+        sample = self.make_sample("pair")
+        review = sample / "ROI Validation Results"
+        review.mkdir()
+        (review / "roi_verification_results_ch1.tsv").write_text("ROI_ID\tDecision\n1\t001\n")
+        iou = [{"channels": [1, 3], "threshold": .35, "metrics": []}]
+        with patch.multiple(analysis, MEASUREMENT_PLAN=[], IOU_REPORT=iou):
+            table, _, _ = self.run_analysis(measurement_output=True)
+        self.assertEqual(table.loc[0, "channel_1_custom_001_count"], 1)
+        self.assertEqual(table.loc[0, "channel_3_unlabeled_count"], 1)
+        pair = pd.read_csv(sample / "analysis_results" / "pair_iou_ch1_ch3_matches.csv", dtype=str).iloc[0]
+        self.assertEqual((pair.ch1_decision, pair.ch3_decision), ("001", "Unlabeled"))
+
+    def test_legacy_batch_keeps_review_labels_in_object_and_match_files(self):
+        sample = self.make_sample("sample")
+        other = self.make_sample("unreviewed")
+        review = sample / "ROI Validation Results"
+        review.mkdir()
+        for channel, decision in ((1, "DIM"), (3, "MAYBE")):
+            (review / f"roi_verification_results_ch{channel}.tsv").write_text(
+                f"ROI_ID\tDecision\n1\t{decision}\n")
+        table, _, _ = self.run_analysis(legacy_output=True, use_saved_reviews=True)
+        counts = table.set_index("project_name")
+        self.assertEqual(counts.loc["sample", "channel_1_custom_DIM_whole_image"], 1)
+        self.assertEqual(counts.loc["unreviewed", "channel_1_custom_DIM_whole_image"], 0)
+        output = sample / "analysis_results"
+        for channel, decision in ((1, "DIM"), (3, "MAYBE")):
+            objects = pd.read_csv(output / f"sample_channel_{channel}_object_table.csv")
+            self.assertEqual(objects.decision.tolist(), [decision])
+        for path in output.glob("*_to_*.csv"):
+            pair = pd.read_csv(path).iloc[0]
+            self.assertEqual((pair.channel_1_decision, pair.channel_3_decision), ("DIM", "MAYBE"))
+        unreviewed = pd.read_csv(other / "analysis_results" / "unreviewed_channel_1_object_table.csv")
+        self.assertEqual(unreviewed.decision.tolist(), ["Unlabeled"])
 
     def test_skipped_sample_does_not_change_legacy_validation_gate(self):
         good = self.make_sample("good")

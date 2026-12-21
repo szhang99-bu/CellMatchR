@@ -20,7 +20,7 @@ from tkinter import ttk, filedialog, scrolledtext, messagebox, simpledialog
 from .analysis_guide import TOPICS, guide_sections
 from .analysis_import_dialog import AnalysisMaskDialog
 from .analysis_label_picker import LabelPicker
-from .analysis_inputs import (analysis_samples, image_review_scope, image_channels, import_external_images,
+from .analysis_inputs import (analysis_samples, image_review_scope, image_channels, image_channel_files, import_external_images,
                               import_project_run, sample_output_subfolder)
 from .analysis_measurements import (DEFAULT_METRICS, METRICS, consolidate_groups, default_measurements,
                                     iou_input_channels,
@@ -870,6 +870,123 @@ def _training_comparison(parent, report):
         line(f"Could not save the CSV. Scores are available in report.json. {report['csv_error']}", YELLOW)
     elif report.get("comparison"):
         line("Open validation_metrics.csv in the report folder for all images and measurements.", SECONDARY_FG)
+
+
+class _AnalysisChannelPreview(tk.Toplevel):
+    """Read-only, full-field previews from the selected analysis run and its imports."""
+
+    PAGE_SIZE = 4
+
+    def __init__(self, parent, samples, job):
+        super().__init__(parent, bg=BG)
+        self.title("CellMatchR — Analysis channel preview")
+        self.transient(parent.winfo_toplevel())
+        self.geometry(f"{min(980, self.winfo_screenwidth() - 60)}x{min(680, self.winfo_screenheight() - 110)}")
+        self.minsize(520, 360)
+        self.samples = samples
+        self.job = job
+        self.bind("<Destroy>", lambda event: job.cancel() if event.widget is self else None)
+        self.bind("<Escape>", lambda _: self.destroy())
+        header = tk.Frame(self, bg=BG)
+        header.pack(fill="x", padx=16, pady=(14, 8))
+        tk.Label(header, text="Image", bg=BG, fg=FG, font=FONT_BOLD).pack(side="left", padx=(0, 10))
+        self.picker = ttk.Combobox(header, state="readonly", width=22,
+                                   values=[f"{i}.  {sample[0]}" for i, sample in enumerate(samples, 1)])
+        self.picker.pack(side="left", fill="x", expand=True)
+        self.picker.current(0)
+        self.picker.bind("<<ComboboxSelected>>", lambda _: self._load(0))
+        self.previous = ttk.Button(header, text="◀", width=3, command=lambda: self._load(self.page - 1))
+        self.page_text = tk.Label(header, bg=BG, fg=FG, font=FONT)
+        self.next = ttk.Button(header, text="▶", width=3, command=lambda: self._load(self.page + 1))
+        self.tiles = tk.Frame(self, bg=BG)
+        self.tiles.pack(fill="both", expand=True, padx=12)
+        footer = tk.Frame(self, bg=BG)
+        footer.pack(fill="x", padx=16, pady=(8, 12))
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side="right")
+        tk.Label(footer, text="Click a channel to enlarge it. Click again to compare.\n"
+                              "Each preview uses its own contrast. Measurements use the original values.",
+                 bg=BG, fg=SECONDARY_FG, font=FONT, justify="left", wraplength=405).pack(side="left")
+        self._load(0)
+
+    def _load(self, page):
+        from .training_gallery import split_previews
+
+        _, masks, files, names = self.samples[self.picker.current()]
+        self.page = page
+        start = page * self.PAGE_SIZE
+        channels = sorted(files)[start:start + self.PAGE_SIZE]
+        for control in (self.previous, self.page_text, self.next):
+            if len(files) > self.PAGE_SIZE:
+                control.pack(side="left", padx=(6, 0))
+            else:
+                control.pack_forget()
+        self.previous.config(state="normal" if page else "disabled")
+        self.next.config(state="normal" if start + len(channels) < len(files) else "disabled")
+        self.page_text.config(text=f"{start + 1}–{start + len(channels)} of {len(files)}")
+        for widget in self.tiles.winfo_children():
+            widget.destroy()
+        self.cards, self.views, self.images = {}, {}, {}
+        self.focused = None
+        for channel in channels:
+            card = self.cards[channel] = tk.Frame(self.tiles, bg=CARD)
+            title = tk.Frame(card, bg=CARD)
+            title.pack(fill="x", padx=10, pady=6)
+            if channel in masks:
+                tk.Label(title, text="ROI available", font=FONT, fg=GREEN, bg=CARD).pack(side="right")
+            label = f"Channel {channel}"
+            if names.get(channel) and names[channel] != label:
+                label += f"  ·  {names[channel]}"
+            tk.Label(title, text=label, font=FONT_CARD_TITLE, fg=ACCENT, bg=CARD).pack(side="left")
+            panel = tk.Frame(card, bg="#090a10")
+            panel.pack(fill="both", expand=True)
+            view = self.views[channel] = tk.Label(panel, bg="#090a10", fg=FG, font=FONT,
+                                                 text="Loading…", wraplength=200)
+            view.place(relwidth=1, relheight=1)
+            view.bind("<Configure>", lambda _, ch=channel: self._draw(ch))
+            view.bind("<Button-1>", lambda _, ch=channel: self._toggle(ch))
+        self._layout()
+        selected = {ch: files[ch] for ch in channels}
+        self.job.start(lambda cancelled: split_previews(selected, cancelled), self._receive, self._failed)
+
+    def _failed(self, message):
+        for channel in self.views.keys() - self.images.keys():
+            self.views[channel].configure(text=f"Preview unavailable\n{message}", fg=YELLOW)
+
+    def _layout(self):
+        visible = [self.focused] if self.focused is not None else list(self.cards)
+        columns = 1 if len(visible) == 1 else 2
+        rows = (len(visible) + columns - 1) // columns
+        for channel, card in self.cards.items():
+            if channel not in visible:
+                card.place_forget()
+                continue
+            row, column = divmod(visible.index(channel), columns)
+            card.place(relx=column / columns, rely=row / rows, relwidth=1 / columns,
+                       relheight=1 / rows, x=4, y=4, width=-8, height=-8)
+
+    def _toggle(self, channel):
+        if channel in self.images and len(self.cards) > 1:
+            self.focused = channel if self.focused is None else None
+            self._layout()
+
+    def _receive(self, result):
+        channel, image, message = result
+        if image is None:
+            self.views[channel].configure(text=message, fg=YELLOW)
+            return
+        self.images[channel] = image
+        if len(self.cards) > 1:
+            self.views[channel].config(cursor="hand2")
+        self._draw(channel)
+
+    def _draw(self, channel):
+        if channel not in self.images:
+            return
+        view, image = self.views[channel], self.images[channel]
+        scale = min(view.winfo_width() / image.width, view.winfo_height() / image.height)
+        size = max(1, round(image.width * scale)), max(1, round(image.height * scale))
+        view.photo = ImageTk.PhotoImage(image.resize(size, Image.Resampling.BILINEAR), master=view)
+        view.configure(image=view.photo, text="")
 
 
 class _ChannelPreview(tk.Frame):
@@ -6296,7 +6413,30 @@ class CellMatchrLauncher:
         self._ana_predicted, self._ana_original = set(), set()
         self._ana_samples = []
 
-        input_card = self._card(parent, "Images to analyze")
+        input_card = self._card(parent)
+        input_header = tk.Frame(input_card, bg=CARD)
+        input_header.pack(fill="x", pady=(0, 8))
+        tk.Label(input_header, text="Images to analyze", bg=CARD, fg=ACCENT,
+                 font=FONT_CARD_TITLE).pack(side="left")
+        preview_samples = []
+        preview_job = None
+
+        def preview_window():
+            return next((widget for widget in input_card.winfo_children()
+                         if isinstance(widget, _AnalysisChannelPreview)), None)
+
+        def show_preview():
+            nonlocal preview_job
+            if window := preview_window():
+                window.lift()
+                return
+            if preview_job is None:
+                from .training_gallery import GalleryJob
+                preview_job = GalleryJob(input_card)
+            _AnalysisChannelPreview(input_card, preview_samples, preview_job)
+
+        preview_button = ttk.Button(input_header, text="Preview channels…", command=show_preview)
+        preview_button.pack(side="left", padx=(14, 0))
         source_row = tk.Frame(input_card, bg=CARD)
         source_row.pack(fill="x")
         tk.Label(source_row, text="Segmentation run", bg=CARD, fg=FG, font=FONT_BOLD).pack(side="left", padx=(0, 10))
@@ -6434,11 +6574,24 @@ class CellMatchrLauncher:
 
         def refresh_review_counts():
             within_roi = region.get() != "whole"
-            self._ana_samples = [(title, primary, scope == "whole" or (within_roi and scope == "roi"))
-                                 for title, primary, scope in review_inputs]
+            if window := preview_window():
+                window.destroy()
+            self._ana_samples = []
+            preview_samples.clear()
+            names = dict(enumerate(name.strip() for name in self._vars["val_channel_names"].get().split(",")))
+            only_reviewed = reviewed_only.get()
+            for title, primary, scope, path, masks, files in review_inputs:
+                reviewed = scope == "whole" or (within_roi and scope == "roi")
+                self._ana_samples.append((title, primary, reviewed))
+                if not files or (only_reviewed and not reviewed):
+                    continue
+                # Never apply this project's Step 4 names to imports or a different set of IDs.
+                display = names if primary and names.keys() == files.keys() else {}
+                preview_samples.append((f"{title}  /  {os.path.basename(path)}", masks, files, display))
+            preview_button.config(state="normal" if _PIL and preview_samples else "disabled")
             n_reviewed = sum(reviewed for _, _, reviewed in self._ana_samples)
             n_imported = sum(not primary for _, primary, _ in self._ana_samples)
-            n_roi = sum(scope == "roi" for _, _, scope in review_inputs)
+            n_roi = sum(scope == "roi" for _, _, scope, *_ in review_inputs)
             unit = "image" if len(self._ana_samples) == 1 else "images"
             counts.config(text=f"{len(self._ana_samples)} {unit}  ·  {n_reviewed} fully reviewed"
                                + (f" ({n_roi} ROI only)" if n_roi and within_roi else "")
@@ -6466,13 +6619,13 @@ class CellMatchrLauncher:
             review_sources = []
             predicted, raw = set(), set()
             for title, path, primary in self._analysis_inputs(run):
-                masks, originals = image_channels(path)
+                masks, originals = image_channel_files(path)
                 if not masks:
                     continue
                 predicted.update(masks)
                 raw.update(originals)
                 review_sources.extend((path, channel) for channel in sorted(masks))
-                review_inputs.append((title, primary, image_review_scope(path, masks)))
+                review_inputs.append((title, primary, image_review_scope(path, masks), path, masks, originals))
             refresh_review_counts()
             names = list(dict.fromkeys(title for title, primary, _ in self._ana_samples if not primary))
             self._ana_imported_label.config(text="Imported sources   " + ", ".join(names) if names else "")

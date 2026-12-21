@@ -1,4 +1,4 @@
-"""Small multichannel previews for the inline retraining image library."""
+"""Background image previews for the retraining library and Analysis."""
 
 from __future__ import annotations
 
@@ -136,9 +136,39 @@ def _small_array(path: Path, max_side: int) -> np.ndarray:
         except (ImportError, OSError, ValueError, TypeError, AttributeError):
             expanded_bytes = int(np.prod(shape)) * np.dtype(tif.series[0].dtype).itemsize
             if expanded_bytes > 256 * 1024 * 1024:
-                raise ValueError("Preview needs more than 256 MB to decode this "
-                                 "compressed image; the sample remains available for training")
+                raise ValueError("This compressed image needs more than 256 MB to decode for preview.")
             return np.asarray(tif.asarray()[::stride, ::stride])
+
+
+def split_previews(files, cancelled):
+    """Stream full-field previews of one page of saved channels, independent of the ROI masks."""
+    from .file_paths import filesystem_path
+
+    for channel, path in files.items():
+        if cancelled():
+            return
+        if path is None:
+            yield channel, None, "Multiple images found for this channel."
+            continue
+        try:
+            pixels = _small_array(Path(filesystem_path(path)), 1200).astype(np.float32)
+            if cancelled():
+                return
+            finite = pixels[np.isfinite(pixels)]
+            if not finite.size:
+                raise ValueError("No finite pixels.")
+            lo, hi = np.percentile(finite, (1, 99.5))
+            if hi <= lo:
+                lo, hi = finite.min(), finite.max()
+            if hi <= lo:
+                yield channel, None, f"Uniform image (value {lo:g})"
+                continue
+            scaled = np.clip((pixels - lo) / (hi - lo), 0, 1)
+            image = Image.fromarray(np.uint8(np.nan_to_num(scaled) * 255))
+        except Exception as exc:
+            yield channel, None, f"Preview unavailable\n{exc}"
+        else:
+            yield channel, image, ""
 
 
 def composite_preview(sample_dir: str, size: tuple[int, int] = (340, 230),

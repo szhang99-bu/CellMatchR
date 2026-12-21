@@ -35,8 +35,9 @@ def sample_output_subfolder(base, primary, run_name):
     return base if primary else f"{base}__{run_name or 'Imported'}"
 
 
-def image_channels(sample):
-    predicted, original = set(), set()
+def image_channel_files(sample):
+    """Index the split images without opening them. Never guess between duplicate channels."""
+    predicted, original = set(), {}
     with os.scandir(filesystem_path(sample)) as files:
         for entry in files:
             name = entry.name.lower()
@@ -44,12 +45,18 @@ def image_channels(sample):
                 continue
             raw = re.search(r"_split_ch(\d+)\.tif$", name)
             if raw:
-                original.add(int(raw[1]))
+                channel = int(raw[1])
+                original[channel] = entry.path if channel not in original else None
             elif not any(word in name for word in ("coverage", "combined", "debug", "unfiltered")):
                 channel = prediction_channel(name)
                 if channel is not None:
                     predicted.add(channel)
     return predicted, original
+
+
+def image_channels(sample):
+    predicted, original = image_channel_files(sample)
+    return predicted, set(original)
 
 
 def image_folders(run):

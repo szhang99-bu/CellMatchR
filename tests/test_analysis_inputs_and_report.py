@@ -4,6 +4,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -11,11 +12,47 @@ from openpyxl import load_workbook
 import tifffile
 from PIL import Image
 
-from cellmatchr.analysis_inputs import import_external_images, import_project_run
+from cellmatchr.analysis_inputs import image_channel_files, image_channels, import_external_images, import_project_run
 from cellmatchr.analysis_report import CHANNEL_COLORS, IOU_COLORS, composite_preview
+from cellmatchr.training_gallery import split_previews
 
 
 class AnalysisInputReportTests(unittest.TestCase):
+    def test_preview_is_lazy_and_uses_original_channel_ids_and_full_field(self):
+        with TemporaryDirectory() as temporary:
+            sample = Path(temporary)
+            raw = np.arange(2400, dtype=np.uint16)[None, :].repeat(12, axis=0)
+            (sample / "test_predict_original_ch3.tif").touch()
+            (sample / "._test_split_ch2.tif").touch()
+            for channel in (0, 3, 8):
+                tifffile.imwrite(sample / f"test_split_ch{channel}.tif", raw)
+            with patch("cellmatchr.training_gallery._small_array") as read:
+                masks, files = image_channel_files(sample)
+                self.assertEqual(image_channels(sample), ({3}, {0, 3, 8}))
+                self.assertEqual(masks, {3})
+                iterator = split_previews(dict(sorted(files.items())), lambda: stopped)
+                read.assert_not_called()
+            stopped = False
+            channel, preview, error = next(iterator)
+            self.assertEqual((channel, preview.size, error), (0, (1200, 6), ""))
+            self.assertEqual((preview.getpixel((0, 0)), preview.getpixel((1199, 5))), (0, 255))
+            stopped = True
+            with patch("cellmatchr.training_gallery._small_array") as read:
+                self.assertEqual(list(iterator), [])
+                read.assert_not_called()
+
+    def test_bad_or_duplicate_split_does_not_replace_other_channels(self):
+        with TemporaryDirectory() as temporary:
+            sample = Path(temporary)
+            for name in ("a_split_ch1.tif", "b_split_ch1.tif", "bad_split_ch2.tif"):
+                (sample / name).touch()
+            tifffile.imwrite(sample / "good_split_ch5.tif", np.eye(32, dtype=np.uint8))
+            _, files = image_channel_files(sample)
+            results = {ch: (image, reason) for ch, image, reason in split_previews(files, lambda: False)}
+            self.assertIn("Multiple images", results[1][1])
+            self.assertIn("Preview unavailable", results[2][1])
+            self.assertEqual(results[5][0].size, (32, 32))
+
     def test_imports_review_scope_iou_and_report_links(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

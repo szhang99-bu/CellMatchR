@@ -51,11 +51,22 @@ class NativeBrushTests(unittest.TestCase):
                 button.setChecked.assert_called_with(label == expected)
 
     def test_grid_divides_native_pixel_edges_even_on_large_rectangular_images(self):
-        points = _grid_segments(4201, 907, 5)
-        self.assertEqual(points.shape, (16, 2))
-        np.testing.assert_allclose(points[:2], [[180.9, -.5], [180.9, 4200.5]], atol=.001)
-        np.testing.assert_allclose(points[-2:], [[-.5, 3360.3], [906.5, 3360.3]], atol=.001)
-        self.assertEqual(_grid_segments(80000, 120000, 100).shape, (396, 2))
+        vertical, horizontal = _grid_segments(4201, 907, 5, 5)
+        self.assertEqual(vertical.shape, (8, 2))
+        self.assertEqual(horizontal.shape, (8, 2))
+        np.testing.assert_allclose(vertical[:2], [[180.9, -.5], [180.9, 4200.5]], atol=.001)
+        np.testing.assert_allclose(horizontal[-2:], [[-.5, 3360.3], [906.5, 3360.3]], atol=.001)
+        for axis in _grid_segments(80000, 120000, 100, 100):
+            self.assertEqual(axis.shape, (198, 2))
+
+    def test_grid_columns_and_rows_are_independent(self):
+        vertical, horizontal = _grid_segments(300, 800, columns=8, rows=3)
+        self.assertEqual(vertical.shape, (14, 2))
+        self.assertEqual(horizontal.shape, (4, 2))
+        np.testing.assert_array_equal(vertical[::2, 0], np.arange(100, 800, 100) - .5)
+        np.testing.assert_array_equal(horizontal[::2, 1], [99.5, 199.5])
+        np.testing.assert_array_equal(_grid_segments(300, 800, 8, 100)[0], vertical)
+        np.testing.assert_array_equal(_grid_segments(300, 800, 2, 3)[1], horizontal)
 
     def test_review_pan_consumes_right_and_shift_left_gestures_only(self):
         from qtpy.QtCore import QEvent, QObject, QPointF, Qt

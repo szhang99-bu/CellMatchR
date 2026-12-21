@@ -68,15 +68,16 @@ def _display_scale(h: int, w: int) -> int:
     return 1 if max(h, w) <= DISPLAY_MAX else 2
 
 
-def _grid_segments(height: int, width: int, divisions: int) -> np.ndarray:
-    """Interior grid lines in native image coordinates, in Vispy's x,y order."""
-    fractions = np.arange(1, divisions, dtype=np.float32) / divisions
-    lines = np.empty((2, len(fractions), 2, 2), dtype=np.float32)
-    lines[0, :, :, 0] = fractions[:, None] * width
-    lines[0, :, :, 1] = (0, height)
-    lines[1, :, :, 0] = (0, width)
-    lines[1, :, :, 1] = fractions[:, None] * height
-    return lines.reshape(-1, 2) - 0.5  # Pixel centres are at integer coordinates.
+def _grid_segments(height: int, width: int, columns: int, rows: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return vertical and horizontal line endpoints on the original image grid."""
+    vertical = np.empty((columns - 1, 2, 2), dtype=np.float32)
+    horizontal = np.empty((rows - 1, 2, 2), dtype=np.float32)
+    vertical[:, :, 0] = np.arange(1, columns)[:, None] * (width / columns)
+    vertical[:, :, 1] = (0, height)
+    horizontal[:, :, 0] = (0, width)
+    horizontal[:, :, 1] = np.arange(1, rows)[:, None] * (height / rows)
+    # Integer coordinates are pixel centres. Draw from edge to edge.
+    return vertical.reshape(-1, 2) - 0.5, horizontal.reshape(-1, 2) - 0.5
 
 
 def _downsample(arr: np.ndarray, s: int) -> np.ndarray:
@@ -664,22 +665,28 @@ class RoiEditorApp:
         self._autofill_box.toggled.connect(self._set_autofill_enclosed)
         lay.addWidget(self._autofill_box)
 
-        grid_row = QHBoxLayout()
         self._grid_box = QCheckBox("Show dotted grid")
-        self._grid_size = QSpinBox()
-        self._grid_size.setRange(2, 100)
-        self._grid_size.setValue(5)
-        self._grid_size.setKeyboardTracking(False)
-        self._grid_size.setToolTip("Number of rows and columns across the full image")
-        self._grid_size.setAccessibleName("Grid rows and columns")
-        self._grid_label = QLabel("× 5")
-        grid_row.addWidget(self._grid_box)
-        grid_row.addStretch()
-        grid_row.addWidget(self._grid_size)
-        grid_row.addWidget(self._grid_label)
+        lay.addWidget(self._grid_box)
+        grid_row = QHBoxLayout()
+        grid_row.setSpacing(10)
+        self._grid_columns = QSpinBox()
+        self._grid_rows = QSpinBox()
+        for title, field in (("X · Columns", self._grid_columns), ("Y · Rows", self._grid_rows)):
+            group = QVBoxLayout()
+            group.setSpacing(2)
+            label = QLabel(title)
+            label.setStyleSheet("font-size:11px; color:#bec5d1;")
+            label.setBuddy(field)
+            field.setAccessibleName(title)
+            field.setRange(2, 100)
+            field.setValue(5)
+            field.setKeyboardTracking(False)
+            field.valueChanged.connect(self._update_grid)
+            group.addWidget(label)
+            group.addWidget(field)
+            grid_row.addLayout(group, 1)
         lay.addLayout(grid_row)
         self._grid_box.toggled.connect(self._update_grid)
-        self._grid_size.valueChanged.connect(self._update_grid)
 
         lay.addSpacing(3)
         # On short displays only the reference scrolls. Actions remain reachable.
@@ -881,16 +888,14 @@ class RoiEditorApp:
     def _update_grid(self, *_):
         if self._grid_box is None:
             return
-        divisions = self._grid_size.value()
-        self._grid_label.setText(f"× {divisions}")
         if not self._grid_box.isChecked():
             if self._grid_lines is not None:
                 self._grid_lines.visible = False
             return
         # Draw in the image scene so pan and zoom follow the tissue. This adds
         # no image-sized buffer, selectable layer, or pixels to the saved mask.
-        segments = _grid_segments(self._orig_h, self._orig_w, divisions)
-        axes = np.split(segments, 2)
+        axes = _grid_segments(self._orig_h, self._orig_w,
+                              self._grid_columns.value(), self._grid_rows.value())
         if self._grid_lines is None:
             from vispy.scene.visuals import Line
             from vispy.visuals.filters import Filter

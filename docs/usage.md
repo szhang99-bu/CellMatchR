@@ -769,7 +769,7 @@ overview. Brush edits are always saved on the original image's pixel grid.
 | Remove or replace a saved cell | Click **Remove saved objects** and touch the ROI. The entire manual or predicted object immediately disappears. Switch back to **Add missed cells** to redraw in the freed space before saving. |
 | Switch tools | With the image in focus, press **T** to switch between the green Add and red Remove tools. Switching back restores your brush colour. |
 | Switch brush colour | With the image in focus, press **Tab** to cycle yellow → cyan → magenta → yellow. This selects the Add brush. Use different colours for touching cells to keep them separate. |
-| Check coverage | Enable **Show dotted grid** on the right. Change the number of rows and columns together from 2 × 2 to 100 × 100. The default is 5 × 5. The grid follows the image as you pan or zoom and never appears in saved masks. |
+| Check coverage | Enable **Show dotted grid**. Set **X · Columns** and **Y · Rows** independently from 2 to 100. Both start at 5. For a wide image, try 8 columns and 3 rows. The grid follows the image as you pan or zoom and never appears in saved masks. |
 | Hide or show predicted ROIs | Press **H** to toggle the **Existing ROIs** layer. Your current brush marks stay visible. |
 | Undo a stroke | Press **Cmd+Z** on Mac or **Ctrl+Z** on Windows and Linux before saving. |
 | Redo a removal | Press **Cmd+Shift+Z** on Mac or **Ctrl+Shift+Z** on Windows and Linux. |

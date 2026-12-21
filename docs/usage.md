@@ -764,6 +764,7 @@ overview. Brush edits are always saved on the original image's pixel grid.
 
 | Task | Action |
 |---|---|
+| Adjust the display | Select **Raw Image** or **Original brightfield (RGB)** in the layer list on the left. Adjust **contrast limits** and **gamma** to see the cells clearly. Check both settings on each image to keep your review consistent. Bulk Review resets contrast limits when you change images. These adjustments affect only the display. |
 | Add a missed cell | Click **Add missed cells** and paint it. Each disconnected painted area becomes a separate object. For touching cells, use different label colors. |
 | Fill a closed outline | **Autofill enclosed shapes** is on by default. Close the loop and release to fill it. Open strokes stay open. Both the outline and the fill preserve occupied pixels. |
 | Remove or replace a saved cell | Click **Remove saved objects** and touch the ROI. The entire manual or predicted object immediately disappears. Switch back to **Add missed cells** to redraw in the freed space before saving. |

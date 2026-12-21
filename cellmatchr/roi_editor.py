@@ -596,6 +596,13 @@ class RoiEditorApp:
         self._sample_lbl.setTextFormat(Qt.PlainText)
         self._sample_lbl.setStyleSheet("color:#bec5d1; font-size:11px;")
         lay.addWidget(self._sample_lbl)
+        display_tip = QLabel(
+            "Select the image layer on the left. Keep <b>contrast limits</b> "
+            "and <b>gamma</b> consistent across images."
+        )
+        display_tip.setWordWrap(True)
+        display_tip.setStyleSheet("font-size:11px; color:#bec5d1;")
+        lay.addWidget(display_tip)
         lay.addSpacing(3)
 
         # Keep the two correction modes visible at the top of the right dock.

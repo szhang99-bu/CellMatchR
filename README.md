@@ -248,6 +248,12 @@ project’s settings. Each run saves separate results and a log under
    overlays and how many manually added cells each model found. **Open report
    folder** gives you the overall and per-image scores in `validation_metrics.csv`.
 
+To test several models, reserve an image or patch and choose **Compare training
+runs…**. Queue combinations of starting weights, family-specific presets and
+preprocessing methods. CellMatchR ranks them by held-out F1 and keeps every
+report. By default it saves only the best new model.
+[Compare training runs](docs/usage.md#compare-training-runs)
+
 The new model is saved separately in the shared CellMatchR model library and
 can be selected for later training or segmentation in any project. See the
 [detailed Step 6 guide](docs/usage.md#step-6-retrain-a-model) for every control,

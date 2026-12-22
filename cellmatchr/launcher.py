@@ -7455,9 +7455,11 @@ class CellMatchrLauncher:
         backend_var.trace_add("write", refresh_default_model_name)
         channel_var.trace_add("write", refresh_default_model_name)
         epochs_var = tk.StringVar(value="20")
-        training_preprocess = self.config.get("seg_preprocess_mode") or "local_bg_subtract"
-        preprocess_var = tk.StringVar(value="raw_percentile" if training_preprocess == "native"
-                                     else training_preprocess)
+        from .training_models import (training_models, model_status, project_preprocessing,
+                                      training_preprocessing)
+        brightfield = (self.config.get("input_type") == "vsi" and
+                       self.config.get("slide_signal_type") == "brightfield")
+        preprocess_var = tk.StringVar()
         base_var = tk.StringVar()
         use_var = tk.BooleanVar(value=False)
         grid = tk.Frame(card, bg=CARD)
@@ -7494,10 +7496,8 @@ class CellMatchrLauncher:
                                              bg=BG, fg=FG,
                                              insertbackground=FG, relief="flat"))
         tk.Label(card, text=("Saved mask corrections or completed cell reviews supply the teaching examples. "
-                             "The masks can come from "
-                             "Micro-SAM, micro-SAM2, Cellpose, or StarDist. "
-                             "Initialize weights from chooses the starting model within the family "
-                             "you will train. Your named result is saved separately in the shared library."),
+                             "You can train a different model from the one that created the masks. "
+                             "Choose a family and starting weights above. Missing weights download when training starts."),
                  bg=CARD, fg=MUTED, font=FONT, wraplength=750,
                  justify="left").pack(anchor="w", pady=(5, 2))
         from .retraining import model_library_root
@@ -7534,15 +7534,23 @@ class CellMatchrLauncher:
                      row=0, column=1, sticky="w", pady=3)
         tk.Label(advanced_grid, text="Preprocessing:", bg=CARD, fg=FG,
                  font=FONT, anchor="w", width=22).grid(row=1, column=0, sticky="w", pady=3)
-        ttk.Combobox(advanced_grid, textvariable=preprocess_var,
-                     values=("local_bg_subtract", "local_bg_subtract_mild",
-                             "raw_percentile", "tile_clahe_mild", "tile_clahe",
-                             "brightfield_invert"), state="readonly", width=24).grid(
-                                 row=1, column=1, sticky="w", pady=3)
+        preprocess_box = ttk.Combobox(advanced_grid, textvariable=preprocess_var,
+                                      state="readonly", width=24)
+        preprocess_box.grid(row=1, column=1, sticky="w", pady=3)
+
+        def reset_training_input(*_):
+            family = backend_var.get()
+            preferred = project_preprocessing(self.config, channel_var.get())
+            preprocess_box.configure(values=segmentation_preprocessing_modes(family, brightfield))
+            preprocess_var.set(training_preprocessing(preferred, family, brightfield))
+
+        backend_var.trace_add("write", reset_training_input)
+        channel_var.trace_add("write", reset_training_input)
+        reset_training_input()
         advanced_vars = {key: tk.StringVar(value="") for key in
                          ("learning_rate", "batch_size")}
         sampling_focus_var = tk.StringVar(value="none")
-        from .retraining import MISSING_TRAINING_ROI, TRAINING_PRESETS
+        from .retraining import MISSING_TRAINING_ROI, TRAINING_PRESETS, training_recipe
         preset_var = tk.StringVar(value="Default training")
         preset_card = tk.Frame(card, bg=CARD)
         tk.Label(preset_card, text="Training preset", bg=CARD, fg=FG,
@@ -7560,14 +7568,20 @@ class CellMatchrLauncher:
         preset_card.pack(fill="x", pady=(12, 3))
 
         def apply_preset(*_):
-            recipe = TRAINING_PRESETS[preset_var.get()]
+            recipe = training_recipe(backend_var.get(), preset_var.get())
             epochs_var.set(str(recipe["epochs"]))
             rate = recipe["learning_rate"]
-            if backend_var.get() == "stardist":
-                rate = 1e-4 if preset_var.get().endswith("follow-up") else ""
-            advanced_vars["learning_rate"].set(str(rate) if rate != "" else "")
+            advanced_vars["learning_rate"].set(str(rate) if rate is not None else "")
+            family = backend_var.get()
+            schedule.config(text=f"Preset · {recipe['epochs']} epochs  ·  "
+                            + (f"Target learning rate {rate:g}" if rate is not None else "Model learning rate")
+                            + {"microsam": "  ·  Frozen encoder by default",
+                               "cellpose": "  ·  Includes 10 warm-up epochs",
+                               "stardist": "  ·  StarDist distance loss"}[family])
             sampling_focus_var.set(recipe["sampling_focus"])
 
+        schedule = tk.Label(preset_card, bg=CARD, fg=ACCENT, font=FONT_BOLD)
+        schedule.pack(anchor="w", pady=(4, 0))
         backend_var.trace_add("write", apply_preset)
         apply_preset()
         advanced_labels = (
@@ -7592,7 +7606,7 @@ class CellMatchrLauncher:
                      values=("none", "missed_cells", "rejected_cells"),
                      state="readonly", width=18).pack(side="left", padx=8)
         tk.Label(advanced_card,
-                 text="Focus repeats only matching training samples; validation samples remain separate.",
+                 text="Focus repeats eligible training tiles with the chosen corrections. Validation tiles keep equal weight.",
                  bg=CARD, fg=MUTED, font=("Segoe UI", 8),
                  wraplength=720, justify="left").pack(anchor="w", padx=(22, 0))
         manual_path_var = tk.StringVar(value="")
@@ -7850,20 +7864,17 @@ class CellMatchrLauncher:
         def refresh_starting_models(*_args, prefer_path=None):
             from .retraining import list_trained_models
             backend = backend_var.get()
-            builtins = ({"microsam": ("vit_b_lm", "vit_b_histopathology", "vit_l_lm", "vit_h_lm",
-                                     "vit_b", "vit_l", "vit_h"),
-                         "cellpose": ("cpsam",),
-                         "stardist": ("2D_versatile_fluo",)})[backend]
+            builtins = training_models(backend)
             starting_options.clear()
             for name in builtins:
-                starting_options[f"Built-in: {name}"] = name
+                starting_options[f"{name}  ·  {model_status(backend, name)}"] = name
             for record in list_trained_models(
                     self.config.get("project_output_folder", ""), backend):
-                label = (f"{record['name']}  (ch{record['channel']}, "
+                label = (f"{record['name']}  ·  Saved (ch{record['channel']}, "
                          f"{record['location']}, {record['record_folder'][-15:]})")
                 starting_options[label] = record["model_path"]
             default = (self.config.get("seg_model_type") or "vit_b_lm") if backend == "microsam" else builtins[0]
-            current = prefer_path or selected_by_backend[backend] or default
+            current = prefer_path or selected_by_backend[backend] or (default if default in builtins else builtins[0])
             label = next((text for text, path in starting_options.items()
                           if path == current), None)
             if label is None:
@@ -7886,6 +7897,7 @@ class CellMatchrLauncher:
             manual_path_var.set(value if choice == "Other model from file/folder" else "")
             updating_starting[0] = False
         starting_box.bind("<<ComboboxSelected>>", choose_starting_model)
+        starting_box.configure(postcommand=refresh_starting_models)
         backend_var.trace_add("write", refresh_starting_models)
         refresh_starting_models()
 
@@ -7914,6 +7926,7 @@ class CellMatchrLauncher:
                          "unfinished": [], "items": [], "holdout_markers": {},
                          "page": 0, "loading": False, "checking_channels": False}
         start_button_ref = [None]
+        busy = [False]
 
         def source_specs():
             result = []
@@ -8274,7 +8287,7 @@ class CellMatchrLauncher:
                 has_patch = any(item["can_reserve_patch"] for item in included)
                 ready = ready and valid_target and has_patch
             if start_button_ref[0] is not None:
-                start_button_ref[0].config(state="normal" if ready else "disabled")
+                start_button_ref[0].config(state="normal" if ready and not busy[0] else "disabled")
             if mode == "whole_image":
                 selected = next((item for item in included if item["key"] == key), None)
                 validation_hint.config(
@@ -8569,8 +8582,7 @@ class CellMatchrLauncher:
             library_job.start(lambda cancelled: read_library(specs, limit, cancelled), finished, failed)
 
         def refresh_channels(*_, reset_preprocess=True):
-            from .retraining import PREPROCESS_MODES, available_channels
-            from .slide_signal import read_run_progress
+            from .retraining import available_channels
             run = run_var.get()
             folder = os.path.join(self.config.get("project_output_folder", ""), run)
             gallery_state["checking_channels"] = True
@@ -8580,23 +8592,88 @@ class CellMatchrLauncher:
 
             def scan(cancelled):
                 values = [str(ch) for ch in available_channels(folder)] if run else []
-                identity = read_run_progress(folder).get("run_identity") if run else None
-                yield values, identity.get("preprocess") if isinstance(identity, dict) else None
+                yield values
 
-            def found(result):
-                values, preprocess = result
+            def found(values):
                 channel_box.configure(values=values, state="readonly" if values else "disabled")
                 if channel_var.get() not in values:
                     channel_var.set(values[0] if values else "")
-                if reset_preprocess and preprocess in PREPROCESS_MODES:
-                    preprocess_var.set(preprocess)
+                if reset_preprocess:
+                    reset_training_input()
                 gallery_state["checking_channels"] = False
                 refresh_gallery()
 
             channel_job.start(scan, found, failed)
 
-        def start_training():
-            if self._is_running("Model Retraining"):
+        def set_busy(value, *, compare=False):
+            busy[0] = value
+            compare_btn.config(state="disabled" if value else "normal",
+                               text="Comparing…" if value and compare else "Compare training runs…")
+            start_btn.config(text="Training…" if value and not compare else "Start Retraining")
+            update_start_state()
+
+        def compare_runs():
+            if busy[0] or self._is_running("Model Retraining"):
+                status.config(text="Training is already running.", fg=YELLOW)
+                return
+            from .training_compare_dialog import choose_trials
+            comparison = choose_trials(
+                self.root, project=self.config.get("project_output_folder", ""),
+                backend=backend_var.get(), base_model=base_var.get(), preset=preset_var.get(),
+                preprocess=project_preprocessing(self.config, channel_var.get()),
+                validation=validation_mode_var.get() if start_btn.cget("state") == "normal" else "",
+                brightfield=brightfield)
+            if comparison:
+                start_training(comparison)
+
+        def start_comparison(common, comparison, included):
+            from .training_comparison import ComparisonJob
+            trials, keep_all = comparison
+            expected = [item["key"] for item in included]
+            result_card.pack_forget()
+            set_busy(True, compare=True)
+            job = ComparisonJob()
+            self._track_proc(job, "Model Retraining")
+            status.config(text=f"Comparing {len(trials)} training runs, one at a time. See the log below.", fg=ACCENT)
+
+            def finished(folder, rows, error=""):
+                if not status.winfo_exists():
+                    return
+                set_busy(False)
+                refresh_starting_models()
+                if error:
+                    status.config(text=f"Comparison interrupted. {error}", fg=RED)
+                    return
+                best = next((r for r in rows if r.get("rank") == 1), None)
+                for child in result_card.winfo_children():
+                    child.destroy()
+                result_photos.clear()
+                result_card.pack(fill="x", pady=(10, 6))
+                scored = sum("rank" in row for row in rows)
+                result = (f"Highest held-out F1  {best['score']:.3f}  ·  {best['name']}" if best
+                          else "No models could be ranked. See the comparison for details.")
+                status.config(text=f"{scored} of {len(trials)} runs scored. Step 3 settings are unchanged.",
+                              fg=GREEN if scored == len(trials) else YELLOW)
+                tk.Label(result_card, text=result, bg=CARD, fg=FG, font=FONT_BOLD,
+                         wraplength=720, justify="left").pack(anchor="w")
+                report = folder / "comparison.html"
+                tk.Button(result_card, text="Open training comparison ↗",
+                          command=lambda: webbrowser.open(report.as_uri()), bg=ACTIVE, fg=button_fg,
+                          relief="flat", font=FONT_BOLD).pack(anchor="w", pady=6)
+                log(f"Comparison saved to {report}")
+
+            def worker():
+                try:
+                    folder, rows = job.run(common, trials, keep_all=keep_all, expected=expected,
+                                           log=lambda line: self.root.after(0, log, line))
+                except Exception as exc:
+                    self.root.after(0, finished, None, [], str(exc))
+                else:
+                    self.root.after(0, finished, folder, rows)
+            threading.Thread(target=worker, daemon=True).start()
+
+        def start_training(comparison=None):
+            if busy[0] or self._is_running("Model Retraining"):
                 status.config(text="Training is already running.", fg=YELLOW)
                 return
             try:
@@ -8618,36 +8695,39 @@ class CellMatchrLauncher:
                 if mode == "patch" and not 1 <= patch_target <= 50:
                     raise ValueError("Incorrect predictions per patch must be 1–50")
                 channel = int(channel_var.get() or specs[0]["channel"])
-                epochs = int(epochs_var.get())
-                if channel < 0 or not 1 <= epochs <= 500:
+                epochs = int(epochs_var.get()) if not comparison else None
+                if channel < 0 or (not comparison and not 1 <= epochs <= 500):
                     raise ValueError("Use a channel ID of 0 or higher and 1–500 epochs")
                 model_name = model_name_var.get().strip()
                 if not model_name:
                     raise ValueError("Enter a name for the new model")
                 if len(model_name) > 60 or any(ch in model_name for ch in "/\\\n\r\t"):
                     raise ValueError("Model name must be under 60 characters with no slashes")
-                from .retraining import validate_advanced
-                advanced = {}
-                for key, var in advanced_vars.items():
-                    if var.get().strip():
-                        advanced[key] = var.get().strip()
                 backend = backend_var.get()
-                if backend == "microsam" and not starting_choice.get().startswith("Built-in: "):
-                    _validate_microsam_checkpoint(base_var.get().strip())
-                if starting_choice.get() == "Other model from file/folder":
-                    chosen = os.path.expanduser(manual_path_var.get().strip())
-                    if backend != "microsam":
-                        valid = os.path.isdir(chosen) if backend == "stardist" else os.path.isfile(chosen)
-                        if not valid:
-                            raise ValueError("Choose an existing starting model "
-                                             + ("folder" if backend == "stardist" else "file"))
-                    base_var.set(os.path.abspath(chosen))
-                if backend == "stardist" and loss_var.get() != "Model default":
-                    advanced["loss"] = loss_var.get()
-                if backend == "microsam" and not freeze_var.get():
-                    advanced["freeze_encoder"] = False
-                advanced["sampling_focus"] = sampling_focus_var.get()
-                advanced = validate_advanced(backend, advanced)
+                if not comparison:
+                    if backend == "cellpose" and epochs < 2:
+                        raise ValueError("Cellpose needs at least 2 epochs. Use 11 or more for warm-up.")
+                    from .retraining import validate_advanced
+                    advanced = {}
+                    for key, var in advanced_vars.items():
+                        if var.get().strip():
+                            advanced[key] = var.get().strip()
+                    if backend == "microsam" and base_var.get() not in training_models(backend):
+                        _validate_microsam_checkpoint(base_var.get().strip())
+                    if starting_choice.get() == "Other model from file/folder":
+                        chosen = os.path.expanduser(manual_path_var.get().strip())
+                        if backend != "microsam":
+                            valid = os.path.isdir(chosen) if backend == "stardist" else os.path.isfile(chosen)
+                            if not valid:
+                                raise ValueError("Choose an existing starting model "
+                                                 + ("folder" if backend == "stardist" else "file"))
+                        base_var.set(os.path.abspath(chosen))
+                    if backend == "stardist" and loss_var.get() != "Model default":
+                        advanced["loss"] = loss_var.get()
+                    if backend == "microsam" and not freeze_var.get():
+                        advanced["freeze_encoder"] = False
+                    advanced["sampling_focus"] = sampling_focus_var.get()
+                    advanced = validate_advanced(backend, advanced)
                 project_tile_geometry(self.config)
             except ValueError as exc:
                 status.config(text=f"Check training settings: {exc}", fg=RED)
@@ -8656,12 +8736,6 @@ class CellMatchrLauncher:
             if not project:
                 status.config(text="Open a project in Step 1 first.", fg=RED)
                 return
-            if backend == "stardist":
-                from importlib.util import find_spec
-                if find_spec("stardist") is None or find_spec("tensorflow") is None:
-                    status.config(text=("StarDist training needs the optional StarDist and "
-                                        "TensorFlow packages in this app's environment."), fg=RED)
-                    return
             chosen_preprocess = preprocess_var.get()
             use_trained_model = use_var.get()
             unfinished = list(gallery_state["unfinished"])
@@ -8683,6 +8757,18 @@ class CellMatchrLauncher:
                     status.config(text="Training canceled; correct or review more images first.",
                                   fg=YELLOW)
                     return
+            if comparison:
+                common = dict(project=project, seg_run=run_var.get() or "Segmentation",
+                              channel=channel, model_name=model_name, sources=specs,
+                              validation_mode=mode, validation_key=holdout,
+                              patch_target_incorrect=patch_target, allow_completed_only=allow_completed_only,
+                              selected_labels=sorted(selected_cell_labels()),
+                              excluded_keys=sorted(gallery_state["excluded"]),
+                              limit_training_to_roi=limit_training_to_roi_var.get())
+                if model_name == default_model_name[0]:
+                    common["model_name"] = f"Comparison ch{channel}"
+                start_comparison(common, comparison, included)
+                return
             cmd = [sys.executable, "-m", "cellmatchr.retraining",
                    "--project", project, "--seg-run", run_var.get() or "Segmentation",
                    "--channel", str(channel), "--backend", backend,
@@ -8707,7 +8793,7 @@ class CellMatchrLauncher:
                     value = "yes" if value else "no"
                 cmd.extend((flag, str(value)))
             result_card.pack_forget()
-            start_btn.config(state="disabled", text="Training…")
+            set_busy(True)
             status.config(text="Training started. Progress appears below.", fg=ACCENT)
             log("Starting " + backend + " retraining…")
 
@@ -8751,7 +8837,7 @@ class CellMatchrLauncher:
                                 setup_error = str(exc)
                                 log(f"Model trained, but automatic selection failed: {exc}")
                         try:
-                            start_btn.config(state="normal", text="Start Retraining")
+                            set_busy(False)
                             if proc.returncode == 0 and model_path:
                                 refresh_starting_models(prefer_path=model_path)
                                 if not resolved_report_path:
@@ -8780,7 +8866,7 @@ class CellMatchrLauncher:
                     self.root.after(0, log, f"Training error: {exc}")
                     def failed():
                         try:
-                            start_btn.config(state="normal", text="Start Retraining")
+                            set_busy(False)
                             status.config(text="Training could not start; check the log above.", fg=RED)
                         except tk.TclError:
                             pass
@@ -8798,6 +8884,9 @@ class CellMatchrLauncher:
                               relief="flat", padx=12, pady=7,
                               state="disabled")
         start_btn.pack(side="left")
+        compare_btn = tk.Button(actions, text="Compare training runs…", command=compare_runs,
+                                bg=ACTIVE, fg=button_fg, font=FONT_BOLD, relief="flat", padx=12, pady=7)
+        compare_btn.pack(side="left", padx=(8, 0))
         start_button_ref[0] = start_btn
         run_var.trace_add("write", refresh_channels)
         channel_box.bind("<<ComboboxSelected>>", refresh_gallery)

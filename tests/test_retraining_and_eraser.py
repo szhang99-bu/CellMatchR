@@ -19,7 +19,7 @@ from cellmatchr.roi_editor import (RoiEditorApp, _merge_additions,
 from cellmatchr.retraining import (available_channels, collect_examples,
                                   delete_managed_model, export_trained_model, list_trained_models,
                                   select_training_labels, train_model, validate_advanced,
-                                  _focus_training_pairs, _prepare_tiles,
+                                  _prepare_tiles,
                                   _train_stardist)
 from cellmatchr.validation_state import (finalize_if_ready, get_change_state,
                                          revise_saved_decision, saved_review_rows,
@@ -131,6 +131,7 @@ class StarDistRoutingTests(unittest.TestCase):
                                        train_dist_loss="mae")
             pretrained = SimpleNamespace(
                 config=original, keras_model=SimpleNamespace(get_weights=lambda: [1]),
+                thresholds=SimpleNamespace(prob=0.52, nms=0.4),
                 _axes_div_by=lambda axes: (16, 16))
             trained = []
             class FakeStarDist:
@@ -139,20 +140,18 @@ class StarDistRoutingTests(unittest.TestCase):
                     self.keras_model = SimpleNamespace(set_weights=lambda weights: None)
                     self.train = Mock()
                     trained.append(self)
-                @classmethod
-                def from_pretrained(cls, name):
-                    assert name == "2D_versatile_fluo"
-                    return pretrained
             package = ModuleType("stardist")
             models = ModuleType("stardist.models")
             models.StarDist2D = FakeStarDist
-            with patch.dict(sys.modules, {"stardist": package, "stardist.models": models}):
+            with patch.dict(sys.modules, {"stardist": package, "stardist.models": models}), \
+                 patch("cellmatchr.stardist_runtime._load_stardist", return_value=pretrained) as load:
                 result = _train_stardist([(str(raw), str(mask))],
                                          [(str(raw), str(mask))], root, 2,
                                          "2D_versatile_fluo",
                                          {"learning_rate": 0.0001,
                                           "batch_size": 2, "tile_shape": (109, 128),
                                           "loss": "mse"})
+            load.assert_called_once_with(FakeStarDist, "")
             self.assertEqual(result, str(root / "cellmatchr_stardist"))
             self.assertEqual(trained[0].config.train_dist_loss, "mse")
             self.assertEqual(trained[0].config.train_patch_size, (112, 128))
@@ -382,8 +381,12 @@ class ReviewedTrainingDataTests(unittest.TestCase):
         self.assertEqual(examples[0]["original_count"], 2)
         self.assertEqual(examples[0]["manual_added_count"], 1)
         self.assertEqual(examples[0]["incorrect_count"], 1)
-        self.assertEqual(len(_focus_training_pairs([("image", "mask")], examples,
-                                                    "rejected_cells")), 2)
+        focused = []
+        with tempfile.TemporaryDirectory() as folder:
+            pairs = _prepare_tiles(examples[0], Path(folder), 0, "raw_percentile", (8, 8),
+                                   (0, 0), "cellpose", focus="rejected_cells", focused=focused)
+            self.assertEqual(focused, pairs)
+            self.assertEqual(len(focused), 1)
 
         app._add_lyr.native = np.zeros((8, 8), dtype=np.int32)
         app._erase_lyr.native = np.zeros((8, 8), dtype=np.uint8)

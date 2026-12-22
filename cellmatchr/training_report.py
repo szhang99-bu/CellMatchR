@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +19,8 @@ _DEFAULT_MODELS = {"cellpose": "cpsam", "microsam": "vit_b_lm",
 
 def _predict_mask(raw: np.ndarray, backend: str, model_name: str,
                   preprocess: str, *, tile_shape: tuple[int, int],
-                  halo: tuple[int, int]) -> np.ndarray:
+                  halo: tuple[int, int], architecture: str | None = None,
+                  native_brightfield: np.ndarray | None = None) -> np.ndarray:
     """Run the same backend preprocessing and tiled predictor as segmentation."""
     from . import segmentation as seg
     import torch
@@ -27,26 +29,29 @@ def _predict_mask(raw: np.ndarray, backend: str, model_name: str,
               "mps" if hasattr(torch.backends, "mps") and
               torch.backends.mps.is_available() else "cpu")
     model_name = model_name or _DEFAULT_MODELS.get(backend, "")
-    predictor = segmenter = cellpose_model = stardist_model = None
+    predictor = segmenter = cellpose_model = None
+    runtime = nullcontext()
     kwargs = {}
     if backend == "cellpose":
         from cellpose import models
         cellpose_model = models.CellposeModel(gpu=device != "cpu",
                                              pretrained_model=model_name)
+        if native_brightfield is not None:
+            kwargs["native_brightfield"] = native_brightfield
     elif backend == "stardist":
-        from stardist.models import StarDist2D
-        location = Path(model_name) if model_name else None
-        stardist_model = (StarDist2D(None, name=location.name,
-                                    basedir=str(location.parent))
-                          if location is not None and location.is_dir() else
-                          StarDist2D.from_pretrained(model_name))
+        from .stardist_runtime import BUILTIN_MODEL, StarDistRuntime
+        if model_name == BUILTIN_MODEL or Path(model_name).is_dir():
+            runtime = StarDistRuntime("" if model_name == BUILTIN_MODEL else model_name)
+        else:
+            from stardist.models import StarDist2D
+            runtime = nullcontext(StarDist2D.from_pretrained(model_name))
     elif backend == "microsam":
         from micro_sam.automatic_segmentation import get_predictor_and_segmenter
         from .retraining import microsam_architecture
         location = Path(model_name)
         custom = location.is_file()
         predictor, segmenter = get_predictor_and_segmenter(
-            model_type=microsam_architecture(model_name) if custom else model_name,
+            model_type=(architecture or microsam_architecture(model_name)) if custom else model_name,
             device=device, checkpoint=str(location) if custom else None)
         kwargs["min_size"] = 0
     else:
@@ -63,10 +68,11 @@ def _predict_mask(raw: np.ndarray, backend: str, model_name: str,
     try:
         for key, value in override.items():
             setattr(seg, key, value)
-        return seg.segment_by_tiling(
-            predictor, segmenter, raw,
-            tile_shape, halo, 2, cellpose_model=cellpose_model,
-            stardist_model=stardist_model, **kwargs)
+        with runtime as stardist_model:
+            return seg.segment_by_tiling(
+                predictor, segmenter, raw,
+                tile_shape, halo, 2, cellpose_model=cellpose_model,
+                stardist_model=stardist_model, **kwargs)
     finally:
         for key, value in previous.items():
             setattr(seg, key, value)
@@ -241,7 +247,7 @@ def build_report(project: Path, output: Path, result: dict,
                  validation_examples: list[dict], base_model: str,
                  preprocess: str) -> Path:
     """Write a project-local report and return its JSON path."""
-    from .retraining import training_roi_mask
+    from .retraining import _native_brightfield, training_roi_mask
 
     folder = project / "Training_Reports" / output.name
     folder.mkdir(parents=True, exist_ok=False)
@@ -266,17 +272,25 @@ def build_report(project: Path, output: Path, result: dict,
         raw = read_tiff(example["raw"])
         labels = read_tiff(example["mask"])
         roi, _ = training_roi_mask(example.get("training_roi_path"), labels.shape)
+        native = _native_brightfield(example, raw) if preprocess == "native" else None
         if example.get("crop"):
             y0, y1, x0, x1 = example["crop"]
             raw, labels = raw[y0:y1, x0:x1], labels[y0:y1, x0:x1]
             if roi is not None:
                 roi = roi[y0:y1, x0:x1]
+            if native is not None:
+                native = native[y0:y1, x0:x1]
         counts = _review_counts(example, labels, roi)
         truth = np.where(np.isin(labels, example["accepted_ids"]), labels, 0)
-        original = _predict_mask(raw, result["backend"], base_model, preprocess,
-                                 tile_shape=tile_shape, halo=halo)
-        trained = _predict_mask(raw, result["backend"], result["model_path"], preprocess,
-                                tile_shape=tile_shape, halo=halo)
+        options = dict(tile_shape=tile_shape, halo=halo)
+        if native is not None:
+            options["native_brightfield"] = native
+        original = _predict_mask(raw, result["backend"], base_model, preprocess, **options)
+        # The new checkpoint's model.json does not exist until reporting ends.
+        architecture = result.get("microsam_architecture")
+        if architecture:
+            options["architecture"] = architecture
+        trained = _predict_mask(raw, result["backend"], result["model_path"], preprocess, **options)
         if roi is not None:
             raw, truth, original, trained = (np.where(roi, image, 0)
                                              for image in (raw, truth, original, trained))
@@ -303,6 +317,7 @@ def build_report(project: Path, output: Path, result: dict,
               "training_samples": result["training_samples"],
               "training_images": result.get("training_images", []),
               "training_tiling": tiling,
+              "repeated_training_tiles": result.get("repeated_training_tiles", 0),
               "limit_training_to_roi": result.get("limit_training_to_roi"),
               "training_roi_warnings": result.get("training_roi_warnings", []),
               "selected_cell_labels": result.get("selected_cell_labels", []),

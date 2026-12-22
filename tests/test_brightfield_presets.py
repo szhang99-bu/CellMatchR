@@ -17,7 +17,7 @@ from cellmatchr.launcher import (_brightfield_preprocess_for_model,
                                  _registered_cellpose_inference)
 from cellmatchr.parameter_wizard import (ParameterWizardApp, _apply_margin,
                                          _original_color_view)
-from cellmatchr.retraining import (TRAINING_PRESETS, _focus_training_pairs,
+from cellmatchr.retraining import (TRAINING_PRESETS, _prepare_tiles,
                                    _accepted_manual_additions,
                                    registered_microsam_foreground_threshold,
                                    validate_advanced)
@@ -303,15 +303,29 @@ class TrainingPresetTests(unittest.TestCase):
             self.assertEqual(TRAINING_PRESETS[name]["learning_rate"],
                              TRAINING_PRESETS["Gentle follow-up"]["learning_rate"])
 
-    def test_focus_repeats_only_matching_training_pairs(self):
-        pairs = [("a", "A"), ("b", "B"), ("c", "C")]
-        examples = [{"manual_added_count": 2, "rejected_count": 0},
-                    {"manual_added_count": 0, "rejected_count": 4},
-                    {"manual_added_count": 0, "rejected_count": 0}]
-        self.assertEqual(_focus_training_pairs(pairs, examples, "missed_cells"),
-                         [pairs[0], pairs[0], pairs[1], pairs[2]])
-        self.assertEqual(_focus_training_pairs(pairs, examples, "rejected_cells"),
-                         [pairs[0], pairs[1], pairs[1], pairs[2]])
+    def test_focus_identifies_only_tiles_containing_corrections(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            raw, mask = root / "raw.tif", root / "mask.tif"
+            baseline = root / "baseline.tif"
+            labels = np.zeros((128, 384), dtype=np.uint32)
+            for j in range(3):
+                labels[24:56, 128*j+20:128*j+45] = j+1
+            labels[72:90, 180:212] = 4
+            tifffile.imwrite(raw, (labels * 100).astype(np.uint16))
+            tifffile.imwrite(mask, labels)
+            labels[88:110, 315:333] = 5
+            tifffile.imwrite(baseline, labels)
+            item = dict(sample="slide", raw=str(raw), mask=str(mask),
+                        accepted_ids=[1, 2, 3], manual_added_ids=[1], rejected_ids=[4],
+                        erased_prediction_ids=[5], prediction_baseline=str(baseline))
+            for focus, indexes in (("missed_cells", [0]), ("rejected_cells", [1, 2]), ("none", [])):
+                with self.subTest(focus=focus):
+                    focused = []
+                    pairs = _prepare_tiles(item, root, 0, "raw_percentile", (128, 128), (0, 0),
+                                           "microsam", focus=focus, focused=focused)
+                    self.assertEqual(len(pairs), 3)
+                    self.assertEqual(focused, [pairs[i] for i in indexes])
         self.assertEqual(validate_advanced("cellpose", {
             "sampling_focus": "missed_cells"})["sampling_focus"], "missed_cells")
         with self.assertRaisesRegex(ValueError, "Sampling focus"):

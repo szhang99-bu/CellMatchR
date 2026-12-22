@@ -1408,32 +1408,100 @@ image's results. The folder also includes the overlays, learning curve and
 generation fails, the trained model stays in the shared library. Check the
 log and report folder for details.
 
+### Compare training runs
+
+A corrected mask can teach a different model family. For example, you can
+compare a Micro-SAM model and a Cellpose-SAM model on the same annotations.
+The starting weights list shows **Downloaded**, **Not downloaded** or
+**Incomplete** for the built-in choices. This is a quick local file check.
+Opening the list does not download anything. Training fetches missing weights
+on first use. StarDist can use its separate CellMatchR runtime and may need
+extra setup time. Saved models appear alongside the built-in choices.
+
+1. Choose the images, channel, labels and ROI scope as for a single run.
+   Reserve a whole image, or reserve a patch when data are scarce. A comparison
+   requires a holdout. The single-run option for evaluating a training image
+   is still available through **Start Retraining**.
+2. Open **Compare training runs…** beside **Start Retraining**. Choose the
+   family and starting weights, then check the presets and preprocessing methods
+   to try. Two presets and two methods add four runs. Leave **Epochs** blank to
+   use each schedule, or enter one value for the next set of runs.
+3. Click **Add to queue**. Change the weights or family and add more combinations.
+   Identical settings enter the queue once. The queue uses the settings it shows,
+   batch size 1, a frozen Micro-SAM image encoder and the starting StarDist loss.
+   Single-run advanced overrides do not carry over.
+4. Keep **Save only the best model and keep every report** checked to retain only
+   the highest-scoring new weights. Clear it to save every successfully trained
+   model, including ones whose evaluation fails. Existing models stay in place.
+5. Click **Run comparison**. Trials run sequentially, each from the selected
+   starting weights. Leave the source images, masks and reviews unchanged.
+   More combinations mean longer training. Temporary checkpoints require disk
+   space even if you keep only the winner.
+6. Open **Open training comparison** below the log. The project’s
+   `Training_Reports/Comparison_…` folder contains `comparison.html`,
+   `comparison.csv` and `comparison.json`. Each successful evaluation links to
+   the individual learning curves, masks and scores. Choose a saved model in
+   Step 3 yourself. A comparison leaves the current segmentation settings alone.
+
+The first preprocessing choice follows the current Step 3 setting for the
+selected channel. The dialog marks it **Project setting**. Changing family
+restores that family's own choices. When switching from original values to a
+family that needs normalized input, the comparison explains the fallback.
+You can change the selection before adding runs.
+
+**What to compare first**
+
+Keep the holdout, starting weights and epoch count fixed while comparing
+inputs. Then vary only the epoch count. These are suggested checks, not
+optimized settings for your tissue.
+
+| Family | Brightfield | Fluorescence | Then compare epochs |
+|---|---|---|---|
+| Micro-SAM | Inverted brightfield and percentile scaling at 2 epochs | Background subtraction and percentile scaling at 5 epochs | 2 and 4 for brightfield, 5 and 20 for fluorescence |
+| Cellpose-SAM | Original RGB and inverted brightfield at 11 epochs | Original values and percentile scaling at 11 epochs | 11 and 20 |
+| StarDist | Inverted brightfield and percentile scaling at 5 epochs | Percentile scaling and mild background subtraction at 5 epochs | 5 and 20 if the outlines look plausible |
+
+The ranking uses **F1 after training** on the same held-out image or patch.
+It matches objects one to one at IoU ≥ 0.5 with Step 3 object filters disabled.
+An exact tie goes to the earlier run. Failed or unscored trials have no rank.
+Check the change from each starting model, too. Even the highest-ranked
+retrained model can be worse than its starting point. Generic Micro-SAM
+backbones start with automatic mask generation and gain an automatic decoder
+during training. That comparison includes a change in the prediction method.
+
+Use a separate, fully reviewed image from another subject to check the winner.
+Repeatedly choosing settings on the same holdout can overstate performance.
+Missing annotations can make correct detections look like false positives.
+
 ### Training presets
 
-| Preset | Epochs and learning rate | Training sample focus | Good first check |
-|---|---|---|---|
-| **High recall** | 20; `1e-5` | Repeat samples with human-added missed cells. | Fewer missed cells on the holdout. |
-| **Default training** | 20; `1e-5` | Sample training tiles without extra weighting. | Compare with the starting model. |
-| **High precision** | 20; `1e-5` | Repeat samples with ARTIFACT or erased predictions. | Check that recall has not fallen. |
-| **Gentle follow-up** | 8; `3e-6` | No extra repetition. | Small, stable change from a saved model. |
-| **Recall follow-up** | 8; `3e-6` | Repeat missed-cell samples. | Better held-out recall. |
-| **Precision follow-up** | 8; `3e-6` | Repeat samples with ARTIFACT or erased predictions. | Fewer false positives without losing true cells. |
-| **Short trial** | 5; `1e-5` | No extra repetition. | Check data and training setup before a longer run. |
+The entries show **epochs / target learning rate**. The StarDist model rate
+comes from the starting configuration, typically `3e-4` for `2D_versatile_fluo`.
 
-The learning rates shown apply to Micro-SAM and Cellpose. For StarDist, the
-standard presets leave the pretrained model's learning rate in place, while
-the three follow-up presets set `1e-4`. Selecting a preset fills **Training
-epochs**, **Learning rate**, and **Training sample focus**; changing presets
-or model family can overwrite manual values in those fields. It does not
-change the separate validation choice or the segmentation detection
-thresholds. Choose the preset first, then make any advanced adjustments.
+| Preset | Micro-SAM | Cellpose-SAM | StarDist | Extra tile weight |
+|---|---|---|---|---|
+| **Default training** | 20 / `1e-5` | 20 / `1e-5` | 20 / model rate | None |
+| **High recall** | 20 / `1e-5` | 20 / `1e-5` | 20 / model rate | Manually added targets |
+| **High precision** | 20 / `1e-5` | 20 / `1e-5` | 20 / model rate | Artifacts and located erasures |
+| **Gentle follow-up** | 8 / `3e-6` | 11 / `3e-6` | 8 / `1e-4` | None |
+| **Recall follow-up** | 8 / `3e-6` | 11 / `3e-6` | 8 / `1e-4` | Manually added targets |
+| **Precision follow-up** | 8 / `3e-6` | 11 / `3e-6` | 8 / `1e-4` | Artifacts and located erasures |
+| **Short trial** | 5 / `1e-5` | 11 / `1e-5` | 5 / model rate | None |
 
-Presets are starting points, not performance guarantees. Compare predictions
-against held-out human annotations before adopting a new model. If missed
-true cells are especially costly, begin with **High recall** or **Recall
-follow-up**, use permissive prediction settings, and avoid filtering real
-cells away. You can then remove false positives through validation and
-appropriate analysis filters.
+The Cellpose learning rate starts at zero and ramps up over ten epochs.
+Its shorter presets include the next logged validation point. A follow-up
+schedule uses whichever starting weights you selected. Select the earlier
+saved model to continue from it.
+
+A focused preset adds one extra copy of eligible training tiles containing
+the relevant corrections. Erased objects need an original mask to locate
+them. If all or none of the eligible tiles qualify, the trainer uses equal
+weights and records that in the log. Validation tiles never receive extra
+weight. Recall and precision are goals to verify on held-out data.
+
+Changing a preset or family resets the single-run epoch count, learning rate
+and sample focus. Make any manual adjustments afterward. The validation
+choice and segmentation thresholds stay unchanged.
 
 ### Advanced settings and devices
 
@@ -1467,11 +1535,11 @@ cells. You can also re-enable the limit to use the completed ROI labels.
 
 | Setting | Meaning and practical effect |
 |---|---|
-| **Training epochs** | Number of passes through the training routine, from **1–500**. More epochs take longer and may help or overfit. The preset sets this first. A **Short trial** is a way to check the setup before committing to a longer run. |
+| **Training epochs** | Number of passes through the training routine, from **1–500** for Micro-SAM and StarDist or **2–500** for Cellpose. More epochs take longer and may help or overfit. The preset sets this first. A **Short trial** is a way to check the setup before committing to a longer run. |
 | **Preprocessing** | Image transformation used to prepare training inputs and recorded with the new model for later segmentation. Keep it consistent with the images and segmentation runs you intend to use. The initial value follows the current project's Step 3 preprocessing choice. See the mode table below. |
 | **Learning rate** | Size of each weight update. Larger values can change a model faster but may destabilize training; smaller values usually need more time. Enter a value greater than 0 and at most 1, such as `1e-5`. The preset fills this for Cellpose and Micro-SAM. A blank StarDist field uses that model's own default. |
 | **Batch size** | Number of image patches presented together for a training update. Leave blank for **1**, or enter **1–64**. Larger batches may use more GPU or unified memory. |
-| **Training sample focus** | `none` samples tiles without extra weighting. `missed_cells` gives extra weight to tiles from samples containing manually added target cells. `rejected_cells` gives extra weight to tiles from samples with ARTIFACT or erased model predictions. This setting applies to training tiles. |
+| **Training sample focus** | `none` samples tiles without extra weighting. `missed_cells` gives extra weight to tiles containing manually added target cells. `rejected_cells` gives extra weight to tiles containing ARTIFACT or located erasures. This setting applies to training tiles. |
 | **Other starting model** / **Browse** | Select a compatible checkpoint outside the dropdown: a **file** for Cellpose or Micro-SAM, a **model folder** for StarDist. This becomes the starting weight source, not the output location. The dropdown is easier for built-in and previously saved models. |
 | **StarDist distance loss** | **Model default** keeps the selected model's distance loss. `mae` and `mse` are alternate losses for predicted object distances. This control appears only for StarDist; Cellpose and Micro-SAM use their built-in training losses. |
 | **Micro-SAM: keep image encoder frozen** | On by default. It trains the remaining trainable parts while keeping the image encoder weights fixed. Turning it off also updates the encoder, which can use more memory and may need more varied examples. This control appears only for Micro-SAM. |
@@ -1479,6 +1547,7 @@ cells. You can also re-enable the limit to use the completed ROI labels.
 
 | Preprocessing mode | What it does | Typical reason to choose it |
 |---|---|---|
+| `native` | Cellpose-SAM receives the original channel values or the matched brightfield TIFF, including RGB. | Preserve color and allow the model to apply its own normalization. Restore the original converter export if it is missing or does not match. |
 | `local_bg_subtract` | Removes a blurred local background, clips negative values, then rescales intensity. | Fluorescence with uneven background; stronger background removal. |
 | `local_bg_subtract_mild` | Uses a broader background estimate before rescaling. | A gentler local background correction. |
 | `raw_percentile` | Rescales the original intensity range without local background subtraction. | Preserve image structure when background removal harms it. |
@@ -1502,30 +1571,18 @@ short run first rather than assuming a model will fit.
 |---|---|
 | Cellpose-SAM | NVIDIA GPU if PyTorch detects CUDA; otherwise CPU. |
 | Micro-SAM | NVIDIA GPU if PyTorch detects CUDA; otherwise CPU. |
-| StarDist | CPU with optional TensorFlow 2.16.2 setup below. |
+| StarDist | CPU with the separate TensorFlow 2.16.2 runtime. |
 
 The Windows workflow was smoke-tested from the CLI and GUI: Cellpose-SAM and
 Micro-SAM used an RTX 3090. For StarDist GPU training, use a suitable Linux
 or WSL2 TensorFlow environment. Native Windows CUDA support ended with
 TensorFlow 2.10; see the [TensorFlow installation guide](https://www.tensorflow.org/install/pip).
 
-For optional native Windows StarDist, run this in PowerShell from the
-CellMatchR checkout after `setup-windows.cmd`:
-
-```powershell
-$runtime = "$env:SystemDrive\CellMatchR"
-$mamba = "$runtime\Library\bin\micromamba.exe"
-$prefix = "$runtime\CellMatchR-win-env"
-$env:MAMBA_ROOT_PREFIX = $runtime
-$stardist = "$runtime\stardist"
-& $mamba --no-rc run --prefix $prefix python -m pip install --no-deps --target $stardist -r .\scripts\windows-stardist-requirements.txt
-$env:CELLMATCHR_WINDOWS_STARDIST = $stardist
-.\run-windows.cmd
-```
-
-Choose **StarDist** in that session. Start a fresh PowerShell session for the
-default Cellpose/Micro-SAM runtime. For StarDist CLI commands, set
-`$env:PYTHONPATH = $stardist`.
+On a standard installation, select StarDist directly in Step 6. CellMatchR
+reuses the separate runtime from segmentation if the main environment lacks
+StarDist. The first run may need internet access and additional setup time.
+If you already have a compatible StarDist installation in the main environment,
+CellMatchR uses it directly.
 
 ### Manage saved models
 

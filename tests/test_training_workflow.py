@@ -368,6 +368,8 @@ class TrainingWorkflowTests(unittest.TestCase):
             train, val, plan = plan_examples(
                 examples, "patch", patch_target_incorrect=1)
         self.assertEqual(plan["random_seed"], 123456)
+        replay = plan_examples(examples, "patch", patch_target_incorrect=1, patch_seed=123456)
+        self.assertEqual(replay, (train, val, plan))
         self.assertTrue(train)
         y0, y1, x0, x1 = plan["crop"]
         for entry in train:
@@ -475,22 +477,24 @@ class TrainingWorkflowTests(unittest.TestCase):
         save_history(output, {"train_loss": [2.0, 1.0],
                               "val_loss": [2.2, 1.4]})
         result = {"backend": "microsam", "model_path": str(model),
-                  "name": "Trial", "validation_plan": {"mode": "whole_image"},
+                  "name": "Trial", "microsam_architecture": "vit_l", "validation_plan": {"mode": "whole_image"},
                   "training_sources": [], "training_samples": [],
                   "excluded_keys": [], "epochs": 2, "advanced": {}}
         raw_mask = next(folder.glob("*_predict_original_ch1*.tif"))
         before = raw_mask.read_bytes()
         labels = tifffile.imread(raw_mask)
         with patch("cellmatchr.training_report._predict_mask",
-                   side_effect=[np.zeros_like(labels), labels]):
+                   side_effect=[np.zeros_like(labels), labels]) as predict:
             report_path = build_report(project, output, result, examples,
-                                       "vit_b_lm", "raw_percentile")
+                                       "vit_l_lm", "raw_percentile")
         report = json.loads(report_path.read_text())
         self.assertEqual(report["validation"][0]["before"]["missed_cell"], 2)
         self.assertEqual(report["validation"][0]["validated_cell_count"], 2)
         self.assertEqual(report["validation"][0]["artifact_count"], 1)
         self.assertEqual(report["validation"][0]["after"]["missed_cell"], 0)
-        self.assertEqual(report["starting_model"], "vit_b_lm")
+        self.assertEqual(report["starting_model"], "vit_l_lm")
+        self.assertNotIn("architecture", predict.call_args_list[0].kwargs)
+        self.assertEqual(predict.call_args_list[1].kwargs["architecture"], "vit_l")
         scores = report["comparison"]
         self.assertEqual(scores["before"]["reference_count"], 2)
         self.assertEqual(scores["after"]["predicted_count"], 3)

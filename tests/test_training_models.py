@@ -1,0 +1,129 @@
+"""Offline inventory checks using tiny stand-ins outside the user's caches."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from cellmatchr.training_models import (model_status, project_preprocessing, training_models,
+                                        training_preprocessing)
+
+
+class TrainingModelsTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.sam = self.root / "sam" / "models"
+        self.cellpose = self.root / "cellpose"
+        self.keras = self.root / "keras"
+        env = patch.dict(os.environ, {
+            "MICROSAM_CACHEDIR": str(self.sam.parent),
+            "CELLPOSE_LOCAL_MODELS_PATH": str(self.cellpose),
+            "KERAS_HOME": str(self.keras),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_starting_models_match_supported_trainers(self):
+        models = training_models("microsam")
+        self.assertEqual(models[0], "vit_b_lm")
+        self.assertCountEqual(models, [
+            "vit_b_lm", "vit_l_lm", "vit_b", "vit_l", "vit_h",
+            "vit_b_histopathology", "vit_l_histopathology", "vit_h_histopathology",
+            "vit_b_medical_imaging", "vit_b_em_organelles", "vit_l_em_organelles",
+        ])
+        self.assertEqual(training_models("cellpose"), ["cpsam"])
+        self.assertEqual(training_models("stardist"), ["2D_versatile_fluo"])
+        self.assertEqual(training_models("microsam2"), [])
+        self.assertEqual(model_status("microsam2", "hvit_b_cells"), "Unsupported")
+
+    def test_project_preprocessing_uses_current_channel_and_family(self):
+        config = dict(seg_channels="0, 1", seg_per_channel_models_enabled=True,
+                      seg_preprocess_mode="tile_clahe",
+                      seg_per_channel_models={
+                          "0": dict(seg_backend="cellpose", seg_preprocess_mode="native"),
+                          "1": dict(seg_backend="microsam2", seg_microsam2_preprocess_mode="raw_percentile")})
+        self.assertEqual(project_preprocessing(config, 0), "native")
+        self.assertEqual(project_preprocessing(config, "1"), "raw_percentile")
+        self.assertEqual(project_preprocessing(config, "3"), "tile_clahe")
+        config.update(seg_per_channel_models_enabled=False)
+        self.assertEqual(project_preprocessing(config, 0), "tile_clahe")
+        self.assertEqual(training_preprocessing("native", "cellpose", True), "native")
+        self.assertEqual(training_preprocessing("native", "microsam", True), "brightfield_invert")
+        self.assertEqual(training_preprocessing("native", "stardist", False), "raw_percentile")
+        self.assertEqual(training_preprocessing("tile_clahe", "microsam", True), "tile_clahe")
+
+    def test_microsam_requires_decoder_only_for_specialized_models(self):
+        self.sam.mkdir(parents=True)
+        for name in training_models("microsam"):
+            with self.subTest(model=name):
+                self.assertEqual(model_status("microsam", name), "Not downloaded")
+                (self.sam / name).write_bytes(b"encoder")
+                if name not in ("vit_b", "vit_l", "vit_h"):
+                    decoder = self.sam / f"{name}_decoder"
+                    self.assertEqual(model_status("microsam", name), "Incomplete")
+                    decoder.touch()
+                    self.assertEqual(model_status("microsam", name), "Incomplete")
+                    decoder.write_bytes(b"decoder")
+                self.assertEqual(model_status("microsam", name), "Downloaded")
+        self.assertEqual(model_status("microsam", ""), "Downloaded")
+        (self.sam / "vit_b_lm").unlink()
+        self.assertEqual(model_status("microsam", ""), "Incomplete")
+
+    def test_cellpose_and_stardist_cache_layouts(self):
+        self.cellpose.mkdir()
+        (self.cellpose / "cpsam").touch()
+        self.assertEqual(model_status("cellpose", "cpsam"), "Incomplete")
+        (self.cellpose / "cpsam").write_bytes(b"weights")
+        self.assertEqual(model_status("cellpose", ""), "Downloaded")
+        name = "2D_versatile_fluo"
+        archive = self.keras / "models" / "StarDist2D" / name / f"{name}.zip"
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"broken")
+        self.assertEqual(model_status("stardist", name), "Incomplete")
+        with ZipFile(archive, "w") as bundle:
+            bundle.writestr("weights_best.h5", b"weights")
+        self.assertEqual(model_status("stardist", name), "Downloaded")
+
+    def test_local_weights_and_stardist_folder(self):
+        for backend, name in (("cellpose", "my model"), ("microsam", "my model.pth")):
+            path = self.root / name
+            self.assertEqual(model_status(backend, str(path)), "Missing file")
+            path.touch()
+            self.assertEqual(model_status(backend, str(path)), "Incomplete")
+            path.write_bytes(b"weights")
+            self.assertEqual(model_status(backend, str(path)), "Local file")
+        base = self.root / "my StarDist"
+        self.assertEqual(model_status("stardist", str(base)), "Missing folder")
+        base.mkdir()
+        config = base / "config.json"
+        config.write_text('{"n_dim": 2, "n_channel_in": 1}')
+        self.assertEqual(model_status("stardist", str(base)), "Incomplete")
+        (base / "weights_best.h5").write_bytes(b"weights")
+        self.assertEqual(model_status("stardist", str(base)), "Local folder")
+        for text in ('{"n_dim": 3}', '{"n_channel_in": 3}'):
+            config.write_text(text)
+            self.assertEqual(model_status("stardist", str(base)), "Incompatible")
+        config.write_text("malformed")
+        self.assertEqual(model_status("stardist", str(base)), "Incomplete")
+
+    def test_inventory_does_not_import_ml_frameworks_or_create_missing_caches(self):
+        # -S excludes installed packages even when the full training environment exists.
+        code = """
+from cellmatchr.training_models import training_models, model_status
+for trainer in ("microsam", "cellpose", "stardist"):
+    for base in training_models(trainer):
+        assert model_status(trainer, base) == "Not downloaded"
+"""
+        subprocess.run([sys.executable, "-B", "-S", "-c", code],
+                       cwd=Path(__file__).resolve().parents[1], check=True)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

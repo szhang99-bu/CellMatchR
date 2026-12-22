@@ -289,6 +289,10 @@ def _settings(report):
     }
     if report.get("completed_at"):
         settings["Completed"] = report["completed_at"].replace("T", " ")
+    if report.get("preset"):
+        settings["Training preset"] = report["preset"]
+    if report.get("repeated_training_tiles") is not None:
+        settings["Repeated training tiles"] = _value(report["repeated_training_tiles"])
     if report.get("limit_training_to_roi") is not None:
         settings["Training area"] = "Drawn ROIs where available" if report["limit_training_to_roi"] else "Whole images"
     tiling = report.get("training_tiling") or {}
@@ -306,6 +310,8 @@ def _settings(report):
         parts.extend(["<h3>Segmentation settings used for scoring</h3>", _pairs(report["evaluation_settings"])])
     if report.get("model_path"):
         parts.append(f'<p class="caption">Saved model · {_text(report["model_path"])}</p>')
+    elif report.get("comparison_run"):
+        parts.append('<p class="caption">Report only. The comparison did not retain these weights.</p>')
     if report.get("training_sources"):
         parts.append("<details><summary>Source projects</summary>")
         rows = [(source.get("project"), source.get("seg_run"), source.get("channel"))

@@ -7455,11 +7455,10 @@ class CellMatchrLauncher:
         backend_var.trace_add("write", refresh_default_model_name)
         channel_var.trace_add("write", refresh_default_model_name)
         epochs_var = tk.StringVar(value="20")
-        from .training_models import (training_models, model_status, project_preprocessing,
-                                      training_preprocessing)
-        brightfield = (self.config.get("input_type") == "vsi" and
-                       self.config.get("slide_signal_type") == "brightfield")
-        preprocess_var = tk.StringVar()
+        from .training_models import (brightfield_input_note, model_status, project_preprocessing,
+                                      training_input_choices, training_models)
+        brightfield = is_brightfield(self.config)
+        preprocess_by_label = {}
         base_var = tk.StringVar()
         use_var = tk.BooleanVar(value=False)
         grid = tk.Frame(card, bg=CARD)
@@ -7534,15 +7533,25 @@ class CellMatchrLauncher:
                      row=0, column=1, sticky="w", pady=3)
         tk.Label(advanced_grid, text="Preprocessing:", bg=CARD, fg=FG,
                  font=FONT, anchor="w", width=22).grid(row=1, column=0, sticky="w", pady=3)
-        preprocess_box = ttk.Combobox(advanced_grid, textvariable=preprocess_var,
-                                      state="readonly", width=24)
-        preprocess_box.grid(row=1, column=1, sticky="w", pady=3)
+        preprocess_field = tk.Frame(advanced_grid, bg=CARD)
+        preprocess_field.grid(row=1, column=1, sticky="ew", pady=3)
+        preprocess_box = ttk.Combobox(preprocess_field, state="readonly", width=46)
+        preprocess_box.pack(anchor="w")
+        if brightfield:
+            input_note = tk.Label(preprocess_field, bg=CARD, fg=MUTED, font=FONT,
+                                  wraplength=510, justify="left")
+            input_note.pack(anchor="w", pady=(3, 0))
 
         def reset_training_input(*_):
             family = backend_var.get()
             preferred = project_preprocessing(self.config, channel_var.get())
-            preprocess_box.configure(values=segmentation_preprocessing_modes(family, brightfield))
-            preprocess_var.set(training_preprocessing(preferred, family, brightfield))
+            choices = training_input_choices(preferred, family, brightfield)
+            preprocess_by_label.clear()
+            preprocess_by_label.update((label, mode) for mode, label in choices.items())
+            preprocess_box.configure(values=list(preprocess_by_label))
+            preprocess_box.current(0)
+            if brightfield:
+                input_note.configure(text=brightfield_input_note(choices))
 
         backend_var.trace_add("write", reset_training_input)
         channel_var.trace_add("write", reset_training_input)
@@ -8736,7 +8745,7 @@ class CellMatchrLauncher:
             if not project:
                 status.config(text="Open a project in Step 1 first.", fg=RED)
                 return
-            chosen_preprocess = preprocess_var.get()
+            chosen_preprocess = preprocess_by_label[preprocess_box.get()]
             use_trained_model = use_var.get()
             unfinished = list(gallery_state["unfinished"])
             if selected_cell_labels():

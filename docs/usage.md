@@ -1444,8 +1444,15 @@ extra setup time. Saved models appear alongside the built-in choices.
    Step 3 yourself. A comparison leaves the current segmentation settings alone.
 
 The first preprocessing choice follows the current Step 3 setting for the
-selected channel. The dialog marks it **Project setting**. Changing family
-restores that family's own choices. When switching from original values to a
+selected channel. The dialog marks it **Project setting**. For the usual
+brightfield setting, CellMatchR automatically inverts the model input so dark
+cells appear bright. The original image and intensity measurements stay
+unchanged. There is no separate inversion option in Step 6. Other choices,
+including Cellpose-SAM's original RGB input, keep the original polarity.
+Projects saved with those choices retain them. Fluorescence projects do
+not show the brightfield note or apply inversion.
+
+Changing family restores that family's own choices. When switching from original values to a
 family that needs normalized input, the comparison explains the fallback.
 You can change the selection before adding runs.
 
@@ -1457,9 +1464,14 @@ optimized settings for your tissue.
 
 | Family | Brightfield | Fluorescence | Then compare epochs |
 |---|---|---|---|
-| Micro-SAM | Inverted brightfield and percentile scaling at 2 epochs | Background subtraction and percentile scaling at 5 epochs | 2 and 4 for brightfield, 5 and 20 for fluorescence |
-| Cellpose-SAM | Original RGB and inverted brightfield at 11 epochs | Original values and percentile scaling at 11 epochs | 11 and 20 |
-| StarDist | Inverted brightfield and percentile scaling at 5 epochs | Percentile scaling and mild background subtraction at 5 epochs | 5 and 20 if the outlines look plausible |
+| Micro-SAM | Project setting and percentile scaling at 2 epochs | Background subtraction and percentile scaling at 5 epochs | 2 and 4 for brightfield, 5 and 20 for fluorescence |
+| Cellpose-SAM | Project setting and original RGB at 11 epochs | Original values and percentile scaling at 11 epochs | 20 and 50 |
+| StarDist | Project setting and percentile scaling at 5 epochs | Percentile scaling and mild background subtraction at 5 epochs | 5 and 20 if the outlines look plausible |
+
+Cellpose-SAM ramps up the learning rate over the first 10 epochs. The
+11-epoch short trial checks the setup. To compare longer schedules, enter
+**20** in **Epochs**, click **Add to queue**, then repeat with **50** or
+**100** using the same starting weights, inputs and reserved images.
 
 The ranking uses **F1 after training** on the same held-out image or patch.
 It matches objects one to one at IoU ≥ 0.5 with Step 3 object filters disabled.
@@ -1553,7 +1565,7 @@ cells. You can also re-enable the limit to use the completed ROI labels.
 | `raw_percentile` | Rescales the original intensity range without local background subtraction. | Preserve image structure when background removal harms it. |
 | `tile_clahe_mild` | Rescales intensity, then applies gentle local contrast enhancement. | Low contrast images needing modest local enhancement. |
 | `tile_clahe` | Uses stronger local contrast enhancement. | Test only when the mild option still leaves cells hard to see; it can also amplify texture. |
-| `brightfield_invert` | Rescales and internally inverts grayscale intensity for brightfield stains. | Dark stained cells on a pale slide-scanner background. The displayed image remains in its original colors; inversion is for model input. |
+| **Project setting** for standard brightfield (`brightfield_invert` in reports) | Rescales and inverts grayscale intensity automatically for the model. | Dark stained cells on a pale slide-scanner background. The displayed image remains in its original colors. |
 
 The same preprocessing mode is stored with the trained model. For an
 apples-to-apples comparison, use the same reviewed examples and validation

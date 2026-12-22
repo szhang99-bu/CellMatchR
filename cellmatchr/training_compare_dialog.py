@@ -10,34 +10,43 @@ from tkinter import ttk
 from .config import PREPROCESS_LABELS
 from .launcher import (ACCENT, ACTIVE, BG, CARD, FG, FONT, FONT_BOLD, FONT_CARD_TITLE,
                        FONT_TITLE, GREEN, SECONDARY_FG, YELLOW, _validate_microsam_checkpoint)
-from .retraining import PREPROCESS_MODES, TRAINING_PRESETS, list_trained_models, training_recipe
+from .retraining import TRAINING_PRESETS, list_trained_models, training_recipe
 from .training_comparison import make_trial
-from .training_models import model_status, training_models, training_preprocessing
+from .training_models import (brightfield_input_note, model_status, training_input_choices,
+                              training_models)
 
 
 _FAMILIES = {"microsam": "Micro-SAM", "cellpose": "Cellpose", "stardist": "StarDist"}
 _NOTES = {
     "microsam": "Micro-SAM keeps the image encoder frozen during training.",
-    "cellpose": "Cellpose uses 10 warm-up epochs. Choose at least 11 epochs.",
+    "cellpose": "Cellpose-SAM accepts 2–500 epochs. The learning rate ramps up over the first 10.",
     "stardist": "StarDist uses the model rate or 0.0001 for follow-ups. First use may set up its separate runtime.",
 }
 _VALIDATION = {"whole_image": "the same reserved image", "patch": "the same reserved patch",
                "automatic": "the same reserved images"}
 
 
-def _suggestion(backend, brightfield):
+def _suggestion(backend, brightfield, choices):
+    if brightfield:
+        preferred = next(iter(choices))
+        comparison = (("native", "raw_percentile") if backend == "cellpose"
+                      else ("raw_percentile", "tile_clahe_mild"))
+        alternative = next(mode for mode in comparison if mode != preferred)
+        first = f"“{choices[preferred]}”" if preferred == "brightfield_invert" else "the project setting"
+        inputs = f"{first} with “{choices[alternative]}”"
+    else:
+        inputs = {
+            "microsam": "background subtraction with percentile scaling",
+            "cellpose": "original values with percentile scaling",
+            "stardist": "percentile scaling with mild background subtraction",
+        }[backend]
     if backend == "microsam":
-        if brightfield:
-            return ("Try inverted brightfield and percentile scaling at 2 epochs. "
-                    "Then compare 2 and 4 epochs with the better input.")
-        return ("Compare background subtraction with percentile scaling at 5 epochs. "
-                "Then try 20 epochs with the better input.")
+        epochs = 2 if brightfield else 5
+        longer = 4 if brightfield else 20
+        return f"Compare {inputs} at {epochs} epochs. Then try {longer} epochs with the better input."
     if backend == "cellpose":
-        inputs = "original RGB and inverted brightfield" if brightfield else "original values and percentile scaling"
-        return f"Compare {inputs} at 11 epochs. Then try 20 epochs with the better input."
-    inputs = "inverted brightfield and percentile scaling" if brightfield else "percentile scaling and mild background subtraction"
-    return (f"For the fluorescence model, try {inputs} at 5 epochs. "
-            "Check the outlines before trying 20 epochs.")
+        return f"Compare {inputs} at 11 epochs. Then compare 20 and 50 epochs with the better input."
+    return f"Compare {inputs} at 5 epochs. Check the outlines before trying 20 epochs."
 
 
 def _same_run(a, b):
@@ -118,21 +127,20 @@ class _TrialDialog(tk.Toplevel):
 
         options = tk.Frame(card, bg=CARD)
         options.pack(fill="x")
-        modes = [m for m in PREPROCESS_MODES if brightfield or m != "brightfield_invert"]
         self.presets = {p: tk.BooleanVar(self, p == preset) for p in TRAINING_PRESETS}
-        self.modes = {m: tk.BooleanVar(self, m == preprocess) for m in modes}
         self.preset_checks = {}
-        self.mode_checks = {}
-        for col, (title, choices) in enumerate((("Training presets", self.presets), ("Preprocessing", self.modes))):
+        for col, title in enumerate(("Training presets", "Preprocessing")):
             options.columnconfigure(col, weight=1, uniform="options")
             _label(options, title, font=FONT_CARD_TITLE, color=ACCENT).grid(row=0, column=col, sticky="w")
-            for index, (key, var) in enumerate(choices.items(), 1):
-                check = _check(options, PREPROCESS_LABELS.get(key, key), var, self._count)
-                check.grid(row=index, column=col, sticky="w")
-                if col == 0:
-                    self.preset_checks[key] = check
-                else:
-                    self.mode_checks[key] = check
+        for index, (key, var) in enumerate(self.presets.items(), 1):
+            check = _check(options, key, var, self._count)
+            check.grid(row=index, column=0, sticky="w")
+            self.preset_checks[key] = check
+        self.input_frame = tk.Frame(options, bg=CARD)
+        self.input_frame.grid(row=1, column=1, rowspan=len(self.presets), sticky="nw")
+        if brightfield:
+            self.input_note = _label(card, "", color=SECONDARY_FG, wraplength=800)
+            self.input_note.pack(anchor="w", pady=(5, 0))
         self.tip = _label(card, "", color=ACCENT, wraplength=800)
         self.tip.pack(anchor="w", pady=(8, 0))
         actions = tk.Frame(card, bg=CARD)
@@ -189,22 +197,23 @@ class _TrialDialog(tk.Toplevel):
             self.family_inputs[self.backend] = (
                 {key for key, value in self.modes.items() if value.get()}, self.epochs.get())
         backend = self.backend = tuple(_FAMILIES)[self.family.current()]
-        preferred = training_preprocessing(self.project_mode, backend, self.brightfield)
+        choices = training_input_choices(self.project_mode, backend, self.brightfield)
+        preferred = next(iter(choices))
         selected_modes, override = self.family_inputs.get(backend, ({preferred}, ""))
         self.epochs.delete(0, "end")
         self.epochs.insert(0, override)
-        for mode, check in self.mode_checks.items():
-            self.modes[mode].set(mode in selected_modes)
-            if mode == "native" and backend != "cellpose":
-                check.grid_remove()
-            else:
-                check.grid()
-                label = PREPROCESS_LABELS[mode]
-                if mode == "native" and self.brightfield:
-                    label = "Original values (RGB if available)"
-                check.configure(text=label + ("  ·  Project setting" if mode == self.project_mode else ""))
+        for child in self.input_frame.winfo_children():
+            child.destroy()
+        self.modes = {}
+        self.input_labels = {}
+        for mode, label in choices.items():
+            self.input_labels[mode] = label if mode == "brightfield_invert" else PREPROCESS_LABELS[mode]
+            var = self.modes[mode] = tk.BooleanVar(self, mode in selected_modes)
+            _check(self.input_frame, label, var, self._count).pack(anchor="w")
+        if self.brightfield:
+            self.input_note.configure(text=brightfield_input_note(choices))
         note = ("This family cannot use the project input. " if preferred != self.project_mode else "")
-        self.tip.configure(text=f"Suggested comparison   ·   {note}{_suggestion(backend, self.brightfield)}")
+        self.tip.configure(text=f"Suggested comparison   ·   {note}{_suggestion(backend, self.brightfield, choices)}")
         options = {name: (name, model_status(backend, name)) for name in training_models(backend)}
         labels = set(options)
         for model in list_trained_models(self.project, backend):
@@ -278,7 +287,7 @@ class _TrialDialog(tk.Toplevel):
             rate = trial["advanced"].get("learning_rate")
             item = self.table.insert("", "end", values=(
                 _FAMILIES[trial["backend"]], trial["base"], trial["preset"],
-                PREPROCESS_LABELS.get(trial["preprocess"], trial["preprocess"]),
+                self.input_labels[trial["preprocess"]],
                 trial["epochs"], "Default" if rate is None else f"{rate:g}"))
             self.table.see(item)
         added = len(self.queue) - old

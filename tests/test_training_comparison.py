@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cellmatchr.training_comparison import ComparisonJob, _check_split, make_trial
+from cellmatchr.training_models import training_input_choices
 from cellmatchr.training_report import compare_scores
 
 
@@ -103,6 +104,15 @@ class TrainingComparisonTests(unittest.TestCase):
             report = Path(row["report_path"])
             self.assertEqual(read_json(report)["model_path"], row.get("model_path", ""))
             self.assertNotIn(".cmp-", report.with_suffix(".html").read_text(encoding="utf-8"))
+
+    def test_cellpose_epoch_comparison_keeps_brightfield_input_for_every_run(self):
+        choices = training_input_choices("brightfield_invert", "cellpose", True)
+        selected = next(mode for mode, label in choices.items() if label == "Project setting")
+        self.trials = [make_trial("cellpose", "cpsam", "Default training", selected, epochs=count)
+                       for count in (20, 50, 100)]
+        self.run_trials(1, 3, 2)
+        self.assertEqual([r["args"]["epochs"] for r in self.requests], [20, 50, 100])
+        self.assertEqual({r["args"]["preprocess_mode"] for r in self.requests}, {"brightfield_invert"})
 
     def test_keep_all_saves_files_and_directories_even_when_f1_is_zero(self):
         rows = self.run_trials(0, 2, 4, keep_all=True)

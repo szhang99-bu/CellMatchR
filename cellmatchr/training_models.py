@@ -13,6 +13,7 @@ from .config import (PREPROCESS_LABELS, channel_model_profile, per_channel_model
                      segmentation_preprocessing_modes)
 from .model_download import (MICROSAM_BASE_MODELS, MICROSAM_MODELS, STARDIST_MODEL,
                              cellpose_cache_dir)
+from .slide_signal import is_brightfield
 
 
 def project_preprocessing(config: dict, channel) -> str:
@@ -24,11 +25,11 @@ def project_preprocessing(config: dict, channel) -> str:
         profile = channel_model_profile(config, channel)
     sam2 = profile.get("seg_backend") == "microsam2"
     mode = profile.get("seg_microsam2_preprocess_mode" if sam2 else "seg_preprocess_mode")
-    if mode in PREPROCESS_LABELS:
+    if mode in PREPROCESS_LABELS and (mode != "brightfield_invert" or is_brightfield(config)):
         return mode
     if sam2:
         return "native"
-    if config.get("input_type") == "vsi" and config.get("slide_signal_type") == "brightfield":
+    if is_brightfield(config):
         return "brightfield_invert"
     return "local_bg_subtract"
 
@@ -38,6 +39,30 @@ def training_preprocessing(mode: str, backend: str, brightfield: bool) -> str:
     if mode in segmentation_preprocessing_modes(backend, brightfield):
         return mode
     return "brightfield_invert" if brightfield else "raw_percentile"
+
+
+def training_input_choices(project_mode: str, backend: str, brightfield: bool) -> dict[str, str]:
+    """Step 6 choices in display order, keyed by the exact input used for training."""
+    preferred = training_preprocessing(project_mode, backend, brightfield)
+    modes = segmentation_preprocessing_modes(backend, brightfield)
+    choices = {}
+    for mode in dict.fromkeys([preferred, *modes]):
+        if mode == "brightfield_invert":
+            # Inversion follows the project. It is never an extra transform to select.
+            if mode == preferred:
+                choices[mode] = "Project setting" if mode == project_mode else "Brightfield default"
+            continue
+        label = "Original RGB or grayscale" if mode == "native" and brightfield else PREPROCESS_LABELS[mode]
+        choices[mode] = label + ("  ·  Project setting" if mode == project_mode else "")
+    return choices
+
+
+def brightfield_input_note(choices: dict[str, str]) -> str:
+    """Describe the actual model input without changing the displayed or measured pixels."""
+    if "brightfield_invert" in choices:
+        return (f"“{choices['brightfield_invert']}” automatically inverts the brightfield image so dark cells "
+                "appear bright to the model. Original images and measurements stay unchanged.")
+    return "This brightfield project uses the original stain contrast. No inversion is applied."
 
 
 def training_models(backend: str) -> list[str]:

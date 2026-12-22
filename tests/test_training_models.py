@@ -9,8 +9,8 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from cellmatchr.training_models import (model_status, project_preprocessing, training_models,
-                                        training_preprocessing)
+from cellmatchr.training_models import (brightfield_input_note, model_status, project_preprocessing,
+                                        training_input_choices, training_models, training_preprocessing)
 
 
 class TrainingModelsTest(unittest.TestCase):
@@ -57,6 +57,36 @@ class TrainingModelsTest(unittest.TestCase):
         self.assertEqual(training_preprocessing("native", "microsam", True), "brightfield_invert")
         self.assertEqual(training_preprocessing("native", "stardist", False), "raw_percentile")
         self.assertEqual(training_preprocessing("tile_clahe", "microsam", True), "tile_clahe")
+
+    def test_confocal_and_fluorescence_never_offer_or_inherit_inversion(self):
+        for kind, signal in (("czi", "brightfield"), ("vsi", "fluorescence")):
+            config = dict(input_type=kind, slide_signal_type=signal, seg_preprocess_mode="brightfield_invert")
+            self.assertEqual(project_preprocessing(config, 0), "local_bg_subtract")
+            for backend in ("microsam", "stardist", "cellpose"):
+                choices = training_input_choices("brightfield_invert", backend, False)
+                self.assertNotIn("brightfield_invert", choices)
+                self.assertNotIn("brightfield", " ".join(choices.values()).lower())
+
+    def test_brightfield_inversion_is_the_project_setting_only(self):
+        for backend in ("microsam", "stardist", "cellpose"):
+            choices = training_input_choices("brightfield_invert", backend, True)
+            self.assertEqual(next(iter(choices.items())), ("brightfield_invert", "Project setting"))
+            self.assertNotIn("invert", " ".join(choices.values()).lower())
+            self.assertIn("automatically inverts", brightfield_input_note(choices))
+            self.assertEqual(choices["raw_percentile"], "Percentile scaling")
+            self.assertEqual(len(set(choices.values())), len(choices))
+            self.assertEqual("native" in choices, backend == "cellpose")
+
+    def test_existing_brightfield_modes_and_native_fallback(self):
+        for mode in ("native", "raw_percentile", "tile_clahe"):
+            choices = training_input_choices(mode, "cellpose", True)
+            self.assertEqual(next(iter(choices)), mode)
+            self.assertIn("Project setting", choices[mode])
+            self.assertNotIn("brightfield_invert", choices)
+            self.assertIn("No inversion", brightfield_input_note(choices))
+        fallback = training_input_choices("native", "microsam", True)
+        self.assertEqual(next(iter(fallback.items())), ("brightfield_invert", "Brightfield default"))
+        self.assertNotIn("native", fallback)
 
     def test_microsam_requires_decoder_only_for_specialized_models(self):
         self.sam.mkdir(parents=True)

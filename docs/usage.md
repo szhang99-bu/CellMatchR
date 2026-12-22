@@ -1382,6 +1382,25 @@ reference cells without individual verification. For a specialized model,
 only the selected labels count as reference cells. Predictions on other real
 cell types can count as false positives without changing their saved labels.
 
+Choose **Open detailed retraining report** to view `report.html` in your
+browser. The report compares models before applying the Step 3 size, shape
+and intensity filters. It also shows how many of the manually added reference
+cells each model found. This count uses the same one-to-one matches, label
+selection and validation area as the overall scores.
+
+**Reading the learning curve.** Loss measures the error the model is trained
+to reduce. A falling training loss and rising validation loss can indicate
+overfitting. Check whether the retrained model also finds more cells in a
+reserved image and how many extra detections it introduces. Object F1 is
+measured before and after training. Loss values from different model families
+or training objectives are on different scales.
+
+The horizontal axis uses the steps or epochs recorded by the training
+backend. Validation can be less frequent than training. Empty entries in
+`learning_history.csv` indicate that no value was recorded at that point.
+Keep the HTML file with its accompanying plots and image previews when
+copying the report to another computer.
+
 Use **Open report folder** to find `validation_metrics.csv` under the project's
 `Training_Reports` folder. It contains the overall table followed by every
 image's results. The folder also includes the overlays, learning curve and

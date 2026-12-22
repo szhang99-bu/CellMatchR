@@ -10,66 +10,10 @@ import numpy as np
 
 from .config import load_project_config, project_tile_geometry
 from .file_paths import read_tiff
+from .training_history import learning_curve, read_history, save_history
 
 _DEFAULT_MODELS = {"cellpose": "cpsam", "microsam": "vit_b_lm",
                    "stardist": "2D_versatile_fluo"}
-
-
-def save_history(output: Path, values: dict) -> None:
-    """Keep numeric histories independent of backend-specific log formats."""
-    clean = {}
-    for key, series in values.items():
-        try:
-            clean[str(key)] = [float(value) for value in series]
-        except (TypeError, ValueError):
-            continue
-    (output / "learning_history.json").write_text(json.dumps(clean, indent=2) + "\n")
-
-
-def read_history(output: Path, backend: str) -> dict:
-    path = output / "learning_history.json"
-    if path.is_file():
-        return json.loads(path.read_text())
-    if backend != "microsam":
-        return {}
-    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
-    history = {}
-    for event_file in sorted(output.glob("logs/**/events.out.tfevents.*")):
-        accumulator = EventAccumulator(str(event_file), size_guidance={"scalars": 0})
-        accumulator.Reload()
-        for tag in accumulator.Tags().get("scalars", []):
-            history.setdefault(tag, []).extend(
-                (int(point.step), float(point.value)) for point in accumulator.Scalars(tag))
-    return {key: [value for _step, value in sorted(set(series))]
-            for key, series in history.items()}
-
-
-def learning_curve(history: dict, destination: Path) -> None:
-    import matplotlib
-    matplotlib.use("Agg")
-    from matplotlib import pyplot as plt
-
-    fig, ax = plt.subplots(figsize=(7, 4), dpi=145)
-    colors = ("#4c78a8", "#e45756", "#54a24b", "#b279a2")
-    shown = 0
-    for key in ("train/loss", "validation/loss", "train_loss", "val_loss",
-                "loss", "test_loss"):
-        series = history.get(key)
-        if not series:
-            continue
-        ax.plot(range(1, len(series) + 1), series, label=key.replace("/", " "),
-                color=colors[shown % len(colors)], linewidth=1.7)
-        shown += 1
-    if not shown:
-        ax.text(.5, .5, "No loss history was emitted by this backend",
-                transform=ax.transAxes, ha="center", va="center")
-    else:
-        ax.legend(frameon=False)
-    ax.set(xlabel="Training step / epoch", ylabel="Loss", title="Training history")
-    ax.grid(alpha=.15)
-    fig.tight_layout()
-    fig.savefig(destination)
-    plt.close(fig)
 
 
 def _predict_mask(raw: np.ndarray, backend: str, model_name: str,
@@ -155,6 +99,11 @@ def _scores(tp, fp, fn, summed_iou, threshold):
 def object_scores(predicted: np.ndarray, truth: np.ndarray,
                   threshold: float = .5) -> dict:
     """Greedy one-to-one object matching at an explicit IoU threshold."""
+    return _object_matches(predicted, truth, threshold)[0]
+
+
+def _object_matches(predicted, truth, threshold=.5):
+    """Return scores, visible truth IDs and the subset with a one-to-one match."""
     if predicted.shape != truth.shape:
         raise ValueError("Validation mask dimensions differ")
     pred_ids, pred_count = np.unique(predicted[predicted > 0], return_counts=True)
@@ -180,7 +129,20 @@ def object_scores(predicted: np.ndarray, truth: np.ndarray,
     tp = len(used_pred)
     fp = len(pred_area) - tp
     fn = len(true_area) - tp
-    return _scores(tp, fp, fn, summed_iou, threshold)
+    return _scores(tp, fp, fn, summed_iou, threshold), true_area.keys(), used_true
+
+
+def _score_field(original, trained, truth, manual_ids):
+    """Measure recovery of corrections using the same matches as the full score."""
+    before, visible, found_before = _object_matches(original, truth)
+    after, _, found_after = _object_matches(trained, truth)
+    result = {"before": before, "after": after}
+    if manual_ids is not None:
+        additions = visible & set(manual_ids)
+        result["manual_additions"] = {
+            "reference_count": len(additions), "before": len(additions & found_before),
+            "after": len(additions & found_after)}
+    return result
 
 
 def compare_scores(records: list[dict]) -> dict:
@@ -204,6 +166,10 @@ def compare_scores(records: list[dict]) -> dict:
     for key in ("validated_cell_count", "artifact_count"):
         if records and all(row.get(key) is not None for row in records):
             result[key] = sum(row[key] for row in records)
+    if records and all(row.get("manual_additions") is not None for row in records):
+        result["manual_additions"] = {
+            key: sum(row["manual_additions"][key] for row in records)
+            for key in ("reference_count", "before", "after")}
     return result
 
 
@@ -230,9 +196,12 @@ def _write_comparison_csv(path: Path, report: dict) -> None:
         writer.writerow(["Scope", "Project", "Sample", "Channel", "Validation mode",
                          "Starting model", "Retrained model", "Reference type", "ROI applied",
                          "Reference cells", "Metric", "Before", "After", "Change",
-                         "Change unit", "Validated cells", "Artifacts"])
+                         "Change unit", "Validated cells", "Artifacts",
+                         "Manual additions in reference", "Additions matched before",
+                         "Additions matched after"])
 
         def write_rows(scope, entry, comparison):
+            added = comparison.get("manual_additions", {})
             for key, label, _, _, percent in METRICS:
                 values = [comparison[stage][key] for stage in ("before", "after", "change")]
                 if percent:
@@ -244,7 +213,8 @@ def _write_comparison_csv(path: Path, report: dict) -> None:
                                  entry.get("review_level"), entry.get("roi_applied"),
                                  comparison["before"]["reference_count"], label, *values,
                                  "percentage points" if percent else "objects",
-                                 comparison.get("validated_cell_count"), comparison.get("artifact_count")])
+                                 comparison.get("validated_cell_count"), comparison.get("artifact_count"),
+                                 added.get("reference_count"), added.get("before"), added.get("after")])
 
         write_rows("Overall", {}, report["comparison"])
         for entry in report["validation"]:
@@ -275,8 +245,17 @@ def build_report(project: Path, output: Path, result: dict,
 
     folder = project / "Training_Reports" / output.name
     folder.mkdir(parents=True, exist_ok=False)
-    history = read_history(output, result["backend"])
-    learning_curve(history, folder / "learning_curve.png")
+    # A missing event log or a plotting failure must not hide the validation scores.
+    warnings = {}
+    try:
+        history = read_history(output, result["backend"])
+    except Exception as exc:
+        history = {}
+        warnings["history_error"] = str(exc)
+    try:
+        learning_curve(history, folder / "learning_curve.png")
+    except Exception as exc:
+        warnings["curve_error"] = str(exc)
     tiling = result.get("training_tiling")
     if tiling:
         tile_shape, halo = tuple(tiling["tile_shape"]), tuple(tiling["halo"])
@@ -301,8 +280,7 @@ def build_report(project: Path, output: Path, result: dict,
         if roi is not None:
             raw, truth, original, trained = (np.where(roi, image, 0)
                                              for image in (raw, truth, original, trained))
-        before = object_scores(original, truth)
-        after = object_scores(trained, truth)
+        scores = _score_field(original, trained, truth, example.get("manual_added_ids"))
         validation_overlay(raw, truth, folder / f"image_{index+1}_reviewed.png")
         validation_overlay(raw, original, folder / f"image_{index+1}_before.png")
         validation_overlay(raw, trained, folder / f"image_{index+1}_after.png")
@@ -311,9 +289,11 @@ def build_report(project: Path, output: Path, result: dict,
                         **counts,
                         "roi_applied": roi is not None,
                         "review_level": example.get("review_level", "cell_labels"),
-                        "crop": example.get("crop"), "before": before, "after": after,
+                        "crop": example.get("crop"), **scores,
                         "training_roi_alignment": example.get("training_roi_alignment", "")})
-    report = {"model": result["name"], "backend": result["backend"],
+    report = {**warnings, "model": result["name"], "backend": result["backend"],
+              "channel": result.get("channel"), "completed_at": result.get("completed_at"),
+              "segmentation_run": result.get("segmentation_run"),
               "starting_model": (result.get("starting_model_name") or base_model or
                                  _DEFAULT_MODELS.get(result["backend"], "")),
               "comparison": compare_scores(records),
@@ -337,5 +317,10 @@ def build_report(project: Path, output: Path, result: dict,
     except OSError as exc:
         # Keep the scores and previews usable even if the extra export fails.
         report["csv_error"] = str(exc)
+    try:
+        from .training_summary import write_summary
+        write_summary(folder, report)
+    except Exception as exc:
+        report["summary_error"] = str(exc)
     path.write_text(json.dumps(report, indent=2) + "\n")
     return path

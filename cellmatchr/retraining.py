@@ -866,7 +866,7 @@ def _train_cellpose(train_pairs, val_pairs, output: Path, epochs: int,
         save_path=str(output), model_name="cellmatchr_cellpose",
     )
     from .training_report import save_history
-    save_history(output, {"train_loss": loss, "val_loss": val_loss})
+    save_history(output, {"train_loss": loss, "val_loss": val_loss}, backend="cellpose")
     return str(model_path)
 
 

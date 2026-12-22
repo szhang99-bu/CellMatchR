@@ -244,8 +244,9 @@ project’s settings. Each run saves separate results and a log under
    when you have at least two corrected images. Click **Start Retraining**, then
    compare the starting and retrained models in **Training result** below the log.
    Check F1, precision, recall, mask overlap, missed cells and false positives.
-   **Open report folder** gives you `validation_metrics.csv` with overall and
-   per-image scores.
+   **Open detailed retraining report** shows the learning curve, settings,
+   overlays and how many manually added cells each model found. **Open report
+   folder** gives you the overall and per-image scores in `validation_metrics.csv`.
 
 The new model is saved separately in the shared CellMatchR model library and
 can be selected for later training or segmentation in any project. See the

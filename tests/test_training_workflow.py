@@ -509,9 +509,41 @@ class TrainingWorkflowTests(unittest.TestCase):
         precision = next(row for row in rows if row["Metric"] == "Precision (%)")
         self.assertEqual((precision["Before"], precision["Change"]), ("", ""))
         self.assertTrue((report_path.parent / "learning_curve.png").is_file())
+        self.assertTrue((report_path.parent / "learning_history.csv").is_file())
+        self.assertNotIn("summary_error", report)
+        html = report_path.with_suffix(".html").read_text(encoding="utf-8")
+        self.assertIn("Trial", html)
+        self.assertIn("learning_curve.png", html)
         self.assertTrue((report_path.parent / "image_1_reviewed.png").is_file())
         self.assertTrue((report_path.parent / "image_1_after.png").is_file())
         self.assertEqual(raw_mask.read_bytes(), before)
+
+    def test_optional_plots_and_summary_cannot_discard_validation(self):
+        project, run = self.project("report")
+        self.sample(run, "slide")
+        [entry], _ = collect_source_examples([
+            {"project": str(project), "seg_run": run.name, "channel": 1}])
+        mask = tifffile.imread(entry["mask"])
+        entry.update(manual_added_ids=[1, 2, 3], crop=(20, 350, 20, 350))
+        cropped = mask[20:350, 20:350]
+        result = dict(backend="microsam", model_path="trial", name="Trial",
+                      validation_plan={"mode": "patch"}, training_sources=[],
+                      training_samples=[], excluded_keys=[], epochs=1, advanced={})
+        with patch("cellmatchr.training_report._predict_mask",
+                   side_effect=[np.zeros_like(cropped), cropped]), \
+             patch("cellmatchr.training_report.read_history", side_effect=ValueError("corrupt")), \
+             patch("cellmatchr.training_report.learning_curve", side_effect=OSError("plot")), \
+             patch("cellmatchr.training_summary.write_summary", side_effect=OSError("html")):
+            path = build_report(project, self.root, result, [entry], "", "raw_percentile")
+        report = json.loads(path.read_text())
+        self.assertEqual([report[k] for k in ("history_error", "curve_error", "summary_error")],
+                         ["corrupt", "plot", "html"])
+        self.assertEqual(report["comparison"]["manual_additions"],
+                         {"reference_count": 1, "before": 0, "after": 1})
+        self.assertEqual(report["comparison"]["change"]["f1"], 1)
+        with (path.parent / "validation_metrics.csv").open(encoding="utf-8-sig") as stream:
+            row = next(csv.DictReader(stream))
+        self.assertEqual(row["Additions matched after"], "1")
 
     def test_scoring_respects_roi_and_crop_when_csv_export_fails(self):
         from cellmatchr.retraining import DRAWN_MASK_NAME

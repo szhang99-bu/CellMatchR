@@ -829,6 +829,10 @@ def _training_comparison(parent, report):
         line(f"All validation images   ·   {_review_count_text(scores)}", FG, FONT_BOLD)
     if "mask_correction" in levels:
         line("Some reference masks have bulk corrections only. Remaining predictions count as cells without individual verification.", YELLOW)
+    additions = scores.get("manual_additions")
+    if additions and additions["reference_count"]:
+        line(f"Manually added cells found   ·   {additions['before']:,} → {additions['after']:,} "
+             f"of {additions['reference_count']:,} in the reference", FG, FONT_BOLD)
     if labels:
         line("Detections outside the selected labels count as false positives, even if they are real cells.", YELLOW)
 
@@ -866,6 +870,10 @@ def _training_comparison(parent, report):
                  f"Recall {value(a['recall'])} → {value(b['recall'])}     "
                  f"Missed {a['missed_cell']} → {b['missed_cell']}     "
                  f"False positives {a['false_positive']} → {b['false_positive']}")
+    if report.get("summary_error"):
+        line(f"Could not create the HTML report. {report['summary_error']}", YELLOW)
+    if report.get("curve_error") or report.get("history_error"):
+        line("Loss history was unavailable or could not be plotted. The scores above still apply.", YELLOW)
     if report.get("csv_error"):
         line(f"Could not save the CSV. Scores are available in report.json. {report['csv_error']}", YELLOW)
     elif report.get("comparison"):
@@ -8178,7 +8186,7 @@ class CellMatchrLauncher:
             else:
                 _training_comparison(result_card, report)
                 if _PIL:
-                    previews = [("learning_curve.png", "Learning curve")]
+                    previews = [("learning_curve.png", "Loss during training · lower is better for this objective")]
                     for index, entry in enumerate(report.get("validation", [])[:3], 1):
                         counts = _review_count_text(entry)
                         title = f"Image {index} · Reviewed" + (f"   ·   {counts}" if counts else "")
@@ -8205,9 +8213,16 @@ class CellMatchrLauncher:
                             tk.Label(cell, image=photo, bg=CARD).pack(anchor="w")
                         except (OSError, ValueError):
                             continue
-            tk.Label(result_card, text=f"Saved report: {report_path}", bg=CARD,
-                     fg=MUTED, font=FONT, wraplength=730,
-                     justify="left").pack(anchor="w", pady=(5, 2))
+            summary = Path(report_path).with_name("report.html")
+            if summary.is_file() and not report.get("summary_error"):
+                tk.Button(result_card, text="Open detailed retraining report ↗",
+                          command=lambda: webbrowser.open(summary.resolve().as_uri()),
+                          bg=CARD, fg=ACCENT, relief="flat", cursor="hand2",
+                          font=FONT_BOLD).pack(anchor="w", pady=(5, 2))
+            else:
+                tk.Label(result_card, text=f"Saved report: {report_path}", bg=CARD,
+                         fg=MUTED, font=FONT, wraplength=730,
+                         justify="left").pack(anchor="w", pady=(5, 2))
             def open_report_folder():
                 folder = os.path.dirname(report_path)
                 try:

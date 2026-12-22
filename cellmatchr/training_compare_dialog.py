@@ -18,9 +18,9 @@ from .training_models import (brightfield_input_note, model_status, training_inp
 
 _FAMILIES = {"microsam": "Micro-SAM", "cellpose": "Cellpose", "stardist": "StarDist"}
 _NOTES = {
-    "microsam": "Micro-SAM keeps the image encoder frozen during training.",
-    "cellpose": "Cellpose-SAM accepts 2–500 epochs. The learning rate ramps up over the first 10.",
-    "stardist": "StarDist uses the model rate or 0.0001 for follow-ups. First use may set up its separate runtime.",
+    "microsam": "Micro-SAM can stop early. Its default limit is 100 epochs. The encoder stays frozen.",
+    "cellpose": "Cellpose-SAM recommends 100 epochs including a 10-epoch warm-up.",
+    "stardist": "StarDist has no published fine-tuning duration. The 20-epoch baseline is a CellMatchR trial.",
 }
 _VALIDATION = {"whole_image": "the same reserved image", "patch": "the same reserved patch",
                "automatic": "the same reserved images"}
@@ -45,7 +45,7 @@ def _suggestion(backend, brightfield, choices):
         longer = 4 if brightfield else 20
         return f"Compare {inputs} at {epochs} epochs. Then try {longer} epochs with the better input."
     if backend == "cellpose":
-        return f"Compare {inputs} at 11 epochs. Then compare 20 and 50 epochs with the better input."
+        return f"Compare {inputs} at 11 epochs. Then compare 20, 50 and 100 epochs with the better input."
     return f"Compare {inputs} at 5 epochs. Check the outlines before trying 20 epochs."
 
 

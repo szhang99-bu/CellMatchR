@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -47,7 +48,22 @@ def train_stardist(train_pairs, val_pairs, output, epochs, base_model, advanced)
 
 
 def _watch_parent():
-    if not os.read(sys.stdin.fileno(), 1):
+    fd = sys.stdin.fileno()
+    if os.name == "nt":
+        # A blocking Windows pipe read can stall StarDist's imports when
+        # another thread checks stdin. Poll for a broken pipe without reading.
+        import _winapi
+        import msvcrt
+        import time
+
+        pipe = msvcrt.get_osfhandle(fd)
+        while True:
+            try:
+                _winapi.PeekNamedPipe(pipe, 0)
+            except OSError:
+                os._exit(1)
+            time.sleep(0.25)
+    elif not os.read(fd, 1):
         os._exit(1)
 
 
@@ -124,12 +140,14 @@ def _train(StarDist2D, train_pairs, val_pairs, output, epochs, base_model, advan
     x_val, y_val = zip(*(prepared[image] for image, _ in val_pairs))
     if "loss" in settings:
         config.train_dist_loss = settings["loss"]
+    # StarDist writes config.json at construction, before train() overrides.
+    config.train_epochs = epochs
+    config.train_steps_per_epoch = max(1, math.ceil(len(x_train) / config.train_batch_size))
     trained = StarDist2D(config, name="cellmatchr_stardist",
                          basedir=str(output))
     trained.keras_model.set_weights(pretrained.keras_model.get_weights())
-    steps = (len(x_train) + config.train_batch_size - 1) // config.train_batch_size
     history = trained.train(x_train, y_train, validation_data=(x_val, y_val),
-                            epochs=epochs, steps_per_epoch=max(1, steps))
+                            epochs=epochs, steps_per_epoch=config.train_steps_per_epoch)
     if isinstance(getattr(history, "history", None), dict):
         save_history(output, history.history)
     destination = output / "cellmatchr_stardist"

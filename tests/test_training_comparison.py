@@ -62,8 +62,9 @@ class TrainingComparisonTests(unittest.TestCase):
             weights.write_text(str(number), encoding="ascii")
             report = Path(args["project"]) / "Training_Reports" / model.name / "report.json"
             report.parent.mkdir(parents=True)
+            epochs = dict(requested_epochs=args["epochs"], completed_epochs=2, selected_epoch=1)
             record = dict(model_path=str(model / relative), model_relative_path=relative,
-                          report_path=str(report), name=args["model_name"])
+                          report_path=str(report), name=args["model_name"], **epochs)
             (work / "result.json").write_text(json.dumps(record), encoding="utf-8")
             reference = 0 if outcome is None else 4
             before = dict(true_positive=0, false_positive=0, missed_cell=reference)
@@ -73,7 +74,7 @@ class TrainingComparisonTests(unittest.TestCase):
             entry = dict(sample="B", before=comparison["before"], after=comparison["after"])
             data = dict(model=args["model_name"], backend=args["backend"], validation=[entry],
                         validation_plan={"mode": args["validation_mode"]},
-                        comparison=comparison, model_path=record["model_path"])
+                        comparison=comparison, model_path=record["model_path"], **epochs)
             report.write_text(json.dumps(data), encoding="utf-8")
 
         with patch.object(self.job, "_launch", side_effect=launch):
@@ -134,6 +135,9 @@ class TrainingComparisonTests(unittest.TestCase):
         self.assertIn("No GPU memory", rows[0]["error"])
         self.assertIn("reference", rows[1]["error"])
         self.assertEqual([r.get("rank") for r in rows], [None, None, 1])
+        self.assertEqual([r["requested_epochs"] for r in rows], [t["epochs"] for t in self.trials])
+        self.assertEqual([(r["completed_epochs"], r["selected_epoch"]) for r in rows],
+                         [(None, None), (2, 1), (2, 1)])
 
     def test_no_usable_scores_does_not_publish_any_model(self):
         rows = self.run_trials(None, ValueError("Invalid mask"))

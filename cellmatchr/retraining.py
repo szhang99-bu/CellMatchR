@@ -29,6 +29,7 @@ from .file_paths import filesystem_path, read_tiff, write_json_atomically
 from .roi_editor import _find_mask, _find_raw, _prediction_baseline_path
 from .roi_review import roi_review_complete
 from .slide_roi_preview import is_drawn_slide_crop, slide_crop_mask, slide_roi_for_sample
+from .training_history import epoch_counts
 from .validation_state import get_change_state, get_validation_tsv_path, repair_id_history
 
 BACKENDS = ("microsam", "cellpose", "stardist")
@@ -39,17 +40,17 @@ PREPROCESS_MODES = ("local_bg_subtract", "local_bg_subtract_mild",
 TRAINING_PRESETS = {
     "High recall": {
         "description": "Repeat training tiles containing manually added cells. Check precision on held-out data.",
-        "epochs": 20, "learning_rate": 1e-5,
+        "epochs": 100, "learning_rate": 1e-5,
         "sampling_focus": "missed_cells",
     },
     "Default training": {
-        "description": "Use the recommended starting settings for this family. Give training tiles equal weight.",
-        "epochs": 20, "learning_rate": 1e-5,
+        "description": "Start with this family's baseline schedule. Give training tiles equal weight.",
+        "epochs": 100, "learning_rate": 1e-5,
         "sampling_focus": "none",
     },
     "High precision": {
         "description": "Repeat training tiles with artifacts or located erasures. Check recall on held-out data.",
-        "epochs": 20, "learning_rate": 1e-5,
+        "epochs": 100, "learning_rate": 1e-5,
         "sampling_focus": "rejected_cells",
     },
     "Gentle follow-up": {
@@ -80,12 +81,15 @@ def training_recipe(backend: str, preset: str) -> dict:
     if backend not in BACKENDS or preset not in TRAINING_PRESETS:
         raise ValueError("Choose a supported training family and preset")
     recipe = TRAINING_PRESETS[preset].copy()
+    # Both the Cellpose-SAM guide and micro_sam.training.train_sam use
+    # 100 epochs. Micro-SAM can stop early. Short runs are local presets.
     if backend == "cellpose":
-        # Cellpose-SAM ramps from zero over ten epochs and logs at epoch 11.
+        # Include the first validation after the ten-epoch ramp in short runs.
         recipe["epochs"] = max(11, recipe["epochs"])
     elif backend == "stardist":
-        # Omit the override to preserve a pretrained StarDist config's rate.
-        recipe["learning_rate"] = 1e-4 if preset.endswith("follow-up") else None
+        # StarDist issue #172 suggests trying 1e-5 for transfer learning.
+        # There is no upstream duration for fine-tuning a pretrained model.
+        recipe["epochs"] = min(20, recipe["epochs"])
     return recipe
 
 
@@ -165,7 +169,8 @@ def export_trained_model(record: dict, destination: str) -> Path:
         else:
             shutil.copy2(source, checkpoint)
         portable_fields = ("name", "backend", "channel", "preprocess", "microsam_architecture",
-                           "suggested_inference", "completed_at", "epochs", "training_rounds",
+                           "suggested_inference", "completed_at", "epochs", "requested_epochs",
+                           "completed_epochs", "selected_epoch", "training_rounds",
                            "recorded_epochs", "history_complete", "selected_cell_labels",
                            "training_tiling")
         manifest = {key: record[key] for key in portable_fields if key in record}
@@ -945,7 +950,7 @@ def _train_cellpose(train_pairs, val_pairs, output: Path, epochs: int,
         test_data=x_val, test_labels=y_val, n_epochs=epochs,
         learning_rate=settings.get("learning_rate", 1e-5),
         batch_size=settings.get("batch_size", 1),
-        bsize=256, min_train_masks=1, channel_axis=-1,
+        weight_decay=0.1, bsize=256, min_train_masks=1, channel_axis=-1,
         save_path=str(output), model_name="cellmatchr_cellpose",
     )
     from .training_report import save_history
@@ -1008,7 +1013,7 @@ def _train_microsam(train_pairs, val_pairs, output: Path, epochs: int,
         name="cellmatchr_microsam", model_type=model_type,
         train_loader=loader(train_pairs, True),
         val_loader=loader(val_pairs, False),
-        n_epochs=epochs, n_sub_iteration=2, n_objects_per_batch=4,
+        n_epochs=epochs, early_stopping=10, n_sub_iteration=2, n_objects_per_batch=4,
         checkpoint_path=checkpoint, with_segmentation_decoder=True,
         freeze=["image_encoder"] if settings.get("freeze_encoder", True) else [],
         lr=settings.get("learning_rate", 1e-5), save_root=str(output),
@@ -1145,9 +1150,14 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
                        if os.path.normcase(os.path.realpath(model["model_path"])) == starting_path),
                       None)
     prior_rounds = int(parent.get("training_rounds") or 1) if parent else 0
-    prior_epochs = int(parent.get("recorded_epochs") or parent.get("epochs") or 0) if parent else 0
-    history_complete = (not custom_base if parent is None
-                        else bool(parent.get("history_complete", parent.get("epochs") is not None)))
+    prior_epochs = 0
+    history_complete = not custom_base
+    # Legacy Micro-SAM entries added the requested count even after early
+    # stopping. Leave those rounds unverified instead of carrying forward an
+    # inflated total. An explicit null in a new record is also unknown.
+    if parent and (backend != "microsam" or "completed_epochs" in parent):
+        prior_epochs = int(parent.get("recorded_epochs", parent.get("epochs")) or 0)
+        history_complete = prior_epochs > 0 and bool(parent.get("history_complete", True))
 
     output_root = output_root or model_library_root()
     output_root.mkdir(parents=True, exist_ok=True)
@@ -1197,6 +1207,10 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
               flush=True)
         trainer_settings = dict(advanced, tile_shape=tile_shape)
         path = TRAINERS[backend](train_pairs, val_pairs, output, epochs, base_model, trainer_settings)
+        counts = epoch_counts(output, backend, epochs)
+        completed = counts["completed_epochs"]
+        print(f"[EPOCHS] Requested {epochs}, completed {completed or 'unknown'}, "
+              f"selected {counts['selected_epoch'] or 'unknown'}.", flush=True)
         result = {"backend": backend, "model_path": path, "channel": channel,
                   "model_relative_path": str(Path(path).relative_to(output)),
                   "name": model_name or f"{backend} channel {channel} {timestamp}",
@@ -1204,10 +1218,10 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
                   "starting_model_name": parent["name"] if parent else base_model,
                   "parent_model_path": parent["model_path"] if parent else "",
                   "training_rounds": prior_rounds + 1,
-                  "recorded_epochs": prior_epochs + epochs,
-                  "history_complete": history_complete,
+                  "recorded_epochs": (prior_epochs + (completed or 0)) or None,
+                  "history_complete": history_complete and completed is not None,
                   "segmentation_run": seg_run, "preprocess": preprocess_mode,
-                  "epochs": epochs, "advanced": advanced,
+                  "epochs": epochs, **counts, "advanced": advanced,
                   "repeated_training_tiles": len(train_pairs) - train_tile_count,
                   "training_tiling": {"tile_shape": list(tile_shape), "halo": list(halo),
                                       "training_tiles": train_tile_count,
@@ -1258,6 +1272,7 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
                 result["report_error"] = f"{type(exc).__name__}: {exc}"
                 report_path.write_text(json.dumps({
                     "status": "report_error", "model_path": path,
+                    "epochs": epochs, **counts,
                     "message": result["report_error"], "validation_plan": split,
                     "training_tiling": result["training_tiling"],
                     "training_sources": result["training_sources"],
@@ -1278,7 +1293,7 @@ def main() -> None:
     parser.add_argument("--seg-run", required=True)
     parser.add_argument("--channel", type=int, required=True)
     parser.add_argument("--backend", choices=BACKENDS, required=True)
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, help="Defaults to the family's standard training schedule")
     parser.add_argument("--base-model", default="")
     parser.add_argument("--preprocess", default="local_bg_subtract")
     parser.add_argument("--model-name", default="")
@@ -1304,6 +1319,8 @@ def main() -> None:
     parser.add_argument("--patch-target-incorrect", type=int,
                         default=DEFAULT_PATCH_TARGET_INCORRECT)
     args = parser.parse_args()
+    if args.epochs is None:
+        args.epochs = training_recipe(args.backend, "Default training")["epochs"]
     advanced = {key: getattr(args, key) for key in
                 ("learning_rate", "batch_size", "patch_size", "validation_percent",
                  "loss", "sampling_focus")

@@ -9,8 +9,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .config import PREPROCESS_LABELS
-from .training_report import METRICS
-from .training_summary import _CSS, _change, _pairs, _table, _text, _value
+from .training_report import METRICS, epoch_settings
+from .training_summary import _CSS, _EPOCH_NOTE, _change, _pairs, _table, _text, _value
 
 
 def _report_link(folder, path):
@@ -38,9 +38,11 @@ def _csv_cell(value):
 
 
 def _csv_row(row, mode, link):
+    epochs = epoch_settings(row)
     result = {"Rank": row.get("rank"), "Run": row["number"], "Model": row["name"],
               "Status": row["status"], "Family": row["backend"], "Starting model": row["base"],
-              "Preset": row["preset"], "Preprocessing": row["preprocess"], "Epochs": row["epochs"],
+              "Preset": row["preset"], "Preprocessing": row["preprocess"],
+              "Epochs": epochs.pop("Epochs requested"),
               "Advanced settings": json.dumps(row.get("advanced") or {}, ensure_ascii=False),
               "Validation mode": mode}
     comparison = row.get("comparison") or {}
@@ -52,6 +54,7 @@ def _csv_row(row, mode, link):
             result[f"{label} {stage}"] = comparison.get(stage, {}).get(key)
     result["Report"] = link
     result["Error"] = row.get("error")
+    result.update(epochs)
     return result
 
 
@@ -62,7 +65,7 @@ def _run_details(row, link):
         "Starting model": row["base"],
         "Preset": row["preset"],
         "Preprocessing": PREPROCESS_LABELS.get(row["preprocess"], row["preprocess"]),
-        "Epochs requested": row["epochs"],
+        **epoch_settings(row),
     }
     for key, value in (row.get("advanced") or {}).items():
         label = key.replace("_", " ").capitalize()
@@ -134,8 +137,9 @@ calculating scores. Step 3 size, shape and intensity filters were off for every 
 Check the selected model on previously unseen, fully reviewed images, ideally from different subjects.
 Incomplete annotations can make real cells appear to be false positives.</p>
 </section><section id="details"><h2>Run settings and reports</h2>
+<p>{_EPOCH_NOTE}</p>
 <p class="caption">The comparison.csv file in this folder includes before and after scores
-and their changes. It stores rates as fractions from 0 to 1.</p>""")
+and their changes. It stores rates as fractions from 0 to 1. Its Epochs column gives the requested count.</p>""")
     parts.extend(details)
     parts.append("</section></main></body></html>")
     (folder / "comparison.html").write_text("\n".join(parts), encoding="utf-8")

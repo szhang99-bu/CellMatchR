@@ -11,6 +11,8 @@ import csv
 import json
 import math
 from pathlib import Path
+import pickletools
+import zipfile
 
 import numpy as np
 
@@ -97,6 +99,60 @@ def read_history(output: Path, backend: str) -> dict:
         return _history(json.loads(path.read_text(encoding="utf-8")), backend)
     files = sorted(output.glob("logs/**/events.out.tfevents.*")) if backend == "microsam" else []
     return _tensorboard_history(files) if files else {}
+
+
+def _microsam_epochs(output: Path) -> tuple[int, int]:
+    """Read torch-em's two zero-based counters without unpickling the dataset or tensors."""
+    path = output / "checkpoints" / "cellmatchr_microsam" / "latest.pt"
+    with zipfile.ZipFile(path) as checkpoint:
+        entry = next(name for name in checkpoint.namelist() if name.endswith("/data.pkl"))
+        with checkpoint.open(entry) as stream:
+            header = stream.read(4096)
+    # DefaultTrainer writes these scalars before the model state, validation
+    # having finished but the epoch counter not yet incremented. Only accept
+    # the known leading dictionary fields, never similarly named nested data.
+    values = (value for op, value, _ in pickletools.genops(header)
+              if op.name not in {"PROTO", "FRAME", "EMPTY_DICT", "MARK", "BINPUT", "MEMOIZE"})
+    counters = {}
+    for key in ("iteration", "epoch", "best_epoch"):
+        if next(values) != key:
+            raise ValueError("Unexpected Micro-SAM checkpoint layout")
+        count = next(values)
+        if type(count) is not int or count < 0:
+            raise ValueError(f"Invalid Micro-SAM {key}")
+        counters[key] = count
+    return counters["epoch"] + 1, counters["best_epoch"] + 1
+
+
+def epoch_counts(output: Path, backend: str, requested: int) -> dict:
+    """Describe one successfully returned run. Missing evidence leaves a count unknown."""
+    completed = selected = None
+    try:
+        if backend == "microsam":
+            completed, selected = _microsam_epochs(output)
+        elif backend == "cellpose":
+            # train_seg always finishes its fixed loop and saves the final
+            # weights on success. Validation is only sampled intermittently.
+            losses = read_history(output, backend).get("train_loss")
+            completed = selected = len(losses) if losses is not None else requested
+        elif backend == "stardist":
+            history = read_history(output, backend)
+            completed = len(history.get("loss", [])) or None
+            validation = history.get("val_loss", [])
+            # CSBDeep's standard checkpoint retains the first minimum of
+            # val_loss. Custom models can disable or rename this checkpoint.
+            if (completed and len(validation) == completed
+                    and (output / "cellmatchr_stardist" / "weights_best.h5").is_file()):
+                scores = ((loss, i) for i, loss in enumerate(validation, 1) if loss is not None)
+                _, selected = min(scores, default=(None, None))
+    except Exception as exc:
+        # A missing or unreadable history must not prevent saving the model.
+        print(f"[WARNING] Could not read {backend} epoch history ({type(exc).__name__}).", flush=True)
+    if completed is None or not 1 <= completed <= requested:
+        completed = selected = None
+    elif selected is not None and not 1 <= selected <= completed:
+        selected = None
+    return {"requested_epochs": requested, "completed_epochs": completed, "selected_epoch": selected}
 
 
 _TITLES = {

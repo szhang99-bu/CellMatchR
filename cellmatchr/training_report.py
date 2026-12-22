@@ -195,16 +195,24 @@ def _review_counts(example, labels, roi):
     }
 
 
+def epoch_settings(record: dict) -> dict:
+    """Use per-run counts. The legacy 'epochs' field holds the request."""
+    return {"Epochs requested": record.get("requested_epochs", record.get("epochs")),
+            "Epochs completed": record.get("completed_epochs"),
+            "Selected epoch": record.get("selected_epoch")}
+
+
 def _write_comparison_csv(path: Path, report: dict) -> None:
     """Mirror the comparison table in a spreadsheet, followed by each field."""
     with path.open("w", newline="", encoding="utf-8-sig") as out:
         writer = csv.writer(out)
+        epochs = epoch_settings(report)
         writer.writerow(["Scope", "Project", "Sample", "Channel", "Validation mode",
                          "Starting model", "Retrained model", "Reference type", "ROI applied",
                          "Reference cells", "Metric", "Before", "After", "Change",
                          "Change unit", "Validated cells", "Artifacts",
                          "Manual additions in reference", "Additions matched before",
-                         "Additions matched after"])
+                         "Additions matched after", *epochs])
 
         def write_rows(scope, entry, comparison):
             added = comparison.get("manual_additions", {})
@@ -220,7 +228,8 @@ def _write_comparison_csv(path: Path, report: dict) -> None:
                                  comparison["before"]["reference_count"], label, *values,
                                  "percentage points" if percent else "objects",
                                  comparison.get("validated_cell_count"), comparison.get("artifact_count"),
-                                 added.get("reference_count"), added.get("before"), added.get("after")])
+                                 added.get("reference_count"), added.get("before"), added.get("after"),
+                                 *epochs.values()])
 
         write_rows("Overall", {}, report["comparison"])
         for entry in report["validation"]:
@@ -322,6 +331,9 @@ def build_report(project: Path, output: Path, result: dict,
               "training_roi_warnings": result.get("training_roi_warnings", []),
               "selected_cell_labels": result.get("selected_cell_labels", []),
               "excluded_keys": result["excluded_keys"], "epochs": result["epochs"],
+              "requested_epochs": result.get("requested_epochs", result["epochs"]),
+              "completed_epochs": result.get("completed_epochs"),
+              "selected_epoch": result.get("selected_epoch"),
               "unfinished_review": result.get("unfinished_review", []),
               "allow_completed_only": result.get("allow_completed_only", False),
               "skipped": result.get("skipped", []),

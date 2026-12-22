@@ -71,6 +71,18 @@ class TrainingRankingTests(unittest.TestCase):
         self.assertIn("keep all trained models", page)
         self.assertIn("other parts of that image", page)
 
+    def test_epoch_metadata_keeps_legacy_requests_and_unknown_outcomes_separate(self):
+        page, data = self.render([
+            dict(self.run, requested_epochs=5, completed_epochs=4, selected_epoch=2),
+            dict(self.run, number=2, rank=None, status="Failed", comparison=None),
+        ])
+        self.assertEqual([(r["Epochs"], r["Epochs completed"], r["Selected epoch"]) for r in data],
+                         [("5", "4", "2"), ("5", "", "")])
+        for text in ("Epochs requested</dt><dd>5", "Epochs completed</dt><dd>4",
+                     "Selected epoch</dt><dd>2", "Selected epoch</dt><dd>—",
+                     "CellMatchR measures F1 after training"):
+            self.assertIn(text, page)
+
     def test_no_valid_scores_or_missing_reports(self):
         run = dict(self.run, comparison=None, rank=None, status="Failed",
                    report_path=str(self.folder.parent / "Missing" / "report.json"))

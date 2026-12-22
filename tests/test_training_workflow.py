@@ -479,7 +479,8 @@ class TrainingWorkflowTests(unittest.TestCase):
         result = {"backend": "microsam", "model_path": str(model),
                   "name": "Trial", "microsam_architecture": "vit_l", "validation_plan": {"mode": "whole_image"},
                   "training_sources": [], "training_samples": [],
-                  "excluded_keys": [], "epochs": 2, "advanced": {}}
+                  "excluded_keys": [], "epochs": 20, "advanced": {},
+                  "requested_epochs": 20, "completed_epochs": 2, "selected_epoch": 1}
         raw_mask = next(folder.glob("*_predict_original_ch1*.tif"))
         before = raw_mask.read_bytes()
         labels = tifffile.imread(raw_mask)
@@ -488,6 +489,8 @@ class TrainingWorkflowTests(unittest.TestCase):
             report_path = build_report(project, output, result, examples,
                                        "vit_l_lm", "raw_percentile")
         report = json.loads(report_path.read_text())
+        self.assertEqual([report[k] for k in ("epochs", "requested_epochs", "completed_epochs",
+                                              "selected_epoch")], [20, 20, 2, 1])
         self.assertEqual(report["validation"][0]["before"]["missed_cell"], 2)
         self.assertEqual(report["validation"][0]["validated_cell_count"], 2)
         self.assertEqual(report["validation"][0]["artifact_count"], 1)
@@ -505,6 +508,8 @@ class TrainingWorkflowTests(unittest.TestCase):
         with (report_path.parent / "validation_metrics.csv").open(encoding="utf-8-sig") as stream:
             rows = list(csv.DictReader(stream))
         self.assertEqual({row["Scope"] for row in rows}, {"Overall", "Image"})
+        self.assertEqual({(row["Epochs requested"], row["Epochs completed"], row["Selected epoch"])
+                          for row in rows}, {("20", "2", "1")})
         self.assertEqual({(row["Validated cells"], row["Artifacts"]) for row in rows}, {("2", "1")})
         f1 = next(row for row in rows if row["Metric"] == "F1 score (%)" and row["Scope"] == "Image")
         self.assertEqual(float(f1["Change"]), 80)
@@ -517,6 +522,9 @@ class TrainingWorkflowTests(unittest.TestCase):
         self.assertNotIn("summary_error", report)
         html = report_path.with_suffix(".html").read_text(encoding="utf-8")
         self.assertIn("Trial", html)
+        self.assertIn("<strong>2 of 20</strong>", html)
+        self.assertIn("Selected epoch 1", html)
+        self.assertIn("CellMatchR measures F1 after training", html)
         self.assertIn("learning_curve.png", html)
         self.assertTrue((report_path.parent / "image_1_reviewed.png").is_file())
         self.assertTrue((report_path.parent / "image_1_after.png").is_file())
@@ -548,6 +556,8 @@ class TrainingWorkflowTests(unittest.TestCase):
         with (path.parent / "validation_metrics.csv").open(encoding="utf-8-sig") as stream:
             row = next(csv.DictReader(stream))
         self.assertEqual(row["Additions matched after"], "1")
+        self.assertEqual((row["Epochs requested"], row["Epochs completed"], row["Selected epoch"]),
+                         ("1", "", ""))
 
     def test_scoring_respects_roi_and_crop_when_csv_export_fails(self):
         from cellmatchr.retraining import DRAWN_MASK_NAME

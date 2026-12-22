@@ -8,7 +8,11 @@ from pathlib import Path
 
 from .config import PREPROCESS_LABELS
 from .training_history import series_labels
-from .training_report import METRICS, compare_scores
+from .training_report import METRICS, compare_scores, epoch_settings
+
+
+_EPOCH_NOTE = ("Epochs start at 1 for each run. CellMatchR measures F1 after training "
+               "using the weights from the selected epoch. Another epoch might have scored higher.")
 
 
 _CSS = """
@@ -207,6 +211,13 @@ def _history_table(history):
 def _learning(folder, report):
     history = report.get("history") or {}
     parts = ['<section id="learning"><h2>Learning curve</h2>']
+    requested = report.get("requested_epochs", report.get("epochs"))
+    completed, selected = report.get("completed_epochs"), report.get("selected_epoch")
+    if completed is not None and requested is not None:
+        parts.append(f"<p>The trainer completed <strong>{_text(completed)} of {_text(requested)}</strong> "
+                     "requested epochs.</p>")
+    if selected is not None:
+        parts.append(f'<p><strong>Selected epoch {_text(selected)}</strong> · {_EPOCH_NOTE}</p>')
     for key in ("history_error", "curve_error"):
         if report.get(key):
             parts.append(f'<p class="notice">{_text(report[key])}</p>')
@@ -283,7 +294,7 @@ def _settings(report):
     settings = {
         "Model family": families.get(report["backend"], report["backend"]),
         "Starting model": report.get("starting_model"),
-        "Epochs requested": report.get("epochs"),
+        **epoch_settings(report),
         "Preprocessing": PREPROCESS_LABELS.get(report.get("preprocess"), report.get("preprocess")),
         "Target labels": ", ".join(report.get("selected_cell_labels", [])) or "All kept cells",
     }

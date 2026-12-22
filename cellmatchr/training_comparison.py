@@ -219,7 +219,8 @@ class ComparisonJob:
                 break
             suffix = f" {number:02d} {trial['backend']} {seed:08x}"
             name = common["model_name"][:60-len(suffix)].rstrip() + suffix
-            row = dict(trial, number=number, name=name, status="Failed")
+            row = dict(trial, number=number, name=name, status="Failed",
+                       requested_epochs=trial["epochs"], completed_epochs=None, selected_epoch=None)
             rows.append(row)
             log(f"[{number}/{len(trials)}] {trial['base']} · {trial['preset']} · {trial['preprocess']}")
             work = root / str(number)
@@ -232,7 +233,9 @@ class ComparisonJob:
                     row["status"] = "Canceled"
                     break
                 result = _read(work / "result.json")
-                row.update(report_path=result["report_path"], status="Unscored")
+                row.update(report_path=result["report_path"], status="Unscored",
+                           completed_epochs=result.get("completed_epochs"),
+                           selected_epoch=result.get("selected_epoch"))
                 report = _read(row["report_path"])
                 if keep_all:
                     _save_model(work, row, root.parent)

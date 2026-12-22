@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from pathlib import Path
+import pickle
 import tempfile
 import unittest
+from unittest.mock import patch
+import zipfile
 
+import numpy as np
 from PIL import Image
+import tifffile
 
-from cellmatchr.training_history import series_labels
+from cellmatchr.retraining import export_trained_model, list_trained_models, train_model
+from cellmatchr.training_history import epoch_counts, series_labels
 from cellmatchr.training_report import learning_curve, read_history, save_history
 
 
@@ -27,6 +34,77 @@ class TrainingHistoryTests(unittest.TestCase):
         with self.curve.with_name("learning_history.csv").open(encoding="utf-8-sig") as stream:
             return list(csv.DictReader(stream))
 
+    def checkpoint(self, output, epoch, best_epoch, protocol=2):
+        folder = output / "checkpoints" / "cellmatchr_microsam"
+        folder.mkdir(parents=True, exist_ok=True)
+        state = dict(iteration=70000, epoch=epoch, best_epoch=best_epoch,
+                     model_state={"epoch": 0, "data": b"x" * 8192})
+        with zipfile.ZipFile(folder / "latest.pt", "w") as archive:
+            archive.writestr("latest/data.pkl", pickle.dumps(state, protocol=protocol))
+
+    def test_microsam_checkpoint_is_zero_based_and_rejects_unverified_counts(self):
+        for data, expected in ((None, (None, None)), ((0, 0, 2), (1, 1)),
+                               ((299, 285, 4), (300, 286)), ((500, 0, 2), (None, None)),
+                               ((7, 8, 2), (8, None))):
+            with self.subTest(checkpoint=data):
+                if data:
+                    self.checkpoint(self.folder, *data)
+                self.assertEqual(epoch_counts(self.folder, "microsam", 500),
+                                 dict(requested_epochs=500, completed_epochs=expected[0],
+                                      selected_epoch=expected[1]))
+        checkpoint = self.folder / "checkpoints" / "cellmatchr_microsam" / "latest.pt"
+        checkpoint.write_bytes(b"incomplete")
+        self.assertEqual(epoch_counts(self.folder, "microsam", 100),
+                         dict(requested_epochs=100, completed_epochs=None, selected_epoch=None))
+
+    def test_early_stopping_survives_follow_up_export_and_report_failure(self):
+        for i, name in enumerate(("a", "b")):
+            sample = self.folder / "Segmentation" / name
+            review = sample / "ROI Validation Results"
+            review.mkdir(parents=True)
+            image = np.arange(256, dtype=np.uint16).reshape(16, 16)
+            tifffile.imwrite(sample / f"{name}_split_ch1.tif", image + i)
+            tifffile.imwrite(sample / f"{name}_predict_original_ch1_sam.tif", (image < 32).astype(np.uint32))
+            (review / "roi_verification_results_ch1.tsv").write_text("ROI_ID\tDecision\n1\tYES\n")
+            (review / "_validation_complete_ch1").touch()
+
+        def train(train_pairs, val_pairs, output, epochs, base, settings):
+            self.checkpoint(output, 14, 3)
+            path = output / "model.pth"
+            path.touch()
+            return str(path)
+
+        with patch.dict(os.environ, CELLMATCHR_MODEL_LIBRARY=str(self.folder / "models")), \
+             patch.dict("cellmatchr.retraining.TRAINERS", {"microsam": train}), \
+             patch("cellmatchr.training_report.build_report", side_effect=RuntimeError("report failed")):
+            args = (str(self.folder), "Segmentation", 1, "microsam", 100)
+            first = train_model(*args, "vit_b_lm", generate_report=True)
+            record, = list_trained_models("", "microsam")
+            manifest = export_trained_model(record, str(self.folder)) / "model.json"
+            second = train_model(*args, first["model_path"])
+            self.assertEqual(second["recorded_epochs"], 30)
+            self.assertTrue(second["history_complete"])
+            for data in (first, record, json.loads(manifest.read_text()), second,
+                         json.loads(Path(first["report_path"]).read_text())):
+                self.assertEqual((data["epochs"], data["requested_epochs"], data["completed_epochs"],
+                                  data["selected_epoch"]), (100, 100, 15, 4))
+            # A legacy parent may have recorded 100 even if it stopped at 15.
+            record.pop("completed_epochs")
+            record["recorded_epochs"] = 100
+            with patch("cellmatchr.retraining.list_trained_models", return_value=[record]):
+                legacy = train_model(*args, first["model_path"])
+            self.assertEqual(legacy["recorded_epochs"], 15)
+            self.assertFalse(legacy["history_complete"])
+
+    def test_stardist_requires_evidence_of_best_weights_and_uses_first_minimum(self):
+        save_history(self.folder, {"loss": [1., .5, .3], "val_loss": [.4, .2, .2]})
+        self.assertEqual(epoch_counts(self.folder, "stardist", 10),
+                         dict(requested_epochs=10, completed_epochs=3, selected_epoch=None))
+        model = self.folder / "cellmatchr_stardist"
+        model.mkdir()
+        (model / "weights_best.h5").touch()
+        self.assertEqual(epoch_counts(self.folder, "stardist", 10)["selected_epoch"], 2)
+
     def test_cellpose_omits_placeholders_but_keeps_measured_zeros(self):
         val = [0.] * 21
         val[0], val[5], val[20] = 2.0, 1.0, .5
@@ -35,6 +113,8 @@ class TrainingHistoryTests(unittest.TestCase):
         self.path.write_text(json.dumps(raw))
         old = read_history(self.folder, "cellpose")
         save_history(self.folder, raw, backend="cellpose")
+        self.assertEqual(epoch_counts(self.folder, "cellpose", 21),
+                         dict(requested_epochs=21, completed_epochs=21, selected_epoch=21))
         history = read_history(self.folder, "cellpose")
         self.assertEqual(old, history)
         self.assertEqual([step for step, v in zip(history["_steps"]["val_loss"],
@@ -47,6 +127,8 @@ class TrainingHistoryTests(unittest.TestCase):
         rows = self.rows()
         self.assertEqual(rows[1]["val_loss"], "")
         self.assertEqual(rows[10]["val_loss"], "0.0")
+        save_history(self.folder, {"train_loss": [1.] * 20, "val_loss": val[:20]}, backend="cellpose")
+        self.assertEqual(epoch_counts(self.folder, "cellpose", 20)["selected_epoch"], 20)
 
     def test_stardist_components_and_nonfinite_gaps(self):
         save_history(self.folder, {"loss": [1., float("nan"), .5],

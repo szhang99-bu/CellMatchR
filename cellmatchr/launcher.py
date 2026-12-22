@@ -7454,7 +7454,7 @@ class CellMatchrLauncher:
             default_model_name[0] = replacement
         backend_var.trace_add("write", refresh_default_model_name)
         channel_var.trace_add("write", refresh_default_model_name)
-        epochs_var = tk.StringVar(value="20")
+        epochs_var = tk.StringVar()
         from .training_models import (brightfield_input_note, model_status, project_preprocessing,
                                       training_input_choices, training_models)
         brightfield = is_brightfield(self.config)
@@ -7582,11 +7582,13 @@ class CellMatchrLauncher:
             rate = recipe["learning_rate"]
             advanced_vars["learning_rate"].set(str(rate) if rate is not None else "")
             family = backend_var.get()
-            schedule.config(text=f"Preset · {recipe['epochs']} epochs  ·  "
-                            + (f"Target learning rate {rate:g}" if rate is not None else "Model learning rate")
-                            + {"microsam": "  ·  Frozen encoder by default",
+            duration = f"{recipe['epochs']} epochs"
+            if family == "microsam":
+                duration = "Up to " + duration
+            schedule.config(text=f"Preset · {duration}  ·  Target learning rate {rate:g}"
+                            + {"microsam": "  ·  Early stopping enabled",
                                "cellpose": "  ·  Includes 10 warm-up epochs",
-                               "stardist": "  ·  StarDist distance loss"}[family])
+                               "stardist": "  ·  CellMatchR trial schedule"}[family])
             sampling_focus_var.set(recipe["sampling_focus"])
 
         schedule = tk.Label(preset_card, bg=CARD, fg=ACCENT, font=FONT_BOLD)
@@ -7594,7 +7596,7 @@ class CellMatchrLauncher:
         backend_var.trace_add("write", apply_preset)
         apply_preset()
         advanced_labels = (
-            ("Learning rate:", "learning_rate", "default: Cellpose/Micro-SAM 1e-5; StarDist model default"),
+            ("Learning rate:", "learning_rate", "Blank uses the trainer's own rate"),
             ("Batch size:", "batch_size", "blank = 1"),
         )
         for index, (caption, key, hint) in enumerate(advanced_labels):
@@ -7698,7 +7700,10 @@ class CellMatchrLauncher:
                     records[iid] = record
                     rounds = record.get("training_rounds", 1)
                     epochs = record.get("recorded_epochs", record.get("epochs"))
-                    if epochs is None:
+                    if record["backend"] == "microsam" and "completed_epochs" not in record:
+                        requested = record.get("epochs")
+                        epochs_text = f"{requested} requested" if requested else "Unknown"
+                    elif epochs is None:
                         epochs_text = "Unknown"
                     else:
                         epochs_text = str(epochs)

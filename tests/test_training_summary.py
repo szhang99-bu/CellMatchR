@@ -73,6 +73,15 @@ class TrainingSummaryTests(unittest.TestCase):
         self.assertIn("Skipped &lt;1&gt;", page)
         self.assertNotIn(str(self.folder), page)
 
+    def test_old_reports_do_not_infer_completion_from_requests_or_validation_logs(self):
+        self.report.update(epochs=20, recorded_epochs=35,
+                           history={"val_loss": [.4, .3, .2], "_steps": {"val_loss": [1, 6, 11]}})
+        page = self.render()
+        self.assertIn("Epochs requested</dt><dd>20</dd>", page)
+        self.assertIn("Epochs completed</dt><dd>—</dd>", page)
+        self.assertIn("Selected epoch</dt><dd>—</dd>", page)
+        self.assertNotIn("trainer completed", page)
+
     def test_overlapping_fields_and_export_errors(self):
         self.report.update(history_error="Missing & incomplete", curve_error="Plot unavailable",
                            csv_error="Permission denied", history={"_notes": ["Empty history"]})

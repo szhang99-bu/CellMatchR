@@ -163,6 +163,9 @@ class StarDistRoutingTests(unittest.TestCase):
             self.assertEqual(images[0].shape, (112, 128))
             self.assertTrue(np.all(images[0][:109] == 1) and np.all(images[0][109:] == 0))
             self.assertTrue(np.all(labels[0][:109] == 1) and np.all(labels[0][109:] == 0))
+            # Release mapped tiles before Windows removes the temporary directory.
+            trained[0].train.reset_mock()
+            del images, labels
 
 
 class ReviewedTrainingDataTests(unittest.TestCase):

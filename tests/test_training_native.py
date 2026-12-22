@@ -77,13 +77,14 @@ class NativeTrainingTest(unittest.TestCase):
             return str(path)
 
         def predict(image, **kwargs):
-            predicted.append(image.copy())
+            predicted.append(np.array(image, copy=True))
             return (self.mask.copy(),)
 
         with patch.dict(rt.TRAINERS, {"cellpose": train}), \
              patch("cellpose.models.CellposeModel") as model, \
              patch.object(seg, "preprocess_tile_for_sam", side_effect=AssertionError("converted input")):
-            model.return_value.eval.side_effect = predict
+            # A mock's call history would hold the mapped TIFF open on Windows.
+            model.return_value.eval = predict
             result = rt.train_model(str(self.project), self.run.name, 0, "cellpose", 11,
                                     preprocess_mode="native", output_root=self.project / "models",
                                     generate_report=True)

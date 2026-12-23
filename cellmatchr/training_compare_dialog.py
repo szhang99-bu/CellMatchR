@@ -12,16 +12,11 @@ from .launcher import (ACCENT, ACTIVE, BG, CARD, FG, FONT, FONT_BOLD, FONT_CARD_
                        FONT_TITLE, GREEN, SECONDARY_FG, YELLOW, _validate_microsam_checkpoint)
 from .retraining import TRAINING_PRESETS, list_trained_models, training_recipe
 from .training_comparison import make_trial
-from .training_models import (brightfield_input_note, model_status, training_input_choices,
-                              training_models)
+from .training_models import (brightfield_input_note, model_status, schedule_note,
+                              training_input_choices, training_models)
 
 
 _FAMILIES = {"microsam": "Micro-SAM", "cellpose": "Cellpose", "stardist": "StarDist"}
-_NOTES = {
-    "microsam": "Micro-SAM can stop early. Its default limit is 100 epochs. The encoder stays frozen.",
-    "cellpose": "Cellpose-SAM recommends 100 epochs including a 10-epoch warm-up.",
-    "stardist": "StarDist has no published fine-tuning duration. The 20-epoch baseline is a CellMatchR trial.",
-}
 _VALIDATION = {"whole_image": "the same reserved image", "patch": "the same reserved patch",
                "automatic": "the same reserved images"}
 
@@ -41,16 +36,12 @@ def _suggestion(backend, brightfield, choices):
             "stardist": "percentile scaling with mild background subtraction",
         }[backend]
     if backend == "microsam":
-        if brightfield:
-            return (f"Compare {inputs} at 5 epochs. With the better input, try limits of 5, 12, 100. "
-                    "Check whether any run beats the starting model.")
-        return f"Compare {inputs} at 5 epochs. Then try 20 epochs with the better input."
+        return (f"Compare {inputs} at 5 epochs. Then try limits of 5, 20, 100 with the better input. "
+                "Compare selected checkpoints against the starting model.")
     if backend == "cellpose":
-        if brightfield:
-            return (f"Use 11 epochs to check setup only. Compare {inputs} at 30 epochs. "
-                    "With the better input, try 30, 40, 100 and compare validation F1.")
-        return f"Compare {inputs} at 11 epochs. Then compare 20, 50 and 100 epochs with the better input."
-    return f"Compare {inputs} at 5 epochs. Check the outlines before trying 20 epochs."
+        return (f"Compare {inputs} in separate 40-epoch runs. "
+                "With the better input, try 30, 40, 100 and compare validation F1.")
+    return f"Compare {inputs} at 1 epoch. Check outlines and recall before trying 2 and 5 epochs."
 
 
 def _epoch_choices(raw, backend):
@@ -217,27 +208,15 @@ class _TrialDialog(tk.Toplevel):
             self.family_inputs[self.backend] = (
                 {key for key, value in self.modes.items() if value.get()}, self.epochs.get())
         backend = self.backend = tuple(_FAMILIES)[self.family.current()]
-        choices = training_input_choices(self.project_mode, backend, self.brightfield)
-        preferred = next(iter(choices))
-        selected_modes, override = self.family_inputs.get(backend, ({preferred}, ""))
-        self.epochs.delete(0, "end")
-        self.epochs.insert(0, override)
-        for child in self.input_frame.winfo_children():
-            child.destroy()
         self.modes = {}
-        self.input_labels = {}
-        for mode, label in choices.items():
-            self.input_labels[mode] = label if mode == "brightfield_invert" else PREPROCESS_LABELS[mode]
-            var = self.modes[mode] = tk.BooleanVar(self, mode in selected_modes)
-            _check(self.input_frame, label, var, self._count).pack(anchor="w")
-        if self.brightfield:
-            self.input_note.configure(text=brightfield_input_note(choices))
-        note = ("This family cannot use the project input. " if preferred != self.project_mode else "")
-        self.tip.configure(text=f"Suggested comparison   ·   {note}{_suggestion(backend, self.brightfield, choices)}")
+        self.saved_inputs = {}
+        self.epochs.delete(0, "end")
+        self.epochs.insert(0, self.family_inputs.get(backend, (None, ""))[1])
         options = {name: (name, model_status(backend, name)) for name in training_models(backend)}
         labels = set(options)
         for model in list_trained_models(self.project, backend):
             path = str(Path(model["model_path"]).resolve())
+            self.saved_inputs[path] = model.get("preprocess", "")
             label = model["name"]
             if label in labels:
                 label += f' ({model["record_folder"][-15:]})'
@@ -261,10 +240,31 @@ class _TrialDialog(tk.Toplevel):
         index = self.weights.current()
         if index >= 0:
             self.selected[self.backend] = self.options[index][0]
+        saved_mode = self.saved_inputs.get(self.selected.get(self.backend), "")
+        choices = training_input_choices(self.project_mode, self.backend, self.brightfield, saved_mode)
+        preferred = next(iter(choices))
+        if self.modes:
+            selected = {mode for mode, var in self.modes.items() if var.get()}
+        else:
+            selected = self.family_inputs.get(self.backend, ({preferred}, ""))[0]
+        for child in self.input_frame.winfo_children():
+            child.destroy()
+        self.modes = {}
+        self.input_labels = {}
+        for mode, label in choices.items():
+            self.input_labels[mode] = label if mode == "brightfield_invert" else PREPROCESS_LABELS[mode]
+            var = self.modes[mode] = tk.BooleanVar(self, mode in selected)
+            _check(self.input_frame, label, var, self._count).pack(anchor="w")
+        if self.brightfield:
+            self.input_note.configure(text=brightfield_input_note(choices))
+        fallback = "This family cannot use the project input. " if preferred != self.project_mode else ""
+        tip = _suggestion(self.backend, self.brightfield, choices)
+        self.tip.configure(text=f"Suggested comparison   ·   {fallback}{tip}")
         if index < 0:
             self.note.configure(text="The current weights are unavailable. Choose another starting model.", fg=YELLOW)
         else:
-            self.note.configure(text=_NOTES[self.backend] + " Missing weights download only when you run.", fg=SECONDARY_FG)
+            note = schedule_note(self.backend, self.brightfield)
+            self.note.configure(text=note + " Missing weights download only when you run.", fg=SECONDARY_FG)
         self._count()
 
     def _count(self, *_):

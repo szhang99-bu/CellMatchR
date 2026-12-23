@@ -17,7 +17,7 @@ import tempfile
 import threading
 
 from .file_paths import write_json_atomically
-from .retraining import (PREPROCESS_MODES, model_library_root, train_model, training_recipe,
+from .retraining import (PREPROCESS_MODES, model_library_root, preset_label, train_model, training_recipe,
                          validate_advanced)
 from .training_models import model_status, training_models
 from .training_ranking import write_ranking
@@ -43,7 +43,7 @@ def make_trial(backend, base_model, preset, preprocess, *, epochs=None, base_lab
     if backend == "microsam":
         settings["freeze_encoder"] = True
     return dict(backend=backend, base_model=base_model, base=base_label or Path(base_model).name,
-                preset=preset, preprocess=preprocess, epochs=epochs,
+                preset=preset_label(backend, preset, epochs, settings), preprocess=preprocess, epochs=epochs,
                 advanced=validate_advanced(backend, settings))
 
 
@@ -238,7 +238,8 @@ class ComparisonJob:
             work = root / str(number)
             work.mkdir()
             args = dict(common, model_name=name, backend=trial["backend"], base_model=trial["base_model"],
-                        epochs=trial["epochs"], preprocess_mode=trial["preprocess"], advanced=trial["advanced"])
+                        epochs=trial["epochs"], preprocess_mode=trial["preprocess"], advanced=trial["advanced"],
+                        preset=trial["preset"])
             try:
                 self._launch(dict(args=args, work=str(work), seed=seed, expected=expected), log)
                 if self._cancel.is_set():

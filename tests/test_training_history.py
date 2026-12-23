@@ -78,9 +78,15 @@ class TrainingHistoryTests(unittest.TestCase):
              patch.dict("cellmatchr.retraining.TRAINERS", {"microsam": train}), \
              patch("cellmatchr.training_report.build_report", side_effect=RuntimeError("report failed")):
             args = (str(self.folder), "Segmentation", 1, "microsam", 100)
-            first = train_model(*args, "vit_b_lm", generate_report=True)
+            first = train_model(*args, "vit_b_lm", generate_report=True,
+                                preset="Custom · Default training", advanced={"batch_size": 2})
             record, = list_trained_models("", "microsam")
             manifest = export_trained_model(record, str(self.folder)) / "model.json"
+            for info in (record, json.loads(manifest.read_text()),
+                         json.loads(Path(first["report_path"]).read_text())):
+                self.assertEqual(info["preset"], "Custom · Default training")
+                self.assertEqual(info["advanced"]["batch_size"], 2)
+                self.assertEqual(info["preprocess"], "local_bg_subtract")
             second = train_model(*args, first["model_path"])
             self.assertEqual(second["recorded_epochs"], 30)
             self.assertTrue(second["history_complete"])

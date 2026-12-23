@@ -20,7 +20,7 @@ from cellmatchr.parameter_wizard import (ParameterWizardApp, _apply_margin,
 from cellmatchr.retraining import (TRAINING_PRESETS, _prepare_tiles,
                                    _accepted_manual_additions,
                                    registered_microsam_foreground_threshold,
-                                   validate_advanced)
+                                   training_recipe, validate_advanced)
 from cellmatchr.roi_editor import RoiEditorApp
 
 
@@ -293,8 +293,9 @@ class TrainingPresetTests(unittest.TestCase):
                          "rejected_cells")
         self.assertLess(TRAINING_PRESETS["Gentle follow-up"]["learning_rate"],
                         TRAINING_PRESETS["Default training"]["learning_rate"])
-        self.assertLess(TRAINING_PRESETS["Short trial"]["epochs"],
-                        TRAINING_PRESETS["Default training"]["epochs"])
+        for family in ("microsam", "cellpose", "stardist"):
+            self.assertLessEqual(training_recipe(family, "Short trial")["epochs"],
+                                 training_recipe(family, "Default training")["epochs"])
         for name, focus in (("Recall follow-up", "missed_cells"),
                             ("Precision follow-up", "rejected_cells")):
             self.assertEqual(TRAINING_PRESETS[name]["sampling_focus"], focus)

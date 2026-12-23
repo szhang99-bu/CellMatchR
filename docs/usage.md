@@ -1461,10 +1461,11 @@ The first preprocessing choice follows the current Step 3 setting for the
 selected channel. The dialog marks it **Project setting**. For the usual
 brightfield setting, CellMatchR automatically inverts the model input so dark
 cells appear bright. The original image and intensity measurements stay
-unchanged. There is no separate inversion option in Step 6. Other choices,
-including Cellpose-SAM's original RGB input, keep the original polarity.
-Projects saved with those choices retain them. Fluorescence projects do
-not show the brightfield note or apply inversion.
+unchanged. When saved weights record a different compatible method, Step 6
+marks it **Saved model setting**. The project setting stays first. For a
+follow-up run, match the method used to train the saved weights unless you
+are deliberately testing a change. Fluorescence projects never apply
+brightfield inversion.
 
 Changing family restores that family's own choices. When switching from original values to a
 family that needs normalized input, the comparison explains the fallback.
@@ -1473,14 +1474,15 @@ You can change the selection before adding runs.
 **What to compare first**
 
 Keep the holdout, starting weights and epoch count fixed while comparing
-inputs. Then vary only the epoch count. These are suggested checks, not
-optimized settings for your tissue.
+inputs. Train a separate model with each method and use that method for
+prediction. Then vary only the epoch count. These are starting points to
+check on your own images.
 
-| Family | Brightfield | Fluorescence | Then compare epochs |
+| Family | Brightfield | Fluorescence and confocal | Then compare epoch limits |
 |---|---|---|---|
-| Micro-SAM | Project setting and percentile scaling at 5 epochs | Background subtraction and percentile scaling at 5 epochs | 5, 12 and 100 for brightfield, 5 and 20 for fluorescence |
-| Cellpose-SAM | Project setting and original RGB at 30 epochs | Original values and percentile scaling at 11 epochs | 30, 40 and 100 for brightfield, 20, 50 and 100 for fluorescence |
-| StarDist | Project setting and percentile scaling at 5 epochs | Percentile scaling and mild background subtraction at 5 epochs | 5 and 20 if the outlines look plausible |
+| Micro-SAM | Project setting and percentile scaling at 5 epochs | Background subtraction and percentile scaling at 5 epochs | 5, 20 and 100 |
+| Cellpose-SAM | Project setting and original RGB at 40 epochs | Original values and percentile scaling at 40 epochs | 30, 40 and 100 |
+| StarDist | Project setting and percentile scaling at 1 epoch | Percentile scaling and mild background subtraction at 1 epoch | 1, 2 and 5 if the outlines and recall look plausible |
 
 Cellpose-SAM ramps up the learning rate over the first 10 epochs. The
 11-epoch short trial checks the setup. In **Comparing epoch limits**, the
@@ -1514,39 +1516,73 @@ Missing annotations can make correct detections look like false positives.
 
 ### Training presets
 
-The table shows **requested epochs / target learning rate**. Start with
-**Default training** for a baseline. Use the other profiles to test a
-specific change on the same reserved images.
+Choose **Default training** first. The numbers below are **epoch limits**.
+The brightfield pilot used a small set of bulk-corrected images. Fluorescence
+and confocal projects use the same limits provisionally. Those limits have
+not been validated on reviewed confocal images. Each channel retains its
+own compatible Step 3 input. Changing preprocessing does not change the
+epoch limit.
+
+| Preset | Micro-SAM | Cellpose-SAM | StarDist (experimental) | Target learning rate |
+|---|---:|---:|---:|---:|
+| **Default training** | 20 | 40 | 2 | `1e-5` |
+| **High recall** | 16 | 50 | 1 | `1e-5` |
+| **High precision** | 3 | 15 | 5 | `1e-5` |
+| **Gentle follow-up** | 8 | 11 | 1 | `3e-6` |
+| **Recall follow-up** | 8 | 11 | 1 | `3e-6` |
+| **Precision follow-up** | 8 | 11 | 1 | `3e-6` |
+| **Short trial** | 5 | 11 | 1 | `1e-5` |
+
+- **Default training** gives each training tile equal weight. Compare F1
+  and mask quality with the starting model. A shorter run can do better.
+- **High recall** aims to miss fewer cells. Check the number of false
+  positives too. **High precision** aims to reduce false positives.
+  Check the number of missed cells. For Micro-SAM and StarDist these
+  options also repeat tiles with added cells or rejected objects,
+  respectively. Cellpose-SAM uses equal weights for these two initial
+  schedules because the pilot compared checkpoints at equal weight.
+- **Follow-up** runs use a lower rate. Select the earlier saved model
+  yourself. Recall and precision follow-ups repeat the relevant tiles in
+  all three families. Try these after new corrections and compare the
+  result against the previous model before replacing it.
+- **Short trial** checks the setup. The comparison queue skips duplicate
+  combinations with identical settings.
+
+**How these limits relate to the upstream trainers**
 
 - [Micro-SAM's training API](https://computational-cell-analytics.github.io/micro-sam/micro_sam/training/training.html)
-  defaults to 100 epochs, a learning rate of `1e-5` and an early-stopping
-  patience of 10. CellMatchR uses that schedule with its own memory settings,
-  including a frozen encoder by default, four objects per batch and two
-  prompt iterations.
+  defaults to 100 epochs with early stopping after 10 epochs without
+  improvement. The pilot's standard run stopped at 20 and selected epoch 9.
+  The selected checkpoint depends on the trainer's validation metric, which
+  may peak at a different epoch from object F1. CellMatchR freezes the
+  encoder by default and uses four objects per batch and two prompt iterations.
 - [Cellpose-SAM's fine-tuning guide](https://cellpose.readthedocs.io/en/latest/train.html)
   recommends 100 epochs, batch size 1, learning rate `1e-5` and weight decay
-  0.1. Its first 10 epochs count towards 100. In Cellpose 4.1.1 the rate also
-  decays over the last 50 epochs of a 100-epoch run. Stopping a long run
-  partway through can give different weights from a shorter scheduled run.
+  0.1. The pilot's 40-epoch checkpoint scored better on both reserved fields
+  than the 100-epoch checkpoint. In Cellpose 4.1.1, the first 10 epochs
+  include warm-up. The last 50 epochs of a 100-epoch run include rate decay.
 - [StarDist's FAQ](https://stardist.net/faq/#do-you-support-or-recommend-transfer-learning)
-  gives no validated fine-tuning duration. CellMatchR uses 20 epochs as a
-  trial and starts at `1e-5`, a rate [suggested by a maintainer](https://github.com/stardist/stardist/issues/172).
-  The short and follow-up schedules below are CellMatchR choices for all families.
+  gives no validated duration. The initial rate of `1e-5` follows a
+  [maintainer's suggestion](https://github.com/stardist/stardist/issues/172).
+  The pilot used only a subset of training tiles. At 20 epochs both
+  reserved fields had zero matched objects. Always inspect predicted
+  masks before using this family with a new stain.
 
-| Preset | Micro-SAM | Cellpose-SAM | StarDist | Extra tile weight |
-|---|---|---|---|---|
-| **Default training** | 100 / `1e-5` | 100 / `1e-5` | 20 / `1e-5` | None |
-| **High recall** | 100 / `1e-5` | 100 / `1e-5` | 20 / `1e-5` | Manually added targets |
-| **High precision** | 100 / `1e-5` | 100 / `1e-5` | 20 / `1e-5` | Artifacts and located erasures |
-| **Gentle follow-up** | 8 / `3e-6` | 11 / `3e-6` | 8 / `3e-6` | None |
-| **Recall follow-up** | 8 / `3e-6` | 11 / `3e-6` | 8 / `3e-6` | Manually added targets |
-| **Precision follow-up** | 8 / `3e-6` | 11 / `3e-6` | 8 / `3e-6` | Artifacts and located erasures |
-| **Short trial** | 5 / `1e-5` | 11 / `1e-5` | 5 / `1e-5` | None |
+Use **Show advanced settings** to override a limit or enter several limits
+in **Compare training runs**. For example, enter `100` to check the
+upstream Micro-SAM or Cellpose-SAM limit. The report marks overridden
+schedules **Custom** and records the training settings used.
 
-The Cellpose learning rate starts at zero and ramps up over ten epochs.
-Its shorter presets include the next logged validation point. A follow-up
-schedule uses whichever starting weights you selected. Select the earlier
-saved model to continue from it.
+[Cellpose-SAM normalizes intensities internally](https://cellpose.readthedocs.io/en/latest/api.html).
+**Original values** preserves RGB or grayscale values up to that point.
+Brightfield inversion changes dark staining into bright signal. Internal
+normalization alone does not make this change. Train and predict with the
+same input method, and compare methods using separate runs.
+
+The command line accepts the same names with `--preset`, for example
+`--preset "High recall"`. Without an explicit input method it uses the
+project's compatible channel setting. Explicit epoch, learning rate and
+sampling focus values override the corresponding preset values.
 
 A focused preset adds one extra copy of eligible training tiles containing
 the relevant corrections. Erased objects need an original mask to locate
@@ -1592,7 +1628,7 @@ cells. You can also re-enable the limit to use the completed ROI labels.
 |---|---|
 | **Training epochs** | Number of passes through the training routine, from **1–500** for Micro-SAM and StarDist or **2–500** for Cellpose. More epochs take longer and may help or overfit. The preset sets this first. A **Short trial** is a way to check the setup before committing to a longer run. |
 | **Preprocessing** | Image transformation used to prepare training inputs and recorded with the new model for later segmentation. Keep it consistent with the images and segmentation runs you intend to use. The initial value follows the current project's Step 3 preprocessing choice. See the mode table below. |
-| **Learning rate** | Size of each weight update. Larger values can change a model faster but may destabilize training; smaller values usually need more time. Enter a value greater than 0 and at most 1, such as `1e-5`. Each preset fills this in automatically. A blank StarDist field uses that model's own default. |
+| **Learning rate** | Size of each weight update. Larger values can change a model faster but may destabilize training; smaller values usually need more time. Enter a value greater than 0 and at most 1, such as `1e-5`. Each preset fills this in automatically. A blank field uses the selected preset's rate. |
 | **Batch size** | Number of image patches presented together for a training update. Leave blank for **1**, or enter **1–64**. Larger batches may use more GPU or unified memory. |
 | **Training sample focus** | `none` samples tiles without extra weighting. `missed_cells` gives extra weight to tiles containing manually added target cells. `rejected_cells` gives extra weight to tiles containing ARTIFACT or located erasures. This setting applies to training tiles. |
 | **Other starting model** / **Browse** | Select a compatible checkpoint outside the dropdown: a **file** for Cellpose or Micro-SAM, a **model folder** for StarDist. This becomes the starting weight source, not the output location. The dropdown is easier for built-in and previously saved models. |

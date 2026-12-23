@@ -390,6 +390,7 @@ def build_report(project: Path, output: Path, result: dict,
                 validation_overlay(raw, mask, folder / ("roi_" + filename), roi=roi)
         records.append(row)
     report = {**warnings, "model": result["name"], "backend": result["backend"],
+              "preset": result.get("preset", ""),
               "channel": result.get("channel"), "completed_at": result.get("completed_at"),
               "segmentation_run": result.get("segmentation_run"),
               "starting_model": (result.get("starting_model_name") or base_model or

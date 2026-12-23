@@ -20,13 +20,13 @@ class TrainingRecipeTests(unittest.TestCase):
         # Each row specifies Micro-SAM, Cellpose and StarDist epochs,
         # the transfer learning rate and the sampling policy.
         expected = {
-            "Default training": (100, 100, 20, 1e-5, "none"),
-            "High recall": (100, 100, 20, 1e-5, "missed_cells"),
-            "High precision": (100, 100, 20, 1e-5, "rejected_cells"),
-            "Gentle follow-up": (8, 11, 8, 3e-6, "none"),
-            "Recall follow-up": (8, 11, 8, 3e-6, "missed_cells"),
-            "Precision follow-up": (8, 11, 8, 3e-6, "rejected_cells"),
-            "Short trial": (5, 11, 5, 1e-5, "none"),
+            "Default training": (20, 40, 2, 1e-5, "none"),
+            "High recall": (16, 50, 1, 1e-5, "missed_cells"),
+            "High precision": (3, 15, 5, 1e-5, "rejected_cells"),
+            "Gentle follow-up": (8, 11, 1, 3e-6, "none"),
+            "Recall follow-up": (8, 11, 1, 3e-6, "missed_cells"),
+            "Precision follow-up": (8, 11, 1, 3e-6, "rejected_cells"),
+            "Short trial": (5, 11, 1, 1e-5, "none"),
         }
         self.assertEqual(set(retraining.TRAINING_PRESETS), set(expected))
         for name, (sam, cp, sd, rate, focus) in expected.items():
@@ -35,11 +35,49 @@ class TrainingRecipeTests(unittest.TestCase):
                     recipe = retraining.training_recipe(backend, name)
                     self.assertEqual(recipe["epochs"], epochs)
                     self.assertEqual(recipe["learning_rate"], rate)
-                    self.assertEqual(recipe["sampling_focus"], focus)
+                    equal = backend == "cellpose" and name.startswith("High ")
+                    self.assertEqual(recipe["sampling_focus"], "none" if equal else focus)
+
+    def test_cli_and_comparison_match_for_all_goals_and_both_modalities(self):
+        from cellmatchr.training_comparison import make_trial
+        for backend in retraining.BACKENDS:
+            for preset in retraining.TRAINING_PRESETS:
+                for kind, mode in (("vsi", "brightfield_invert"), ("czi", "tile_clahe_mild")):
+                    config = dict(input_type=kind, slide_signal_type="brightfield",
+                                  seg_preprocess_mode=mode, seg_channels="0")
+                    argv = ["train", "--project", "test", "--seg-run", "Segmentation",
+                            "--channel", "0", "--backend", backend, "--preset", preset]
+                    with self.subTest(backend=backend, preset=preset, kind=kind), \
+                         patch.object(retraining, "load_project_config", return_value=config), \
+                         patch.object(retraining, "train_model") as train, patch.object(sys, "argv", argv):
+                        retraining.main()
+                        trial = make_trial(backend, "", preset, mode)
+                        args = train.call_args.args
+                        self.assertEqual(args[4], trial["epochs"])
+                        self.assertEqual(args[6], trial["preprocess"])
+                        self.assertEqual(train.call_args.kwargs["preset"], preset)
+                        for setting in ("learning_rate", "sampling_focus"):
+                            self.assertEqual(args[8][setting], trial["advanced"][setting])
+
+    def test_cli_manual_settings_override_preset_and_are_reported(self):
+        argv = ["train", "--project", "test", "--seg-run", "Segmentation", "--channel", "1",
+                "--backend", "cellpose", "--preset", "High recall", "--epochs", "100",
+                "--preprocess", "native", "--sampling-focus", "missed_cells", "--learning-rate", "2e-5"]
+        with patch.object(sys, "argv", argv), patch.object(retraining, "train_model") as train:
+            retraining.main()
+        args = train.call_args.args
+        self.assertEqual((args[4], args[6]), (100, "native"))
+        self.assertEqual(args[8], dict(learning_rate=2e-5, sampling_focus="missed_cells"))
+        self.assertEqual(train.call_args.kwargs["preset"], "Custom · High recall")
+        for family, settings in (("microsam", {"freeze_encoder": False}),
+                                 ("cellpose", {"batch_size": 2}), ("stardist", {"loss": "mse"})):
+            epochs = retraining.training_recipe(family, "Default training")["epochs"]
+            self.assertEqual(retraining.preset_label(family, "Default training", epochs, settings),
+                             "Custom · Default training")
 
     def test_comparison_uses_the_same_baseline_and_honours_manual_epochs(self):
         from cellmatchr.training_comparison import make_trial
-        for family, default in (("microsam", 100), ("cellpose", 100), ("stardist", 20)):
+        for family, default in (("microsam", 20), ("cellpose", 40), ("stardist", 2)):
             args = family, "", "Default training", "raw_percentile"
             trial = make_trial(*args)
             self.assertEqual(trial["epochs"], default)
@@ -79,8 +117,8 @@ class TrainingRecipeTests(unittest.TestCase):
         pretrained = Mock(config=base)
         pretrained.thresholds = SimpleNamespace(prob=0.45, nms=0.38)
         pretrained._axes_div_by.return_value = (16, 16)
-        for name, rate, epochs in (("Default training", 1e-5, 20),
-                                   ("Gentle follow-up", 3e-6, 8)):
+        for name, rate, epochs in (("Default training", 1e-5, 2),
+                                   ("Gentle follow-up", 3e-6, 1)):
             trained = Mock()
             model = Mock(side_effect=lambda config, **kw: trained if config else pretrained)
             modules = {"stardist": SimpleNamespace(),

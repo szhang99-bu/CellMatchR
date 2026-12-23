@@ -37,60 +37,73 @@ DEFAULT_PATCH_TARGET_INCORRECT = 8
 PREPROCESS_MODES = ("local_bg_subtract", "local_bg_subtract_mild",
                     "raw_percentile", "tile_clahe_mild", "tile_clahe",
                     "brightfield_invert", "native")
+# Use the same limits for brightfield and fluorescence. Input preparation
+# follows the project's channel independently of the training schedule.
 TRAINING_PRESETS = {
     "High recall": {
-        "description": "Repeat training tiles containing manually added cells. Check precision on held-out data.",
-        "epochs": 100, "learning_rate": 1e-5,
-        "sampling_focus": "missed_cells",
+        "description": "Repeat tiles with manually added cells. Check for extra false positives.",
+        "epochs": {"microsam": 16, "cellpose": 50, "stardist": 1},
+        "learning_rate": 1e-5, "sampling_focus": "missed_cells",
     },
     "Default training": {
-        "description": "Start with this family's baseline schedule. Give training tiles equal weight.",
-        "epochs": 100, "learning_rate": 1e-5,
-        "sampling_focus": "none",
+        "description": "Give training tiles equal weight. Compare held-out F1 with the starting model.",
+        "epochs": {"microsam": 20, "cellpose": 40, "stardist": 2},
+        "learning_rate": 1e-5, "sampling_focus": "none",
     },
     "High precision": {
-        "description": "Repeat training tiles with artifacts or located erasures. Check recall on held-out data.",
-        "epochs": 100, "learning_rate": 1e-5,
-        "sampling_focus": "rejected_cells",
+        "description": "Repeat tiles with artifacts or located erasures. Check for missed cells.",
+        "epochs": {"microsam": 3, "cellpose": 15, "stardist": 5},
+        "learning_rate": 1e-5, "sampling_focus": "rejected_cells",
     },
     "Gentle follow-up": {
-        "description": "Use a short, low-rate schedule. Select saved weights above to continue from a previous model.",
-        "epochs": 8, "learning_rate": 3e-6,
-        "sampling_focus": "none",
+        "description": "Select saved weights above to continue at a lower learning rate.",
+        "epochs": {"microsam": 8, "cellpose": 11, "stardist": 1},
+        "learning_rate": 3e-6, "sampling_focus": "none",
     },
     "Recall follow-up": {
-        "description": "Use the follow-up schedule and repeat tiles with manually added cells.",
-        "epochs": 8, "learning_rate": 3e-6,
-        "sampling_focus": "missed_cells",
+        "description": "Continue at a lower rate and repeat tiles with manually added cells.",
+        "epochs": {"microsam": 8, "cellpose": 11, "stardist": 1},
+        "learning_rate": 3e-6, "sampling_focus": "missed_cells",
     },
     "Precision follow-up": {
-        "description": "Use the follow-up schedule and repeat tiles with artifacts or located erasures.",
-        "epochs": 8, "learning_rate": 3e-6,
-        "sampling_focus": "rejected_cells",
+        "description": "Continue at a lower rate and repeat tiles with artifacts or located erasures.",
+        "epochs": {"microsam": 8, "cellpose": 11, "stardist": 1},
+        "learning_rate": 3e-6, "sampling_focus": "rejected_cells",
     },
     "Short trial": {
-        "description": "Check the data and training setup in 5 epochs, or 11 for Cellpose to allow for warm-up.",
-        "epochs": 5, "learning_rate": 1e-5,
-        "sampling_focus": "none",
+        "description": "Check that training runs and inspect the predicted masks.",
+        "epochs": {"microsam": 5, "cellpose": 11, "stardist": 1},
+        "learning_rate": 1e-5, "sampling_focus": "none",
     },
 }
 
 
 def training_recipe(backend: str, preset: str) -> dict:
-    """Resolve the native trainer's schedule without mutating the preset."""
+    """Resolve family-specific settings for both single and comparison runs."""
     if backend not in BACKENDS or preset not in TRAINING_PRESETS:
         raise ValueError("Choose a supported training family and preset")
     recipe = TRAINING_PRESETS[preset].copy()
-    # Both the Cellpose-SAM guide and micro_sam.training.train_sam use
-    # 100 epochs. Micro-SAM can stop early. Short runs are local presets.
-    if backend == "cellpose":
-        # Include the first validation after the ten-epoch ramp in short runs.
-        recipe["epochs"] = max(11, recipe["epochs"])
-    elif backend == "stardist":
-        # StarDist issue #172 suggests trying 1e-5 for transfer learning.
-        # There is no upstream duration for fine-tuning a pretrained model.
-        recipe["epochs"] = min(20, recipe["epochs"])
+    recipe["epochs"] = recipe["epochs"][backend]
+    if backend == "cellpose" and preset in ("High recall", "High precision"):
+        # These limits came from equal-weight checkpoint comparisons.
+        recipe["sampling_focus"] = "none"
+        recipe["description"] = (
+            "Give tiles equal weight. Check for fewer missed cells and more false positives."
+            if preset == "High recall" else
+            "Give tiles equal weight. Check for fewer false positives and more missed cells.")
+    if backend == "stardist" and preset == "High precision":
+        recipe["description"] = "Repeat tiles with rejected objects. Recall fell sharply in the pilot. Check missed cells."
     return recipe
+
+
+def preset_label(backend: str, preset: str, epochs: int, advanced: dict) -> str:
+    """Identify manual training overrides without mislabelling a run as a stock preset."""
+    recipe = training_recipe(backend, preset)
+    defaults = {"batch_size": 1, "learning_rate": recipe["learning_rate"],
+                "sampling_focus": recipe["sampling_focus"], "freeze_encoder": True, "loss": None}
+    if epochs != recipe["epochs"] or any(advanced.get(k, v) != v for k, v in defaults.items()):
+        return f"Custom · {preset}"
+    return preset
 
 
 def model_library_root() -> Path:
@@ -172,7 +185,7 @@ def export_trained_model(record: dict, destination: str) -> Path:
                            "suggested_inference", "completed_at", "epochs", "requested_epochs",
                            "completed_epochs", "selected_epoch", "training_rounds",
                            "recorded_epochs", "history_complete", "selected_cell_labels",
-                           "training_tiling")
+                           "training_tiling", "preset", "advanced")
         manifest = {key: record[key] for key in portable_fields if key in record}
         if manifest["backend"] == "microsam" and not manifest.get("microsam_architecture"):
             manifest["microsam_architecture"] = microsam_architecture(str(source))
@@ -1069,7 +1082,7 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
                 selected_labels: list[str] | None = None,
                 limit_training_to_roi: bool = True, *,
                 output_root: Path | None = None, patch_seed: int | None = None,
-                check_split=None) -> dict:
+                check_split=None, preset: str = "") -> dict:
     if backend not in BACKENDS:
         raise ValueError(f"Choose one of: {', '.join(BACKENDS)}")
     if epochs < 1 or epochs > 500:
@@ -1237,7 +1250,7 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
                   "recorded_epochs": (prior_epochs + (completed or 0)) or None,
                   "history_complete": history_complete and completed is not None,
                   "segmentation_run": seg_run, "preprocess": preprocess_mode,
-                  "epochs": epochs, **counts, "advanced": advanced,
+                  "epochs": epochs, **counts, "advanced": advanced, "preset": preset,
                   "repeated_training_tiles": len(train_pairs) - train_tile_count,
                   "training_tiling": {"tile_shape": list(tile_shape), "halo": list(halo),
                                       "training_tiles": train_tile_count,
@@ -1288,7 +1301,8 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
                 result["report_error"] = f"{type(exc).__name__}: {exc}"
                 report_path.write_text(json.dumps({
                     "status": "report_error", "model_path": path,
-                    "epochs": epochs, **counts,
+                    "epochs": epochs, **counts, "preset": preset, "advanced": advanced,
+                    "preprocess": preprocess_mode,
                     "message": result["report_error"], "validation_plan": split,
                     "training_tiling": result["training_tiling"],
                     "training_sources": result["training_sources"],
@@ -1309,9 +1323,10 @@ def main() -> None:
     parser.add_argument("--seg-run", required=True)
     parser.add_argument("--channel", type=int, required=True)
     parser.add_argument("--backend", choices=BACKENDS, required=True)
-    parser.add_argument("--epochs", type=int, help="Defaults to the family's standard training schedule")
+    parser.add_argument("--preset", choices=tuple(TRAINING_PRESETS), default="Default training")
+    parser.add_argument("--epochs", type=int, help="Override the preset's epoch limit")
     parser.add_argument("--base-model", default="")
-    parser.add_argument("--preprocess", default="local_bg_subtract")
+    parser.add_argument("--preprocess", help="Defaults to the project's compatible channel setting")
     parser.add_argument("--model-name", default="")
     parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--batch-size", type=int)
@@ -1335,8 +1350,19 @@ def main() -> None:
     parser.add_argument("--patch-target-incorrect", type=int,
                         default=DEFAULT_PATCH_TARGET_INCORRECT)
     args = parser.parse_args()
+    from .slide_signal import is_brightfield
+    from .training_models import project_preprocessing, training_preprocessing
+    recipe = training_recipe(args.backend, args.preset)
     if args.epochs is None:
-        args.epochs = training_recipe(args.backend, "Default training")["epochs"]
+        args.epochs = recipe["epochs"]
+    if args.preprocess is None:
+        config = load_project_config(args.project) or {}
+        args.preprocess = training_preprocessing(
+            project_preprocessing(config, args.channel), args.backend, is_brightfield(config))
+    if args.learning_rate is None:
+        args.learning_rate = recipe["learning_rate"]
+    if args.sampling_focus is None:
+        args.sampling_focus = recipe["sampling_focus"]
     advanced = {key: getattr(args, key) for key in
                 ("learning_rate", "batch_size", "patch_size", "validation_percent",
                  "loss", "sampling_focus")
@@ -1350,7 +1376,7 @@ def main() -> None:
                 args.epochs, args.base_model, args.preprocess, args.model_name, advanced,
                 sources, set(args.exclude_key), args.validation_mode,
                 args.validation_key, args.patch_target_incorrect,
-                generate_report=True,
+                generate_report=True, preset=preset_label(args.backend, args.preset, args.epochs, advanced),
                 allow_completed_only=args.allow_completed_only,
                 selected_labels=args.cell_label,
                 limit_training_to_roi=args.limit_training_to_roi)

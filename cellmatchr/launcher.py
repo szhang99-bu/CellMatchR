@@ -7458,7 +7458,7 @@ class CellMatchrLauncher:
         backend_var.trace_add("write", refresh_default_model_name)
         channel_var.trace_add("write", refresh_default_model_name)
         epochs_var = tk.StringVar()
-        from .training_models import (brightfield_input_note, model_status, project_preprocessing,
+        from .training_models import (brightfield_input_note, model_status, project_preprocessing, schedule_note,
                                       training_input_choices, training_models)
         brightfield = is_brightfield(self.config)
         preprocess_by_label = {}
@@ -7485,6 +7485,7 @@ class CellMatchrLauncher:
             values=training_backends, state="readonly"))
         starting_choice = tk.StringVar()
         starting_options = {}
+        saved_inputs = {}
         starting_keys = {"microsam": "seg_custom_model_path",
                          "cellpose": "seg_cellpose_model_path",
                          "stardist": "seg_stardist_model_path"}
@@ -7538,35 +7539,47 @@ class CellMatchrLauncher:
                  font=FONT, anchor="w", width=22).grid(row=1, column=0, sticky="w", pady=3)
         preprocess_field = tk.Frame(advanced_grid, bg=CARD)
         preprocess_field.grid(row=1, column=1, sticky="ew", pady=3)
-        preprocess_box = ttk.Combobox(preprocess_field, state="readonly", width=46)
+        preprocess_var = tk.StringVar()
+        preprocess_box = ttk.Combobox(preprocess_field, textvariable=preprocess_var, state="readonly", width=46)
         preprocess_box.pack(anchor="w")
         if brightfield:
             input_note = tk.Label(preprocess_field, bg=CARD, fg=MUTED, font=FONT,
                                   wraplength=510, justify="left")
             input_note.pack(anchor="w", pady=(3, 0))
 
-        def reset_training_input(*_):
+        def update_input_note(_event=None):
+            if brightfield:
+                choices = {mode: label for label, mode in preprocess_by_label.items()}
+                chosen = preprocess_by_label.get(preprocess_box.get(), "")
+                input_note.configure(text=brightfield_input_note(choices, chosen))
+
+        def reset_training_input(*_, preserve=False):
             family = backend_var.get()
             preferred = project_preprocessing(self.config, channel_var.get())
-            choices = training_input_choices(preferred, family, brightfield)
+            choices = training_input_choices(preferred, family, brightfield, saved_inputs.get(base_var.get(), ""))
+            current = preprocess_by_label.get(preprocess_box.get()) if preserve else None
             preprocess_by_label.clear()
             preprocess_by_label.update((label, mode) for mode, label in choices.items())
             preprocess_box.configure(values=list(preprocess_by_label))
-            preprocess_box.current(0)
-            if brightfield:
-                input_note.configure(text=brightfield_input_note(choices))
+            preprocess_box.set(choices[current] if current in choices else next(iter(choices.values())))
+            update_input_note()
 
+        preprocess_box.bind("<<ComboboxSelected>>", update_input_note)
+        base_var.trace_add("write", lambda *_: reset_training_input(preserve=True))
         backend_var.trace_add("write", reset_training_input)
         channel_var.trace_add("write", reset_training_input)
         reset_training_input()
         advanced_vars = {key: tk.StringVar(value="") for key in
                          ("learning_rate", "batch_size")}
         sampling_focus_var = tk.StringVar(value="none")
-        from .retraining import MISSING_TRAINING_ROI, TRAINING_PRESETS, training_recipe
+        loss_var = tk.StringVar(value="Model default")
+        freeze_var = tk.BooleanVar(value=True)
+        from .retraining import MISSING_TRAINING_ROI, TRAINING_PRESETS, preset_label, training_recipe
         preset_var = tk.StringVar(value="Default training")
         preset_card = tk.Frame(card, bg=CARD)
         tk.Label(preset_card, text="Training preset", bg=CARD, fg=FG,
                  font=FONT_BOLD).pack(anchor="w", pady=(0, 3))
+        preset_descriptions = {}
         for preset_name, recipe in TRAINING_PRESETS.items():
             choice = tk.Frame(preset_card, bg=CARD)
             choice.pack(fill="x", pady=2)
@@ -7574,32 +7587,75 @@ class CellMatchrLauncher:
                            value=preset_name, command=lambda: apply_preset(),
                            bg=CARD, fg=FG, selectcolor=BG,
                            activebackground=CARD, font=FONT).pack(anchor="w")
-            tk.Label(choice, text=recipe["description"], bg=CARD, fg=MUTED,
-                     font=("Segoe UI", 8), wraplength=730,
-                     justify="left").pack(anchor="w", padx=(22, 0))
+            description = tk.Label(choice, text=recipe["description"], bg=CARD, fg=MUTED,
+                                   font=("Segoe UI", 8), wraplength=730, justify="left")
+            description.pack(anchor="w", padx=(22, 0))
+            preset_descriptions[preset_name] = description
         preset_card.pack(fill="x", pady=(12, 3))
 
-        def apply_preset(*_):
-            recipe = training_recipe(backend_var.get(), preset_var.get())
-            epochs_var.set(str(recipe["epochs"]))
-            rate = recipe["learning_rate"]
-            advanced_vars["learning_rate"].set(str(rate) if rate is not None else "")
+        def show_schedule(*_):
             family = backend_var.get()
-            duration = f"{recipe['epochs']} epochs"
+            recipe = training_recipe(family, preset_var.get())
+            epochs = epochs_var.get().strip()
+            rate = advanced_vars["learning_rate"].get().strip() or str(recipe["learning_rate"])
+            try:
+                count = int(epochs)
+                target = float(rate)
+                batch = int(advanced_vars["batch_size"].get().strip() or 1)
+                if not (2 if family == "cellpose" else 1) <= count <= 500 or not 0 < target <= 1:
+                    raise ValueError
+                if not 1 <= batch <= 64:
+                    raise ValueError
+            except ValueError:
+                schedule.config(text="Check the epochs, learning rate and batch size in Advanced settings.", fg=YELLOW)
+                return
+            overrides = dict(batch_size=batch, learning_rate=target, sampling_focus=sampling_focus_var.get())
+            if family == "microsam":
+                overrides["freeze_encoder"] = freeze_var.get()
+            elif family == "stardist" and loss_var.get() != "Model default":
+                overrides["loss"] = loss_var.get()
+            label = preset_label(family, preset_var.get(), count, overrides)
+            if label == preset_var.get():
+                label = "Preset"
+            duration = f"{count} epoch" + ("" if count == 1 else "s")
             if family == "microsam":
                 duration = "Up to " + duration
-            schedule.config(text=f"Preset · {duration}  ·  Target learning rate {rate:g}"
-                            + {"microsam": "  ·  Early stopping enabled",
-                               "cellpose": "  ·  Includes 10 warm-up epochs",
-                               "stardist": "  ·  CellMatchR trial schedule"}[family])
+                note = "Early stopping enabled"
+            elif family == "cellpose":
+                note = "Includes 10 warm-up epochs" if count >= 10 else "Ends during warm-up"
+            else:
+                note = "Check held-out detections"
+            mode = preprocess_by_label.get(preprocess_var.get(), "")
+            saved = saved_inputs.get(base_var.get())
+            details = f"{label} · {duration} · Learning rate {target:g} · {note} · {PREPROCESS_LABELS.get(mode, mode)}"
+            if saved and saved != mode and saved in preprocess_by_label.values():
+                details += f"\nStarting weights used {PREPROCESS_LABELS[saved].lower()}. Check preprocessing in Advanced settings."
+            schedule.config(text=details, fg=ACCENT)
+
+        def apply_preset(*_):
+            family = backend_var.get()
+            recipe = training_recipe(family, preset_var.get())
+            for name, description in preset_descriptions.items():
+                option = training_recipe(family, name)
+                prefix = "Up to " if family == "microsam" else ""
+                unit = "epoch" if option["epochs"] == 1 else "epochs"
+                detail = option["description"]
+                if name == "Default training":
+                    detail += " " + schedule_note(family, brightfield)
+                description.config(text=f"{prefix}{option['epochs']} {unit} · {detail}")
+            epochs_var.set(str(recipe["epochs"]))
+            advanced_vars["learning_rate"].set(str(recipe["learning_rate"]))
             sampling_focus_var.set(recipe["sampling_focus"])
 
-        schedule = tk.Label(preset_card, bg=CARD, fg=ACCENT, font=FONT_BOLD)
+        schedule = tk.Label(preset_card, bg=CARD, fg=ACCENT, font=FONT_BOLD, wraplength=730, justify="left")
         schedule.pack(anchor="w", pady=(4, 0))
+        for setting in (epochs_var, *advanced_vars.values(), sampling_focus_var, loss_var, freeze_var,
+                        preprocess_var):
+            setting.trace_add("write", show_schedule)
         backend_var.trace_add("write", apply_preset)
         apply_preset()
         advanced_labels = (
-            ("Learning rate:", "learning_rate", "Blank uses the trainer's own rate"),
+            ("Learning rate:", "learning_rate", "Blank uses the preset rate"),
             ("Batch size:", "batch_size", "blank = 1"),
         )
         for index, (caption, key, hint) in enumerate(advanced_labels):
@@ -7843,11 +7899,9 @@ class CellMatchrLauncher:
         loss_row = tk.Frame(advanced_card, bg=CARD)
         tk.Label(loss_row, text="StarDist distance loss:", bg=CARD, fg=FG,
                  font=FONT, width=22, anchor="w").pack(side="left")
-        loss_var = tk.StringVar(value="Model default")
         ttk.Combobox(loss_row, textvariable=loss_var,
                      values=("Model default", "mae", "mse"),
                      state="readonly", width=18).pack(side="left", padx=8)
-        freeze_var = tk.BooleanVar(value=True)
         freeze_row = tk.Checkbutton(
             advanced_card, text="Micro-SAM: keep image encoder frozen (current default)",
             variable=freeze_var, bg=CARD, fg=FG, selectcolor=BG,
@@ -7883,6 +7937,7 @@ class CellMatchrLauncher:
             backend = backend_var.get()
             builtins = training_models(backend)
             starting_options.clear()
+            saved_inputs.clear()
             for name in builtins:
                 starting_options[f"{name}  ·  {model_status(backend, name)}"] = name
             for record in list_trained_models(
@@ -7890,6 +7945,7 @@ class CellMatchrLauncher:
                 label = (f"{record['name']}  ·  Saved (ch{record['channel']}, "
                          f"{record['location']}, {record['record_folder'][-15:]})")
                 starting_options[label] = record["model_path"]
+                saved_inputs[record["model_path"]] = record.get("preprocess", "")
             default = (self.config.get("seg_model_type") or "vit_b_lm") if backend == "microsam" else builtins[0]
             current = prefer_path or selected_by_backend[backend] or (default if default in builtins else builtins[0])
             label = next((text for text, path in starting_options.items()
@@ -8797,6 +8853,7 @@ class CellMatchrLauncher:
             cmd = [sys.executable, "-m", "cellmatchr.retraining",
                    "--project", project, "--seg-run", run_var.get() or "Segmentation",
                    "--channel", str(channel), "--backend", backend,
+                   "--preset", preset_var.get(),
                    "--epochs", str(epochs), "--base-model", base_var.get().strip(),
                    "--preprocess", chosen_preprocess, "--model-name", model_name,
                    "--sources-json", json.dumps(specs),

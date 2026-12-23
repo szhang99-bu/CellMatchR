@@ -60,9 +60,12 @@ class EpochComparisonTests(unittest.TestCase):
         self.assertEqual([row["epochs"] for row in dialog.queue[6:]], [11, 11])
 
     def test_brightfield_examples_are_family_specific(self):
-        for backend, limits in (("cellpose", "30, 40, 100"), ("microsam", "5, 12, 100")):
-            choices = training_input_choices("brightfield_invert", backend, True)
-            self.assertIn(limits, _suggestion(backend, True, choices))
+        for backend, limits in (("cellpose", "30, 40, 100"), ("microsam", "5, 20, 100"),
+                                ("stardist", "2 and 5")):
+            for brightfield in (True, False):
+                mode = "brightfield_invert" if brightfield else "raw_percentile"
+                choices = training_input_choices(mode, backend, brightfield)
+                self.assertIn(limits, _suggestion(backend, brightfield, choices))
 
 
 if __name__ == "__main__":

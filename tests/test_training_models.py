@@ -88,6 +88,17 @@ class TrainingModelsTest(unittest.TestCase):
         self.assertEqual(next(iter(fallback.items())), ("brightfield_invert", "Brightfield default"))
         self.assertNotIn("native", fallback)
 
+    def test_saved_input_keeps_project_first_and_respects_modality(self):
+        choices = training_input_choices("native", "cellpose", True, "brightfield_invert")
+        self.assertEqual(next(iter(choices)), "native")
+        self.assertEqual(choices["brightfield_invert"], "Saved model setting")
+        self.assertIn("No inversion", brightfield_input_note(choices, "native"))
+        self.assertIn("automatically inverts", brightfield_input_note(choices, "brightfield_invert"))
+        choices = training_input_choices("native", "cellpose", False, "brightfield_invert")
+        self.assertNotIn("brightfield_invert", choices)
+        choices = training_input_choices("tile_clahe", "stardist", False, "raw_percentile")
+        self.assertIn("Saved model setting", choices["raw_percentile"])
+
     def test_microsam_requires_decoder_only_for_specialized_models(self):
         self.sam.mkdir(parents=True)
         for name in training_models("microsam"):

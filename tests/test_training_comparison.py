@@ -105,7 +105,7 @@ class TrainingComparisonTests(unittest.TestCase):
             self.assertEqual(request["expected"], ["A", "B"])
             args = request["args"]
             self.assertEqual(args["validation_key"], "B")
-            for key in ("backend", "base_model", "advanced", "epochs"):
+            for key in ("backend", "base_model", "advanced", "epochs", "preset"):
                 self.assertEqual(args[key], trial[key])
             self.assertEqual(args["preprocess_mode"], trial["preprocess"])
             report = Path(row["report_path"])
@@ -120,6 +120,7 @@ class TrainingComparisonTests(unittest.TestCase):
         self.run_trials(1, 3, 2)
         self.assertEqual([r["args"]["epochs"] for r in self.requests], [20, 50, 100])
         self.assertEqual({r["args"]["preprocess_mode"] for r in self.requests}, {"brightfield_invert"})
+        self.assertEqual({r["args"]["preset"] for r in self.requests}, {"Custom · Default training"})
 
     def test_keep_all_saves_files_and_directories_even_when_f1_is_zero(self):
         rows = self.run_trials(0, 2, 4, keep_all=True)

@@ -41,28 +41,47 @@ def training_preprocessing(mode: str, backend: str, brightfield: bool) -> str:
     return "brightfield_invert" if brightfield else "raw_percentile"
 
 
-def training_input_choices(project_mode: str, backend: str, brightfield: bool) -> dict[str, str]:
+def training_input_choices(project_mode: str, backend: str, brightfield: bool,
+                           saved_mode: str = "") -> dict[str, str]:
     """Step 6 choices in display order, keyed by the exact input used for training."""
     preferred = training_preprocessing(project_mode, backend, brightfield)
     modes = segmentation_preprocessing_modes(backend, brightfield)
     choices = {}
     for mode in dict.fromkeys([preferred, *modes]):
         if mode == "brightfield_invert":
-            # Inversion follows the project. It is never an extra transform to select.
+            # Only offer inversion when it belongs to the project or saved weights.
             if mode == preferred:
                 choices[mode] = "Project setting" if mode == project_mode else "Brightfield default"
+            elif mode == saved_mode:
+                choices[mode] = "Saved model setting"
             continue
         label = "Original RGB or grayscale" if mode == "native" and brightfield else PREPROCESS_LABELS[mode]
-        choices[mode] = label + ("  ·  Project setting" if mode == project_mode else "")
+        if mode == project_mode:
+            label += "  ·  Project setting"
+        elif mode == saved_mode:
+            label += "  ·  Saved model setting"
+        choices[mode] = label
     return choices
 
 
-def brightfield_input_note(choices: dict[str, str]) -> str:
+def brightfield_input_note(choices: dict[str, str], selected: str = "") -> str:
     """Describe the actual model input without changing the displayed or measured pixels."""
-    if "brightfield_invert" in choices:
+    if "brightfield_invert" in choices and selected in ("", "brightfield_invert"):
         return (f"“{choices['brightfield_invert']}” automatically inverts the brightfield image so dark cells "
                 "appear bright to the model. Original images and measurements stay unchanged.")
-    return "This brightfield project uses the original stain contrast. No inversion is applied."
+    return "No inversion is applied to this input."
+
+
+def schedule_note(backend: str, brightfield: bool) -> str:
+    """Explain the scope of the pilot without implying transfer to another modality."""
+    detail = {
+        "microsam": "Micro-SAM exports the checkpoint selected by its validation metric.",
+        "cellpose": "Cellpose-SAM normalizes inputs internally. Match preprocessing when segmenting.",
+        "stardist": "Experimental. Check for missed cells even when validation loss falls.",
+    }[backend]
+    if brightfield:
+        return detail
+    return detail + " Epoch limits come from a brightfield pilot. Verify on your own fluorescence images."
 
 
 def training_models(backend: str) -> list[str]:

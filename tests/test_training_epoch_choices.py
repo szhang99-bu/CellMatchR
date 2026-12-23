@@ -28,6 +28,16 @@ def _dialog(raw):
 
 
 class EpochComparisonTests(unittest.TestCase):
+    def test_recommendation_applies_only_to_unmodified_default(self):
+        dialog = _dialog("")
+        dialog.preset_checks["High precision"] = Mock()
+        for value in ("", "37", "15,40", "invalid", ""):
+            dialog.epoch_value.get.return_value = value
+            _TrialDialog._count(dialog)
+            for name, check in dialog.preset_checks.items():
+                text = check.configure.call_args.kwargs["text"]
+                self.assertEqual("Recommended" in text, value == "" and name == "Default training")
+
     def test_order_whitespace_and_deduplication(self):
         self.assertEqual(_epoch_choices("  ", "cellpose"), [None])
         self.assertEqual(_epoch_choices("40, 30, 40 ,100", "cellpose"), [40, 30, 100])

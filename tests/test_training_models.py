@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from cellmatchr.training_models import (brightfield_input_note, model_status, project_preprocessing,
+from cellmatchr.training_models import (brightfield_input_note, model_status, preset_recommendation,
+                                        project_preprocessing, saved_input_note, schedule_note,
                                         training_input_choices, training_models, training_preprocessing)
 
 
@@ -28,6 +29,25 @@ class TrainingModelsTest(unittest.TestCase):
         })
         env.start()
         self.addCleanup(env.stop)
+
+    def test_recommendation_follows_family_and_modality(self):
+        for family, label in (("microsam", "Micro-SAM"), ("cellpose", "Cellpose-SAM"), ("stardist", "StarDist")):
+            for bright in (True, False):
+                text = preset_recommendation(family, bright)
+                self.assertIn(label, text)
+                self.assertIn("brightfield" if bright else "confocal", text)
+                self.assertIn("Recommended start", text)
+                note = schedule_note(family, bright)
+                self.assertEqual("brightfield pilot" in note, not bright)
+                self.assertEqual("Experimental" in note, family == "stardist")
+
+    def test_saved_input_mismatch_including_unavailable_and_mixed_choices(self):
+        modes = ["native", "brightfield_invert"]
+        self.assertEqual(saved_input_note("native", modes, ["native"]), "")
+        self.assertEqual(saved_input_note("", modes, ["native"]), "")
+        self.assertEqual(saved_input_note("unknown", modes, ["native"]), "")
+        self.assertIn("Starting weights used", saved_input_note("native", modes, modes))
+        self.assertIn("unavailable", saved_input_note("brightfield_invert", ["native"], ["native"]))
 
     def test_starting_models_match_supported_trainers(self):
         models = training_models("microsam")

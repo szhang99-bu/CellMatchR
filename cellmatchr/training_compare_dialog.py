@@ -12,7 +12,7 @@ from .launcher import (ACCENT, ACTIVE, BG, CARD, FG, FONT, FONT_BOLD, FONT_CARD_
                        FONT_TITLE, GREEN, SECONDARY_FG, YELLOW, _validate_microsam_checkpoint)
 from .retraining import TRAINING_PRESETS, list_trained_models, training_recipe
 from .training_comparison import make_trial
-from .training_models import (brightfield_input_note, model_status, schedule_note,
+from .training_models import (brightfield_input_note, model_status, saved_input_note, schedule_note,
                               training_input_choices, training_models)
 
 
@@ -254,17 +254,25 @@ class _TrialDialog(tk.Toplevel):
         for mode, label in choices.items():
             self.input_labels[mode] = label if mode == "brightfield_invert" else PREPROCESS_LABELS[mode]
             var = self.modes[mode] = tk.BooleanVar(self, mode in selected)
-            _check(self.input_frame, label, var, self._count).pack(anchor="w")
-        if self.brightfield:
-            self.input_note.configure(text=brightfield_input_note(choices))
+            _check(self.input_frame, label, var, self._update_inputs).pack(anchor="w")
         fallback = "This family cannot use the project input. " if preferred != self.project_mode else ""
         tip = _suggestion(self.backend, self.brightfield, choices)
         self.tip.configure(text=f"Suggested comparison   ·   {fallback}{tip}")
-        if index < 0:
+        self._update_inputs()
+
+    def _update_inputs(self):
+        selected = [mode for mode, var in self.modes.items() if var.get()]
+        if self.brightfield:
+            mode = "brightfield_invert" if "brightfield_invert" in selected else next(iter(selected), "")
+            self.input_note.configure(text=brightfield_input_note(self.input_labels, mode) if mode else "")
+        if self.weights.current() < 0:
             self.note.configure(text="The current weights are unavailable. Choose another starting model.", fg=YELLOW)
         else:
+            saved_mode = self.saved_inputs.get(self.selected.get(self.backend), "")
+            warning = saved_input_note(saved_mode, self.modes, selected)
             note = schedule_note(self.backend, self.brightfield)
-            self.note.configure(text=note + " Missing weights download only when you run.", fg=SECONDARY_FG)
+            self.note.configure(text=note + " " + (warning or "Missing weights download only when you run."),
+                                fg=YELLOW if warning else SECONDARY_FG)
         self._count()
 
     def _count(self, *_):
@@ -280,6 +288,8 @@ class _TrialDialog(tk.Toplevel):
             limit = limits[0] or training_recipe(self.backend, name)["epochs"]
             detail = (f"{len(limits)} limits" if len(limits) > 1 else
                       f"{limit} {'epoch' if limit == 1 else 'epochs'}")
+            if name == "Default training" and limits[0] is None:
+                detail += "   ★ Recommended"
             check.configure(text=f"{name}   ·   {detail}")
         count = len(limits) * sum(v.get() for v in self.presets.values()) * sum(v.get() for v in self.modes.values())
         self.add.configure(state="normal" if self.weights.current() >= 0 and count else "disabled")

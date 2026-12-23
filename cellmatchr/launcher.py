@@ -7458,7 +7458,8 @@ class CellMatchrLauncher:
         backend_var.trace_add("write", refresh_default_model_name)
         channel_var.trace_add("write", refresh_default_model_name)
         epochs_var = tk.StringVar()
-        from .training_models import (brightfield_input_note, model_status, project_preprocessing, schedule_note,
+        from .training_models import (brightfield_input_note, model_status, preset_recommendation,
+                                      project_preprocessing, saved_input_note, schedule_note,
                                       training_input_choices, training_models)
         brightfield = is_brightfield(self.config)
         preprocess_by_label = {}
@@ -7583,15 +7584,29 @@ class CellMatchrLauncher:
         for preset_name, recipe in TRAINING_PRESETS.items():
             choice = tk.Frame(preset_card, bg=CARD)
             choice.pack(fill="x", pady=2)
-            tk.Radiobutton(choice, text=preset_name, variable=preset_var,
+            header = tk.Frame(choice, bg=CARD)
+            header.pack(fill="x")
+            tk.Radiobutton(header, text=preset_name, variable=preset_var,
                            value=preset_name, command=lambda: apply_preset(),
                            bg=CARD, fg=FG, selectcolor=BG,
-                           activebackground=CARD, font=FONT).pack(anchor="w")
-            description = tk.Label(choice, text=recipe["description"], bg=CARD, fg=MUTED,
-                                   font=("Segoe UI", 8), wraplength=730, justify="left")
+                           activebackground=CARD, font=FONT).pack(side="left")
+            if preset_name == "Default training":
+                recommendation = tk.Label(header, bg=CARD, fg=ACCENT, font=FONT_BOLD, justify="left")
+                recommendation.pack(side="left", padx=8)
+            description = tk.Label(choice, text=recipe["description"], bg=CARD, fg=SECONDARY_FG,
+                                   font=FONT, wraplength=730, justify="left")
             description.pack(anchor="w", padx=(22, 0))
             preset_descriptions[preset_name] = description
         preset_card.pack(fill="x", pady=(12, 3))
+
+        def wrap_presets(event):
+            width = max(180, event.width - 30)
+            for description in preset_descriptions.values():
+                description.configure(wraplength=width)
+            recommendation.configure(wraplength=max(120, width - 180))
+            schedule.configure(wraplength=width)
+
+        preset_card.bind("<Configure>", wrap_presets)
 
         def show_schedule(*_):
             family = backend_var.get()
@@ -7607,6 +7622,7 @@ class CellMatchrLauncher:
                 if not 1 <= batch <= 64:
                     raise ValueError
             except ValueError:
+                recommendation.config(text="")
                 schedule.config(text="Check the epochs, learning rate and batch size in Advanced settings.", fg=YELLOW)
                 return
             overrides = dict(batch_size=batch, learning_rate=target, sampling_focus=sampling_focus_var.get())
@@ -7615,6 +7631,8 @@ class CellMatchrLauncher:
             elif family == "stardist" and loss_var.get() != "Model default":
                 overrides["loss"] = loss_var.get()
             label = preset_label(family, preset_var.get(), count, overrides)
+            recommendation.config(text=preset_recommendation(family, brightfield)
+                                  if label == preset_var.get() else "")
             if label == preset_var.get():
                 label = "Preset"
             duration = f"{count} epoch" + ("" if count == 1 else "s")
@@ -7626,10 +7644,10 @@ class CellMatchrLauncher:
             else:
                 note = "Check held-out detections"
             mode = preprocess_by_label.get(preprocess_var.get(), "")
-            saved = saved_inputs.get(base_var.get())
+            input_warning = saved_input_note(saved_inputs.get(base_var.get(), ""), preprocess_by_label.values(), [mode])
             details = f"{label} · {duration} · Learning rate {target:g} · {note} · {PREPROCESS_LABELS.get(mode, mode)}"
-            if saved and saved != mode and saved in preprocess_by_label.values():
-                details += f"\nStarting weights used {PREPROCESS_LABELS[saved].lower()}. Check preprocessing in Advanced settings."
+            if input_warning:
+                details += f"\n{input_warning}"
             schedule.config(text=details, fg=ACCENT)
 
         def apply_preset(*_):

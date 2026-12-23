@@ -1516,7 +1516,12 @@ Missing annotations can make correct detections look like false positives.
 
 ### Training presets
 
-Choose **Default training** first. The numbers below are **epoch limits**.
+The star beside **Default training** marks a recommended starting point
+for the selected model family and image type. Choose another preset at
+any time or change the limits in **Advanced settings**. Entering your own
+epoch limits in the comparison window hides the star.
+
+The numbers below are **epoch limits**.
 The brightfield pilot used a small set of bulk-corrected images. Fluorescence
 and confocal projects use the same limits provisionally. Those limits have
 not been validated on reviewed confocal images. Each channel retains its

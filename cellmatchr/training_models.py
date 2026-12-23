@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Collection
 from pathlib import Path
 from stat import S_ISREG
 from zipfile import is_zipfile
@@ -70,6 +71,23 @@ def brightfield_input_note(choices: dict[str, str], selected: str = "") -> str:
         return (f"“{choices['brightfield_invert']}” automatically inverts the brightfield image so dark cells "
                 "appear bright to the model. Original images and measurements stay unchanged.")
     return "No inversion is applied to this input."
+
+
+def preset_recommendation(backend: str, brightfield: bool) -> str:
+    """Identify a starting point within the selected family, without ranking models."""
+    family = {"microsam": "Micro-SAM", "cellpose": "Cellpose-SAM", "stardist": "StarDist"}[backend]
+    modality = "brightfield" if brightfield else "fluorescence / confocal"
+    return f"★ Recommended start for {family} · {modality}"
+
+
+def saved_input_note(saved_mode: str, available: Collection[str], selected: Collection[str]) -> str:
+    """Explain a known preprocessing mismatch without silently switching the input."""
+    if saved_mode not in PREPROCESS_LABELS or not selected or all(mode == saved_mode for mode in selected):
+        return ""
+    start = f"Starting weights used {PREPROCESS_LABELS[saved_mode].lower()}."
+    if saved_mode not in available:
+        return f"{start} This input is unavailable for this project and model family."
+    return f"{start} Check preprocessing before training."
 
 
 def schedule_note(backend: str, brightfield: bool) -> str:

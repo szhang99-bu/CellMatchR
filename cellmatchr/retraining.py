@@ -61,12 +61,12 @@ TRAINING_PRESETS = {
         "learning_rate": 3e-6, "sampling_focus": "none",
     },
     "Recall follow-up": {
-        "description": "Continue at a lower rate and repeat tiles with manually added cells.",
+        "description": "Select saved weights above. Use a lower rate and repeat tiles with manually added cells.",
         "epochs": {"microsam": 8, "cellpose": 11, "stardist": 1},
         "learning_rate": 3e-6, "sampling_focus": "missed_cells",
     },
     "Precision follow-up": {
-        "description": "Continue at a lower rate and repeat tiles with artifacts or located erasures.",
+        "description": "Select saved weights above. Use a lower rate and repeat tiles with rejected objects.",
         "epochs": {"microsam": 8, "cellpose": 11, "stardist": 1},
         "learning_rate": 3e-6, "sampling_focus": "rejected_cells",
     },

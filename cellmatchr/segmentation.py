@@ -36,7 +36,7 @@ else:
 from cellmatchr.microsam2 import DEFAULT_MODEL as MICROSAM2_DEFAULT_MODEL
 from cellmatchr.microsam2 import DISPLAY_NAME as MICROSAM2_DISPLAY, MicroSam2, preprocessing_name
 from cellmatchr.file_paths import is_appledouble_sidecar, prediction_channel, scan_image_files
-from cellmatchr.config import project_tile_geometry
+from cellmatchr.config import project_tile_geometry, recorded_channel_models
 from cellmatchr.segmentation_acceleration import (
     AccelerationLimits, AdaptiveTileWorkers, ResourceMonitor, torch_device,
 )
@@ -119,6 +119,7 @@ TILE_SHAPE_2D, HALO_2D = project_tile_geometry({})
 # "stardist"  → StarDist 2D (optional TensorFlow backend)
 SEG_BACKEND = "microsam"
 CUSTOM_MODEL_PATH = ""
+MICROSAM2_MODEL_PATH = ""
 CELLPOSE_MODEL_PATH = ""
 CELLPOSE_VARIANT = "cpsam"
 STARDIST_MODEL_PATH = ""
@@ -2067,10 +2068,11 @@ def _run_identity() -> dict:
         "channels": list(CHANNELS_TO_PREDICT),
     }
     if CHANNEL_MODEL_PROFILES:
-        identity["channel_models"] = CHANNEL_MODEL_PROFILES
+        identity["channel_models"] = recorded_channel_models(CHANNEL_MODEL_PROFILES)
     if SLIDE_SIGNAL_TYPE == "brightfield":
         identity["slide_signal_type"] = "brightfield"
     chosen = {"microsam": CUSTOM_MODEL_PATH,
+              "microsam2": MICROSAM2_MODEL_PATH,
               "cellpose": CELLPOSE_MODEL_PATH,
               "stardist": STARDIST_MODEL_PATH}.get(SEG_BACKEND)
     if chosen:
@@ -2088,6 +2090,7 @@ def _current_prediction_settings(grouped_profiles=None):
         "seg_backend": SEG_BACKEND,
         "seg_model_type": MODEL_TYPE,
         "seg_microsam2_model": MICROSAM2_MODEL,
+        "seg_microsam2_model_path": MICROSAM2_MODEL_PATH,
         "seg_preprocess_mode": PREPROCESS_MODE,
         "seg_microsam2_preprocess_mode": MICROSAM2_PREPROCESS_MODE,
         "seg_custom_model_path": CUSTOM_MODEL_PATH,
@@ -2443,7 +2446,7 @@ def _prediction_models(resources, device):
     predictor = segmenter = cellpose_model = stardist_model = microsam2_model = None
 
     if SEG_BACKEND == "microsam2":
-        microsam2_model = resources.enter_context(MicroSam2(MICROSAM2_MODEL, device))
+        microsam2_model = resources.enter_context(MicroSam2(MICROSAM2_MODEL_PATH or MICROSAM2_MODEL, device))
     elif SEG_BACKEND == "cellpose":
         print(f"Segmentation backend: Cellpose {CELLPOSE_VARIANT}")
         try:
@@ -2798,7 +2801,7 @@ def _apply_config(config_path: str) -> None:
     global DRY_RUN, TEST_RUN, SKIP_SUBDIRS, ACCELERATION_LIMITS
     global PER_CHANNEL_FILTERS_ENABLED, PER_CHANNEL_FILTERS
     global SEG_BACKEND, CELLPOSE_DIAMETER, CELLPOSE_FLOW_THRESHOLD, CELLPOSE_CELLPROB_THRESHOLD
-    global CUSTOM_MODEL_PATH, CELLPOSE_MODEL_PATH, CELLPOSE_VARIANT, STARDIST_MODEL_PATH
+    global CUSTOM_MODEL_PATH, MICROSAM2_MODEL_PATH, CELLPOSE_MODEL_PATH, CELLPOSE_VARIANT, STARDIST_MODEL_PATH
     global PROJECT_CHANNEL_NAMES
 
     with open(config_path) as f:
@@ -2823,6 +2826,7 @@ def _apply_config(config_path: str) -> None:
     if str(cfg.get("seg_backend", "")).strip().lower() in ("microsam", "microsam2", "cellpose", "stardist"):
         SEG_BACKEND = str(cfg["seg_backend"]).strip().lower()
     MICROSAM2_MODEL = str(cfg.get("seg_microsam2_model") or MICROSAM2_DEFAULT_MODEL)
+    MICROSAM2_MODEL_PATH = str(cfg.get("seg_microsam2_model_path") or "").strip()
     MICROSAM2_PREPROCESS_MODE = str(cfg.get("seg_microsam2_preprocess_mode") or "native")
     CUSTOM_MODEL_PATH = str(cfg.get("seg_custom_model_path") or "").strip()
     CELLPOSE_MODEL_PATH = str(cfg.get("seg_cellpose_model_path") or "").strip()

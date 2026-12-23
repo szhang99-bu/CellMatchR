@@ -49,6 +49,7 @@ class FirstInstallModelsTests(unittest.TestCase):
         self.assertEqual(attempted, [(backend, model) for _, backend, model in setup.DEFAULT_WIZARD_MODELS])
         self.assertIn("StarDist · 2D versatile fluorescence - ready", stdout.getvalue())
         self.assertIn("2/4", stdout.getvalue())
+        self.assertIn("separate Python environment for segmentation and retraining", stdout.getvalue())
         self.assertIn("takes around 10 minutes. Model weights download afterward.", stdout.getvalue())
         self.assertIn("Models to retry: Micro-SAM · vit_b_lm, Cellpose-SAM", stdout.getvalue())
         self.assertIn("Additional Pretrained Model Downloads", stdout.getvalue())

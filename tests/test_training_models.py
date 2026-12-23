@@ -20,10 +20,12 @@ class TrainingModelsTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.sam = self.root / "sam" / "models"
+        self.sam2 = self.root / "sam2" / "model-cache" / "models"
         self.cellpose = self.root / "cellpose"
         self.keras = self.root / "keras"
         env = patch.dict(os.environ, {
             "MICROSAM_CACHEDIR": str(self.sam.parent),
+            "CELLMATCHR_MICROSAM2_HOME": str(self.sam2.parent.parent),
             "CELLPOSE_LOCAL_MODELS_PATH": str(self.cellpose),
             "KERAS_HOME": str(self.keras),
         })
@@ -31,7 +33,8 @@ class TrainingModelsTest(unittest.TestCase):
         self.addCleanup(env.stop)
 
     def test_recommendation_follows_family_and_modality(self):
-        for family, label in (("microsam", "Micro-SAM"), ("cellpose", "Cellpose-SAM"), ("stardist", "StarDist")):
+        for family, label in (("microsam", "Micro-SAM"), ("cellpose", "Cellpose-SAM"),
+                              ("stardist", "StarDist"), ("microsam2", "Micro-SAM2")):
             for bright in (True, False):
                 text = preset_recommendation(family, bright)
                 self.assertIn(label, text)
@@ -59,8 +62,9 @@ class TrainingModelsTest(unittest.TestCase):
         ])
         self.assertEqual(training_models("cellpose"), ["cpsam"])
         self.assertEqual(training_models("stardist"), ["2D_versatile_fluo"])
-        self.assertEqual(training_models("microsam2"), [])
-        self.assertEqual(model_status("microsam2", "hvit_b_cells"), "Unsupported")
+        self.assertEqual(training_models("microsam2"),
+                         ["hvit_b_cells", "hvit_t_cells", "hvit_s_cells", "hvit_l_cells"])
+        self.assertEqual(model_status("unknown", ""), "Unsupported")
 
     def test_project_preprocessing_uses_current_channel_and_family(self):
         config = dict(seg_channels="0, 1", seg_per_channel_models_enabled=True,
@@ -82,20 +86,20 @@ class TrainingModelsTest(unittest.TestCase):
         for kind, signal in (("czi", "brightfield"), ("vsi", "fluorescence")):
             config = dict(input_type=kind, slide_signal_type=signal, seg_preprocess_mode="brightfield_invert")
             self.assertEqual(project_preprocessing(config, 0), "local_bg_subtract")
-            for backend in ("microsam", "stardist", "cellpose"):
+            for backend in ("microsam", "stardist", "cellpose", "microsam2"):
                 choices = training_input_choices("brightfield_invert", backend, False)
                 self.assertNotIn("brightfield_invert", choices)
                 self.assertNotIn("brightfield", " ".join(choices.values()).lower())
 
     def test_brightfield_inversion_is_the_project_setting_only(self):
-        for backend in ("microsam", "stardist", "cellpose"):
+        for backend in ("microsam", "stardist", "cellpose", "microsam2"):
             choices = training_input_choices("brightfield_invert", backend, True)
             self.assertEqual(next(iter(choices.items())), ("brightfield_invert", "Project setting"))
             self.assertNotIn("invert", " ".join(choices.values()).lower())
             self.assertIn("automatically inverts", brightfield_input_note(choices))
             self.assertEqual(choices["raw_percentile"], "Percentile scaling")
             self.assertEqual(len(set(choices.values())), len(choices))
-            self.assertEqual("native" in choices, backend == "cellpose")
+            self.assertEqual("native" in choices, backend in ("cellpose", "microsam2"))
 
     def test_existing_brightfield_modes_and_native_fallback(self):
         for mode in ("native", "raw_percentile", "tile_clahe"):
@@ -136,6 +140,26 @@ class TrainingModelsTest(unittest.TestCase):
         (self.sam / "vit_b_lm").unlink()
         self.assertEqual(model_status("microsam", ""), "Incomplete")
 
+    def test_microsam2_requires_matching_pair_in_its_own_cache(self):
+        self.sam.mkdir(parents=True)
+        self.sam2.mkdir(parents=True)
+        for name in training_models("microsam2"):
+            with self.subTest(model=name):
+                (self.sam / name).write_bytes(b"other cache")
+                (self.sam / f"{name}_decoder").write_bytes(b"other cache")
+                self.assertEqual(model_status("microsam2", name), "Not downloaded")
+                (self.sam2 / name).write_bytes(b"encoder")
+                self.assertEqual(model_status("microsam2", name), "Incomplete")
+                decoder = self.sam2 / f"{name}_decoder"
+                decoder.touch()
+                self.assertEqual(model_status("microsam2", name), "Incomplete")
+                decoder.write_bytes(b"decoder")
+                self.assertEqual(model_status("microsam2", name), "Downloaded")
+        self.assertEqual(model_status("microsam2", ""), "Downloaded")
+        other = self.root / "old.pth"
+        other.write_bytes(b"version one weights")
+        self.assertEqual(model_status("microsam2", str(other)), "Incompatible")
+
     def test_cellpose_and_stardist_cache_layouts(self):
         self.cellpose.mkdir()
         (self.cellpose / "cpsam").touch()
@@ -152,7 +176,8 @@ class TrainingModelsTest(unittest.TestCase):
         self.assertEqual(model_status("stardist", name), "Downloaded")
 
     def test_local_weights_and_stardist_folder(self):
-        for backend, name in (("cellpose", "my model"), ("microsam", "my model.pth")):
+        for backend, name in (("cellpose", "my model"), ("microsam", "my model.pth"),
+                              ("microsam2", "my model.pt")):
             path = self.root / name
             self.assertEqual(model_status(backend, str(path)), "Missing file")
             path.touch()
@@ -177,7 +202,7 @@ class TrainingModelsTest(unittest.TestCase):
         # -S excludes installed packages even when the full training environment exists.
         code = """
 from cellmatchr.training_models import training_models, model_status
-for trainer in ("microsam", "cellpose", "stardist"):
+for trainer in ("microsam", "cellpose", "stardist", "microsam2"):
     for base in training_models(trainer):
         assert model_status(trainer, base) == "Not downloaded"
 """

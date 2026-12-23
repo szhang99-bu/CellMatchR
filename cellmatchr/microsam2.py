@@ -15,7 +15,23 @@ DEFAULT_MODEL = "hvit_b_cells"
 BASE_MODELS = ("hvit_t", "hvit_s", "hvit_b", "hvit_l")
 MODELS = ("hvit_t_cells", "hvit_s_cells", DEFAULT_MODEL, "hvit_l_cells",
           "hvit_s_em_mito", "hvit_s_em_nuclei", *BASE_MODELS)
+TRAINABLE_MODELS = (DEFAULT_MODEL, "hvit_t_cells", "hvit_s_cells", "hvit_l_cells")
 DISPLAY_NAME = "micro-SAM2"
+_TRAINING_MARKER = ".training_ready_v1"
+_TRAINING_REQUIREMENTS = ["torch-em>=0.10.8", "tensorboard", "tifffile"]
+_TRAINING_CHECK = """
+from pathlib import Path
+import sys
+if sys.prefix == sys.base_prefix or not Path(sys.prefix).samefile(sys.argv[1]):
+    raise RuntimeError("Expected the isolated micro-SAM2 runtime.")
+from micro_sam.v2.training import default_sam2_loader, train_automatic
+from micro_sam.v2.training.training import _build_unisam2_model
+from micro_sam.v2.training import UniSAM2Trainer
+from micro_sam.v2.loss.directed_distance_based import DirectedDistanceLoss
+from micro_sam.util import training_autocast_dtype
+from torch.utils.tensorboard import SummaryWriter
+import tifffile
+"""
 
 
 def preprocessing_name(brightfield, mode="native"):
@@ -38,6 +54,10 @@ def _runtime_home():
     return Path(override).expanduser() if override else Path.home() / "CellMatchR" / "MicroSAM2"
 
 
+def model_cache_dir():
+    return _runtime_home() / "model-cache" / "models"
+
+
 def _torch_channel(device):
     if sys.platform == "darwin":
         return ""
@@ -50,12 +70,13 @@ def _torch_channel(device):
     return "cpu"
 
 
-def _prepare_runtime(home, device, env):
+def _prepare_runtime(home, device, env, *, training=False):
     channel = _torch_channel(device)
     python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
     runtime = home / f"runtime-{VERSION}-py{python_version}-{channel or 'mac'}"
     python = _runtime_python(runtime)
-    if not ((runtime / ".setup_complete").is_file() and python.is_file()):
+    if (not (runtime / ".setup_complete").is_file() or not python.is_file()
+            or (training and not (runtime / _TRAINING_MARKER).is_file())):
         # The installer owns its lock independently of a cancelled GUI run.
         # A retry waits for it instead of writing to the same venv.
         try:
@@ -65,7 +86,7 @@ def _prepare_runtime(home, device, env):
                 env=env, stdin=subprocess.DEVNULL, check=True, timeout=7200)
         except (OSError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f"{DISPLAY_NAME} setup failed. Check the error above and "
-                               "run segmentation again to retry.") from exc
+                               "retry this step.") from exc
     return python
 
 
@@ -101,17 +122,44 @@ def _install_runtime(runtime, channel):
     runtime = Path(runtime)
     python = _runtime_python(runtime)
     ready = runtime / ".setup_complete"
+    training_ready = runtime / _TRAINING_MARKER
     runtime.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(runtime) + ".lock", timeout=3600):
-        if ready.is_file() and python.is_file():
+        existing = ready.is_file() and python.is_file()
+        if existing and training_ready.is_file():
             return
-        ready.unlink(missing_ok=True)
-        print(f"[MODEL] {DISPLAY_NAME}: preparing its Python environment. First use downloads "
-              "the runtime and selected model weights.", flush=True)
+        training_ready.unlink(missing_ok=True)
         pip = [str(python), "-I", "-m", "pip", "install", "--no-input",
                "--disable-pip-version-check", "--no-cache-dir"]
         torch_packages = ["torch==2.10.0", "torchvision==0.25.0"]
         env = _environment()
+        # Never let a parent pip target redirect packages into CellMatchR.
+        for key in ("PIP_PREFIX", "PIP_TARGET", "PIP_USER"):
+            env.pop(key, None)
+        env["PIP_REQUIRE_VIRTUALENV"] = "1"
+        packages = [f"micro-sam=={VERSION}", *torch_packages, *_TRAINING_REQUIREMENTS]
+
+        def verify_training():
+            print(f"[MODEL] Checking {DISPLAY_NAME} retraining support…", flush=True)
+            subprocess.run([str(python), "-I", "-c", _TRAINING_CHECK, str(runtime)],
+                           env=env, check=True, timeout=300)
+            training_ready.touch()
+
+        if existing:
+            # Inference-only installs often have all dependencies already.
+            # Do this once, on the first training request or setup retry.
+            try:
+                verify_training()
+            except subprocess.CalledProcessError:
+                print(f"[MODEL] Installing missing {DISPLAY_NAME} training dependencies…", flush=True)
+                _set_installer_pip_progress(python, env)
+                subprocess.run(pip + packages, env=env, check=True, timeout=1800)
+                verify_training()
+            return
+
+        ready.unlink(missing_ok=True)
+        print(f"[MODEL] {DISPLAY_NAME}: preparing its segmentation and retraining environment. "
+              "First use downloads the runtime and selected model weights.", flush=True)
         subprocess.run([sys.executable, "-I", "-m", "venv", str(runtime)],
                        env=env, check=True, timeout=300)
         _set_installer_pip_progress(python, env)
@@ -124,9 +172,10 @@ def _install_runtime(runtime, channel):
             subprocess.run(pip + ["setuptools>=61", "wheel"], env=env, check=True, timeout=300)
             subprocess.run(pip + ["--no-build-isolation", "--no-deps", "sam2==1.1.0"],
                            env=env, check=True, timeout=300)
-        subprocess.run(pip + [f"micro-sam=={VERSION}"] + torch_packages,
+        subprocess.run(pip + packages,
                        env=env, check=True, timeout=1800)
         ready.touch()
+        verify_training()
 
 
 def _send(stream, message, array=None):
@@ -157,16 +206,41 @@ def _receive(stream):
     return message, np.frombuffer(payload, dtype=message["dtype"]).reshape(message["shape"])
 
 
-def _worker_command(model, device, *, download_only=False):
-    if model not in MODELS:
-        raise ValueError(f"Unknown {DISPLAY_NAME} model: {model}")
+def _worker_runtime(device, *, training):
     home = _runtime_home()
     env = _environment()
     env["MICROSAM_CACHEDIR"] = str(home / "model-cache")
     if device == "mps":
         env.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
         env.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "1.7")
-    python = _prepare_runtime(home, device, env)
+    python = _prepare_runtime(home, device, env, training=training)
+    return python, env
+
+
+def training_command(device):
+    """Run fine-tuning only in the same isolated venv used for segmentation."""
+    python, env = _worker_runtime(device, training=True)
+    env["CELLMATCHR_MICROSAM2_RUNTIME"] = str(python.parent.parent.absolute())
+    worker = Path(__file__).resolve().with_name("microsam2_training.py")
+    return [str(python), "-I", str(worker)], env
+
+
+def validated_model_name(model, *, download_only=False):
+    """Return a built-in name or absolute checkpoint path, never a fallback."""
+    if model in MODELS:
+        return model
+    if not download_only and isinstance(model, (str, os.PathLike)):
+        path = Path(model).expanduser()
+        if path.suffix.lower() == ".pt":
+            if not path.is_file():
+                raise FileNotFoundError(f"{DISPLAY_NAME} checkpoint not found: {path}")
+            return str(path.absolute())
+    raise ValueError(f"Unknown {DISPLAY_NAME} model: {model}")
+
+
+def _worker_command(model, device, *, download_only=False):
+    model = validated_model_name(model, download_only=download_only)
+    python, env = _worker_runtime(device, training=download_only)
     command = [str(python), "-I", str(Path(__file__).resolve())]
     if download_only:
         command.append("--download")
@@ -303,9 +377,7 @@ class MicroSam2:
     """Keep one model loaded for all tiles and channels in a run."""
 
     def __init__(self, model, device):
-        if model not in MODELS:
-            raise ValueError(f"Unknown {DISPLAY_NAME} model: {model}")
-        self.model, self.device = model, device
+        self.model, self.device = validated_model_name(model), device
         self.process = None
         self.metal_memory = None
 
@@ -360,6 +432,31 @@ class MicroSam2:
             process.stdout.close()
 
 
+def _load_segmenter(model, device):
+    if model in MODELS:
+        from micro_sam.v2.automatic_segmentation import get_predictor_and_segmenter
+
+        _prepare_model_weights(model)
+        return get_predictor_and_segmenter(model_type=model, device=device)
+
+    # Isolated Python (-I) excludes sibling modules from sys.path. Only
+    # execute the bundled loader, never code from the weights directory.
+    import runpy
+
+    loader = Path(__file__).resolve().with_name("microsam2_training.py")
+    return runpy.run_path(str(loader))["load_trained_segmenter"](model, device)
+
+
+def _prediction_options(model):
+    if model in BASE_MODELS:
+        return {}
+    if model in MODELS:
+        return {"min_size": 0}
+    # Fine-tuning presents each project tile as one field. The upstream
+    # automatic split above 768 px would change cell scale at inference.
+    return {"min_size": 0, "tile_shape": (0, 0), "halo": (0, 0)}
+
+
 def _worker(model, device):
     import numpy as np
     import torch
@@ -376,17 +473,13 @@ def _worker(model, device):
 
     with redirect_stdout(sys.stderr):
         try:
-            from micro_sam.v2.automatic_segmentation import (
-                automatic_instance_segmentation, get_predictor_and_segmenter,
-            )
+            from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
 
             if ((device == "cuda" and not torch.cuda.is_available()) or
                     (device == "mps" and not torch.backends.mps.is_available())):
                 device = "cpu"
             print(f"{DISPLAY_NAME}: using {device}", file=sys.stderr, flush=True)
-            _prepare_model_weights(model)
-            predictor, segmenter = get_predictor_and_segmenter(
-                model_type=model, device=device)
+            predictor, segmenter = _load_segmenter(model, device)
             print(f"[MODEL] {DISPLAY_NAME} weights ready. Generating predictions…", flush=True)
         except Exception as exc:
             traceback.print_exc()
@@ -399,9 +492,8 @@ def _worker(model, device):
             except EOFError:
                 return
             try:
-                options = {} if model in BASE_MODELS else {"min_size": 0}
                 labels = automatic_instance_segmentation(
-                    predictor, segmenter, image, ndim=2, verbose=False, **options)
+                    predictor, segmenter, image, ndim=2, verbose=False, **_prediction_options(model))
                 _send(protocol_out, memory_status(), np.asarray(labels, dtype=np.uint32))
             except Exception as exc:
                 traceback.print_exc()

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cellmatchr.training_comparison import ComparisonJob, _check_split, make_trial
+from cellmatchr.training_comparison import ComparisonJob, _check_split, _train_one, make_trial
 from cellmatchr.training_models import training_input_choices
 from cellmatchr.training_report import compare_scores
 
@@ -53,7 +53,7 @@ class TrainingComparisonTests(unittest.TestCase):
             model = work / f"trial-{number}"
             model.mkdir()
             (model / "optimizer.pt").write_bytes(b"training state")
-            relative = {"microsam": "model.pth", "cellpose": "models/cpsam",
+            relative = {"microsam": "model.pth", "microsam2": "model.pt", "cellpose": "models/cpsam",
                         "stardist": "stardist"}[args["backend"]]
             weights = model / relative
             if args["backend"] == "stardist":
@@ -121,6 +121,34 @@ class TrainingComparisonTests(unittest.TestCase):
         self.assertEqual([r["args"]["epochs"] for r in self.requests], [20, 50, 100])
         self.assertEqual({r["args"]["preprocess_mode"] for r in self.requests}, {"brightfield_invert"})
         self.assertEqual({r["args"]["preset"] for r in self.requests}, {"Custom · Default training"})
+
+    def test_microsam2_compares_builtin_and_saved_weights(self):
+        saved = self.library / "Previous" / "custom.pt"
+        saved.write_bytes(b"starting model")
+        self.trials = [
+            make_trial("microsam2", "", "Default training", "native"),
+            make_trial("microsam2", str(saved), "Gentle follow-up", "brightfield_invert"),
+        ]
+        rows = self.run_trials(3, 4)
+        self.assertEqual([r["args"]["base_model"] for r in self.requests], ["hvit_b_cells", str(saved)])
+        self.assertTrue(all("freeze_encoder" not in r["args"]["advanced"] for r in self.requests))
+        self.assertEqual(Path(rows[1]["model_path"]).name, "model.pt")
+        self.assertEqual(saved.read_bytes(), b"starting model")
+        summary = Path(rows[1]["report_path"]).with_suffix(".html").read_text(encoding="utf-8")
+        self.assertIn("Micro-SAM2", summary)
+        with self.assertRaisesRegex(ValueError, "Incompatible"):
+            make_trial("microsam2", str(self.previous), "Short trial", "native")
+
+    def test_microsam2_sends_seed_to_isolated_trainer(self):
+        observed = []
+
+        def record(**kwargs):
+            observed.append((os.environ.get("CELLMATCHR_TRAINING_SEED"), kwargs["patch_seed"]))
+            return {}
+
+        with patch.dict(os.environ), patch("cellmatchr.training_comparison.train_model", side_effect=record):
+            _train_one(dict(seed=42, args=dict(backend="microsam2"), work=str(self.root), expected=[]))
+        self.assertEqual(observed, [("42", 42)])
 
     def test_keep_all_saves_files_and_directories_even_when_f1_is_zero(self):
         rows = self.run_trials(0, 2, 4, keep_all=True)

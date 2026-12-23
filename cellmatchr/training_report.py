@@ -11,10 +11,11 @@ import numpy as np
 
 from .config import load_project_config, project_tile_geometry
 from .file_paths import read_tiff
+from .microsam2 import DEFAULT_MODEL as MICROSAM2_MODEL, MicroSam2
 from .training_history import learning_curve, read_history, save_history
 
 _DEFAULT_MODELS = {"cellpose": "cpsam", "microsam": "vit_b_lm",
-                   "stardist": "2D_versatile_fluo"}
+                   "stardist": "2D_versatile_fluo", "microsam2": MICROSAM2_MODEL}
 
 
 def _predict_mask(raw: np.ndarray, backend: str, model_name: str,
@@ -32,12 +33,14 @@ def _predict_mask(raw: np.ndarray, backend: str, model_name: str,
     predictor = segmenter = cellpose_model = None
     runtime = nullcontext()
     kwargs = {}
+    if native_brightfield is not None and backend in ("cellpose", "microsam2"):
+        kwargs["native_brightfield"] = native_brightfield
     if backend == "cellpose":
         from cellpose import models
         cellpose_model = models.CellposeModel(gpu=device != "cpu",
                                              pretrained_model=model_name)
-        if native_brightfield is not None:
-            kwargs["native_brightfield"] = native_brightfield
+    elif backend == "microsam2":
+        runtime = MicroSam2(model_name, device)
     elif backend == "stardist":
         from .stardist_runtime import BUILTIN_MODEL, StarDistRuntime
         if model_name == BUILTIN_MODEL or Path(model_name).is_dir():
@@ -64,15 +67,20 @@ def _predict_mask(raw: np.ndarray, backend: str, model_name: str,
                 "CELLPOSE_VARIANT": "cpsam", "CELLPOSE_DIAMETER": 0,
                 "CELLPOSE_FLOW_THRESHOLD": .4,
                 "CELLPOSE_CELLPROB_THRESHOLD": 0}
+    if backend == "microsam2":
+        override["MICROSAM2_PREPROCESS_MODE"] = preprocess
     previous = {key: getattr(seg, key) for key in override}
     try:
         for key, value in override.items():
             setattr(seg, key, value)
-        with runtime as stardist_model:
+        with runtime as runtime_model:
+            if backend == "microsam2":
+                kwargs["microsam2_model"] = runtime_model
+            elif backend == "stardist":
+                kwargs["stardist_model"] = runtime_model
             return seg.segment_by_tiling(
                 predictor, segmenter, raw,
-                tile_shape, halo, 2, cellpose_model=cellpose_model,
-                stardist_model=stardist_model, **kwargs)
+                tile_shape, halo, 2, cellpose_model=cellpose_model, **kwargs)
     finally:
         for key, value in previous.items():
             setattr(seg, key, value)
@@ -414,6 +422,15 @@ def build_report(project: Path, output: Path, result: dict,
               "allow_completed_only": result.get("allow_completed_only", False),
               "skipped": result.get("skipped", []),
               "advanced": result["advanced"], "preprocess": preprocess}
+    if result["backend"] == "microsam2":
+        # Compare the two actual Step 3 prediction paths. Document the
+        # upstream tiling difference for large fields and built-in weights.
+        trained_input = "One model input per project tile"
+        report["evaluation_settings"] = {
+            "Before": (trained_input if str(base_model).lower().endswith(".pt") else
+                       "Built-in model splits project tiles larger than 768 px internally"),
+            "After": trained_input,
+        }
     path = folder / "report.json"
     try:
         _write_comparison_csv(folder / "validation_metrics.csv", report)

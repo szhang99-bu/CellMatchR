@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .config import PREPROCESS_LABELS
+from .training_models import TRAINING_FAMILIES
 from .training_report import METRICS, epoch_settings
 from .training_summary import _CSS, _EPOCH_NOTE, _change, _pairs, _table, _text, _value
 
@@ -99,9 +100,8 @@ def _csv_row(row, mode, link):
 
 
 def _run_details(row, link):
-    family = {"microsam": "Micro-SAM", "cellpose": "Cellpose", "stardist": "StarDist"}
     settings = {
-        "Model family": family.get(row["backend"], row["backend"]),
+        "Model family": TRAINING_FAMILIES.get(row["backend"], row["backend"]),
         "Starting model": row["base"],
         "Preset": row["preset"],
         "Preprocessing": PREPROCESS_LABELS.get(row["preprocess"], row["preprocess"]),

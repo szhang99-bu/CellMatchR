@@ -3,6 +3,8 @@
 import tempfile
 import unittest
 import hashlib
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +14,7 @@ import numpy as np
 import tifffile
 
 from cellmatchr import segmentation as seg
+from cellmatchr import microsam2
 from cellmatchr.launcher import CellMatchrLauncher
 from cellmatchr.microsam2 import _download_weight_ranges, _install_runtime, _prepare_model_weights
 
@@ -33,12 +36,105 @@ class MicroSam2Tests(unittest.TestCase):
                 ):
                     _install_runtime(runtime, channel)
                 self.assertTrue((runtime / ".setup_complete").is_file())
+                self.assertTrue((runtime / microsam2._TRAINING_MARKER).is_file())
                 self.assertEqual(run.call_args_list[0].args[0][-1], str(runtime))
-                self.assertEqual(len(run.call_args_list[1:]), pip_calls)
+                self.assertEqual(len(run.call_args_list[1:-1]), pip_calls)
+                for requirement in microsam2._TRAINING_REQUIREMENTS:
+                    self.assertIn(requirement, run.call_args_list[-2].args[0])
+                probe = run.call_args_list[-1].args[0]
+                self.assertEqual(probe[1:3], ["-I", "-c"])
+                self.assertIn("from micro_sam.v2.training import", probe[3])
+                self.assertIn("train_automatic", probe[3])
                 for call in run.call_args_list[1:]:
                     self.assertEqual(Path(call.args[0][0]).parent.parent, runtime)
                     self.assertEqual(call.kwargs["env"]["PIP_PROGRESS_BAR"], "raw")
                     self.assertEqual(call.kwargs["env"]["SAM2_BUILD_CUDA"], "0")
+                    self.assertEqual(call.kwargs["env"]["PIP_REQUIRE_VIRTUALENV"], "1")
+
+    @staticmethod
+    def _legacy_runtime(root):
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        runtime = Path(root) / f"runtime-{microsam2.VERSION}-py{version}-cpu"
+        python = microsam2._runtime_python(runtime)
+        python.parent.mkdir(parents=True)
+        python.touch()
+        (runtime / ".setup_complete").touch()
+        return runtime
+
+    def test_legacy_runtime_checks_training_once_without_reinstalling(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(microsam2.subprocess, "run") as run:
+            runtime = self._legacy_runtime(temp)
+            _install_runtime(runtime, "cpu")
+            _install_runtime(runtime, "cpu")
+            run.assert_called_once()
+            self.assertIn(microsam2._TRAINING_CHECK, run.call_args.args[0])
+            self.assertTrue((runtime / microsam2._TRAINING_MARKER).is_file())
+
+    def test_failed_legacy_training_check_repairs_only_isolated_dependencies_and_rechecks(self):
+        error = subprocess.CalledProcessError(1, ["probe"])
+        for repaired in (True, False):
+            with self.subTest(repaired=repaired), tempfile.TemporaryDirectory() as temp, \
+                    patch.dict(os.environ, {"PIP_TARGET": "external"}), \
+                    patch.object(microsam2.subprocess, "run", side_effect=[
+                        error, None, None if repaired else error,
+                    ]) as run:
+                runtime = self._legacy_runtime(temp)
+                if repaired:
+                    _install_runtime(runtime, "cpu")
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        _install_runtime(runtime, "cpu")
+                self.assertTrue((runtime / ".setup_complete").is_file())
+                self.assertEqual((runtime / microsam2._TRAINING_MARKER).is_file(), repaired)
+                self.assertEqual(run.call_count, 3)
+                check, install, recheck = run.call_args_list
+                self.assertEqual(check.args, recheck.args)
+                self.assertEqual(install.args[0][:5], [
+                    str(microsam2._runtime_python(runtime)), "-I", "-m", "pip", "install"])
+                self.assertNotIn("PIP_TARGET", install.kwargs["env"])
+
+    def test_training_only_uses_isolated_worker_and_legacy_inference_needs_no_upgrade(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.dict(os.environ, {"CELLMATCHR_MICROSAM2_HOME": temp, "PYTHONPATH": "external"}), \
+                patch.object(microsam2, "_torch_channel", return_value="cpu"), \
+                patch.object(microsam2.subprocess, "run") as run:
+            runtime = self._legacy_runtime(temp)
+            microsam2._worker_command("hvit_b_cells", "cpu")
+            run.assert_not_called()
+            microsam2._worker_command("hvit_b_cells", "cpu", download_only=True)
+            self.assertIn("--install", run.call_args.args[0])
+            run.reset_mock()
+            command, env = microsam2.training_command("cpu")
+            self.assertIn("--install", run.call_args.args[0])
+            self.assertEqual(command[:2], [str(microsam2._runtime_python(runtime)), "-I"])
+            self.assertEqual(Path(command[2]).name, "microsam2_training.py")
+            self.assertEqual(Path(env["CELLMATCHR_MICROSAM2_RUNTIME"]), runtime)
+            self.assertEqual(Path(env["MICROSAM_CACHEDIR"]) / "models", microsam2.model_cache_dir())
+            self.assertNotIn("PYTHONPATH", env)
+            self.assertNotIn("micro_sam.v2.training", sys.modules)
+
+    def test_custom_checkpoint_loads_only_through_bundled_loader(self):
+        with tempfile.TemporaryDirectory() as temp:
+            weights = Path(temp) / "Trained model.pt"
+            with self.assertRaises(FileNotFoundError):
+                microsam2.MicroSam2(weights, "cpu")
+            weights.touch()
+            with self.assertRaises(ValueError):
+                microsam2._worker_command(weights, "cpu", download_only=True)
+            with self.assertRaises(ValueError):
+                microsam2.MicroSam2(weights.with_suffix(".json"), "cpu")
+            model = microsam2.MicroSam2(weights, "cpu")
+            loader = Mock(return_value=("predictor", "segmenter"))
+            with patch("runpy.run_path", return_value={"load_trained_segmenter": loader}) as run, \
+                    patch.object(microsam2, "_prepare_model_weights") as fetch:
+                self.assertEqual(microsam2._load_segmenter(model.model, model.device), loader.return_value)
+                loader.assert_called_once_with(str(weights), "cpu")
+                self.assertEqual(Path(run.call_args.args[0]),
+                                 Path(microsam2.__file__).resolve().with_name("microsam2_training.py"))
+                loader.side_effect = ValueError("missing decoder")
+                with self.assertRaisesRegex(ValueError, "missing decoder"):
+                    microsam2._load_segmenter(model.model, model.device)
+                fetch.assert_not_called()
 
     def test_cached_encoder_is_reused_and_only_missing_decoder_is_fetched(self):
         with tempfile.TemporaryDirectory() as directory:

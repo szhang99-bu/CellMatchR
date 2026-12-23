@@ -10,6 +10,7 @@ import sys
 import subprocess
 import threading
 import webbrowser
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -33,7 +34,7 @@ from .channel_checks import (ACQUISITION_NOTE, PROMPT_PREFIX, blocked_samples, c
                              read_channel_report, sample_label, write_channel_report)
 from .config import (load_config, save_config, save_project_config,
                      load_project_config, CONFIG_PATH, DEFAULT_CONFIG, PROJECT_CONFIG_FILE,
-                     PREPROCESS_LABELS, channel_model_groups, channel_model_profile,
+                     PREPROCESS_LABELS, SEGMENTATION_CHECKPOINT_KEYS, channel_model_groups, channel_model_profile,
                      channel_model_run_identity, per_channel_model_enabled, project_tile_geometry,
                      segmentation_model_profile, segmentation_preprocessing_modes)
 from .legacy_cellpose import segmentation_command
@@ -90,9 +91,6 @@ LOGO_PATH = Path(__file__).resolve().parent.parent / "CellMatchr_Logo.png"
 
 SEGMENTATION_BACKENDS = {"microsam": "Micro-SAM", "microsam2": MICROSAM2_DISPLAY,
                          "cellpose": "Cellpose", "stardist": "StarDist 2D"}
-SEGMENTATION_CHECKPOINT_KEYS = {"microsam": "seg_custom_model_path",
-                                "cellpose": "seg_cellpose_model_path",
-                                "stardist": "seg_stardist_model_path"}
 
 STEPS = [
     ("1", "Create Project"),
@@ -133,23 +131,32 @@ def _validate_microsam_checkpoint(path: str, *, require_pth: bool = False) -> No
                          "Choose the original Micro-SAM weights file, such as trained_model.pth.")
 
 
-def _browse_microsam_checkpoint(parent) -> str:
+def _validate_microsam2_checkpoint(path: str) -> None:
+    # Only inspect the container here. The isolated worker validates its tensors.
+    checkpoint = Path(path).expanduser()
+    if checkpoint.suffix.lower() != ".pt" or not zipfile.is_zipfile(filesystem_path(checkpoint)):
+        raise ValueError("Choose the trained micro-SAM2 .pt weights file from CellMatchR.")
+
+
+def _browse_microsam_checkpoint(parent, *, sam2=False) -> str:
+    family, extension = ("micro-SAM2", "pt") if sam2 else ("Micro-SAM", "pth")
     chosen = filedialog.askopenfilename(
-        parent=parent, title="Choose Micro-SAM weights (.pth)",
-        filetypes=(("Micro-SAM weights", ("*.pth", "*.PTH")),),
+        parent=parent, title=f"Choose {family} weights (.{extension})",
+        filetypes=((f"{family} weights", (f"*.{extension}", f"*.{extension.upper()}")),),
     )
     if chosen:
         try:
-            _validate_microsam_checkpoint(chosen, require_pth=True)
+            if sam2:
+                _validate_microsam2_checkpoint(chosen)
+            else:
+                _validate_microsam_checkpoint(chosen, require_pth=True)
         except ValueError as error:
-            messagebox.showwarning("Invalid Micro-SAM weights file", str(error), parent=parent)
+            messagebox.showwarning(f"Invalid {family} weights file", str(error), parent=parent)
             return ""
     return chosen
 
 
-def _brightfield_preprocess_for_model(backend: str, variant: str,
-                                      model_path: str, project: str) -> str:
-    """Use a registered model's training input; invert built-in bright-signal models."""
+def _registered_preprocess(backend: str, model_path: str, project: str) -> str:
     if model_path:
         from .retraining import PREPROCESS_MODES, list_trained_models
         for record in list_trained_models(project, backend):
@@ -157,8 +164,30 @@ def _brightfield_preprocess_for_model(backend: str, variant: str,
                 recorded = str(record.get("preprocess") or "")
                 if recorded in PREPROCESS_MODES:
                     return recorded
+        if backend == "microsam2":
+            # A portable export may be browsed before it is added to the library.
+            checkpoint = Path(model_path).expanduser()
+            try:
+                manifest = json.loads((checkpoint.parent / "model.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return ""
+            if (isinstance(manifest, dict) and manifest.get("backend") == backend
+                    and manifest.get("model_relative_path") == checkpoint.name
+                    and manifest.get("preprocess") in PREPROCESS_MODES):
+                return manifest["preprocess"]
+    return ""
+
+
+def _brightfield_preprocess_for_model(backend: str, variant: str,
+                                      model_path: str, project: str) -> str:
+    """Use a registered model's training input; invert built-in bright-signal models."""
+    recorded = _registered_preprocess(backend, model_path, project)
+    if recorded:
+        return recorded
     if backend == "cellpose" and variant == "rat_nissl_v2":
         return "raw_percentile"
+    if backend == "microsam2":
+        return "native"
     return "brightfield_invert"
 
 
@@ -184,8 +213,8 @@ def _model_wizard_options(config):
 
     def add(label, backend, model=None, path="", record=None):
         settings = {"seg_backend": backend}
-        if backend in SEGMENTATION_CHECKPOINT_KEYS:
-            settings[SEGMENTATION_CHECKPOINT_KEYS[backend]] = path
+        settings[SEGMENTATION_CHECKPOINT_KEYS[backend]] = path
+        if backend != "microsam2":
             preprocess = config.get("seg_preprocess_mode") or DEFAULT_CONFIG["seg_preprocess_mode"]
             if is_brightfield:
                 recorded = (record or {}).get("preprocess")
@@ -200,8 +229,10 @@ def _model_wizard_options(config):
         if backend == "microsam":
             settings["seg_model_type"] = model or DEFAULT_CONFIG["seg_model_type"]
         elif backend == "microsam2":
-            settings["seg_microsam2_model"] = model
-            settings["seg_microsam2_preprocess_mode"] = config.get("seg_microsam2_preprocess_mode") or "native"
+            settings["seg_microsam2_model"] = model or config.get("seg_microsam2_model") or MICROSAM2_DEFAULT_MODEL
+            mode = (record or {}).get("preprocess") or config.get("seg_microsam2_preprocess_mode")
+            settings["seg_microsam2_preprocess_mode"] = (
+                mode if mode in segmentation_preprocessing_modes(backend, is_brightfield) else "native")
         elif backend == "cellpose":
             settings["seg_cellpose_variant"] = model or DEFAULT_CONFIG["seg_cellpose_variant"]
             suggested = (record or {}).get("suggested_inference")
@@ -1017,7 +1048,7 @@ class CellMatchrLauncher:
             "project_name", "project_output_folder",
             "input_type", "input_root_folder", "slide_signal_type",
             "seg_channels", "seg_backend", "seg_model_type", "seg_preprocess_mode",
-            "seg_microsam2_model", "seg_microsam2_preprocess_mode",
+            "seg_microsam2_model", "seg_microsam2_model_path", "seg_microsam2_preprocess_mode",
             "seg_custom_model_path", "seg_cellpose_model_path", "seg_cellpose_variant",
             "seg_stardist_model_path",
             "seg_acceleration_cpu_percent", "seg_acceleration_ram_gib", "seg_acceleration_gpu_gib",
@@ -1820,9 +1851,7 @@ class CellMatchrLauncher:
         }
         if brightfield:
             identity["slide_signal_type"] = "brightfield"
-        key = {"microsam": "seg_custom_model_path",
-               "cellpose": "seg_cellpose_model_path",
-               "stardist": "seg_stardist_model_path"}.get(backend)
+        key = SEGMENTATION_CHECKPOINT_KEYS.get(backend)
         chosen = str(self.config.get(key) or "").strip() if key else ""
         if chosen:
             identity["custom_model"] = os.path.abspath(chosen)
@@ -2948,7 +2977,7 @@ class CellMatchrLauncher:
             return
         profile_keys = (
             "seg_channels", "seg_backend", "seg_model_type", "seg_preprocess_mode",
-            "seg_microsam2_model", "seg_microsam2_preprocess_mode",
+            "seg_microsam2_model", "seg_microsam2_model_path", "seg_microsam2_preprocess_mode",
             "seg_custom_model_path", "seg_cellpose_model_path",
             "seg_cellpose_variant", "seg_stardist_model_path",
             "seg_min_object_size", "seg_max_object_size", "seg_max_ratio",
@@ -2964,9 +2993,7 @@ class CellMatchrLauncher:
                 self.config.get("seg_per_channel_filters", "{}"))
             self._vars["seg_channels"].set("0")
             backend = self._vars["seg_backend"].get()
-            model_key = {"microsam": "seg_custom_model_path",
-                         "cellpose": "seg_cellpose_model_path",
-                         "stardist": "seg_stardist_model_path"}.get(backend, "")
+            model_key = SEGMENTATION_CHECKPOINT_KEYS.get(backend)
             model_path = self._vars[model_key].get().strip() if model_key else ""
             mode = _brightfield_preprocess_for_model(
                 backend, self._vars["seg_cellpose_variant"].get(), model_path,
@@ -2974,7 +3001,7 @@ class CellMatchrLauncher:
             if backend != "microsam2":
                 self._vars["seg_preprocess_mode"].set(mode)
             else:
-                self._vars["seg_microsam2_preprocess_mode"].set("native")
+                self._vars["seg_microsam2_preprocess_mode"].set(mode)
             for key in ("seg_min_object_size", "seg_max_object_size",
                         "seg_max_ratio", "seg_raw_mean_min", "seg_raw_mean_max"):
                 self._vars[key].set("0")
@@ -3374,8 +3401,7 @@ class CellMatchrLauncher:
         _cb_model.grid(row=2, column=1, sticky="w", pady=3, padx=8)
         self._bind_combobox_scroll(_cb_model)
 
-        legacy_model_card = tk.Frame(model_card, bg=CARD)
-        choice_row = tk.Frame(legacy_model_card, bg=CARD)
+        choice_row = tk.Frame(model_card, bg=CARD)
         choice_row.pack(fill="x", pady=(6, 2))
         tk.Label(choice_row, text="Model for this run:", bg=CARD, fg=FG,
                  font=FONT, width=24, anchor="w").pack(side="left")
@@ -3386,7 +3412,7 @@ class CellMatchrLauncher:
         model_choice_box.pack(side="left", padx=8, fill="x", expand=True)
         self._bind_combobox_scroll(model_choice_box)
 
-        custom_card = tk.Frame(legacy_model_card, bg=CARD)
+        custom_card = tk.Frame(model_card, bg=CARD)
         tk.Label(custom_card, text="Trained model (optional):", bg=CARD,
                  fg=FG, font=FONT).pack(anchor="w")
         model_path_row = tk.Frame(custom_card, bg=CARD)
@@ -3397,8 +3423,8 @@ class CellMatchrLauncher:
         custom_entry.pack(side="left", fill="x", expand=True)
         def _browse_model():
             backend = self._vars["seg_backend"].get()
-            if backend == "microsam":
-                chosen = _browse_microsam_checkpoint(self.root)
+            if backend in ("microsam", "microsam2"):
+                chosen = _browse_microsam_checkpoint(self.root, sam2=backend == "microsam2")
             elif backend == "stardist":
                 chosen = filedialog.askdirectory(parent=self.root,
                                                    title="Choose trained StarDist model folder")
@@ -3411,6 +3437,7 @@ class CellMatchrLauncher:
                   bg=ACTIVE, fg=FG, relief="flat", font=FONT).pack(side="left", padx=6)
         custom_card.pack(fill="x", pady=(4, 8))
         model_keys = SEGMENTATION_CHECKPOINT_KEYS
+        saved_sam2_type = tk.StringVar(value="Trained weights")
         selected_key = [model_keys.get(self.config.get("seg_backend"), "seg_custom_model_path")]
         custom_path.set(self._vars[selected_key[0]].get())
         def _model_path_changed(*_):
@@ -3419,7 +3446,11 @@ class CellMatchrLauncher:
             if (self._vars["seg_backend"].get() == "cellpose"
                     and custom_path.get().strip()):
                 self._vars["seg_cellpose_variant"].set("cpsam")
-            if is_brightfield and changed:
+            if self._vars["seg_backend"].get() == "microsam2" and changed:
+                mode = _registered_preprocess("microsam2", custom_path.get().strip(),
+                                              self.config.get("project_output_folder", ""))
+                self._vars["seg_microsam2_preprocess_mode"].set(mode or "native")
+            elif is_brightfield and changed:
                 self._vars["seg_preprocess_mode"].set(_brightfield_preprocess_for_model(
                     self._vars["seg_backend"].get(),
                     self._vars["seg_cellpose_variant"].get(), custom_path.get().strip(),
@@ -3432,6 +3463,7 @@ class CellMatchrLauncher:
         def refresh_model_choices(backend):
             from .retraining import list_trained_models
             builtin = {"microsam": "Built-in Micro-SAM model",
+                       "microsam2": "Built-in micro-SAM2 model",
                        "cellpose": "Built-in Cellpose-SAM (cpsam)",
                        "stardist": "Built-in StarDist (2D_versatile_fluo)"}[backend]
             model_options.clear()
@@ -3445,6 +3477,11 @@ class CellMatchrLauncher:
                          f"{record['location']}, {record['record_folder'][-15:]})")
                 model_options[label] = ("cpsam", record["model_path"])
             selected = custom_path.get().strip()
+            if backend == "microsam2":
+                # The trained checkpoint determines its own architecture.
+                _cb_model.configure(
+                    textvariable=saved_sam2_type if selected else self._vars["seg_microsam2_model"],
+                    values=MICROSAM2_MODELS, state="disabled" if selected else "readonly")
             if selected and selected not in (path for _, path in model_options.values()):
                 model_options["External model (current path)"] = ("cpsam", selected)
             model_choice_box.configure(values=list(model_options))
@@ -3467,7 +3504,7 @@ class CellMatchrLauncher:
                                      ("flow_threshold", "seg_cellpose_flow_threshold")):
                     if setting in suggested:
                         self._vars[key].set(str(suggested[setting]))
-            if is_brightfield:
+            if is_brightfield and self._vars["seg_backend"].get() != "microsam2":
                 self._vars["seg_preprocess_mode"].set(_brightfield_preprocess_for_model(
                     self._vars["seg_backend"].get(), variant, path,
                     self.config.get("project_output_folder", "")))
@@ -3490,8 +3527,8 @@ class CellMatchrLauncher:
             _cb_prep.configure(textvariable=field, values=options)
         sam2_hint = tk.Label(
             model_card,
-            text=("Base is recommended for Nissl. The first run sets up micro-SAM2 "
-                  "and downloads the selected model."),
+            text=("Base is recommended for Nissl. Trained micro-SAM2 weights (.pt) "
+                  "use their own architecture in the separate micro-SAM2 environment."),
             bg=CARD, fg=MUTED, font=("Segoe UI", 8), wraplength=650, justify="left",
         )
         if is_brightfield:
@@ -3552,23 +3589,19 @@ class CellMatchrLauncher:
             refresh_preprocessing(bk)
             self._cellpose_frame.pack_forget()
             if bk == "microsam2":
-                _cb_model.configure(textvariable=self._vars["seg_microsam2_model"],
-                                    values=MICROSAM2_MODELS, state="readonly")
-                legacy_model_card.pack_forget()
                 sam2_hint.pack(anchor="w", pady=(4, 8), after=g)
-                return
-            sam2_hint.pack_forget()
-            legacy_model_card.pack(fill="x", after=g)
-            _cb_model.configure(textvariable=self._vars["seg_model_type"],
-                                values=sam1_models,
-                                state="readonly" if bk == "microsam" else "disabled")
+            else:
+                sam2_hint.pack_forget()
+                _cb_model.configure(textvariable=self._vars["seg_model_type"],
+                                    values=sam1_models,
+                                    state="readonly" if bk == "microsam" else "disabled")
             if bk == "cellpose":
                 self._cellpose_frame.pack(fill="x", pady=(6, 0))
-            custom_entry.configure(state="readonly" if bk == "microsam" else "normal")
+            custom_entry.configure(state="readonly" if bk in ("microsam", "microsam2") else "normal")
             selected_key[0] = model_keys[bk]
             custom_path.set(self._vars[selected_key[0]].get())
             refresh_model_choices(bk)
-            if is_brightfield and bk != previous:
+            if is_brightfield and bk != previous and bk != "microsam2":
                 self._vars["seg_preprocess_mode"].set(_brightfield_preprocess_for_model(
                     bk, self._vars["seg_cellpose_variant"].get(),
                     custom_path.get().strip(),
@@ -4789,9 +4822,12 @@ class CellMatchrLauncher:
             selected_model = str(profile.get(model_key) or "") if model_key else ""
             if not selected_model:
                 continue
-            if backend == "microsam":
+            if backend in ("microsam", "microsam2"):
                 try:
-                    _validate_microsam_checkpoint(selected_model)
+                    if backend == "microsam2":
+                        _validate_microsam2_checkpoint(selected_model)
+                    else:
+                        _validate_microsam_checkpoint(selected_model)
                 except ValueError as error:
                     self._seg_status.config(text=str(error), fg=RED)
                     return
@@ -7410,6 +7446,32 @@ class CellMatchrLauncher:
     # Launch actions
     # ==================================================================
 
+    def _stage_retrained_model(self, project, backend, model_path, preprocess, channel):
+        """Select new weights in the next editable run, preserving all completed runs."""
+        if self.config.get("project_output_folder", "").strip() != project:
+            raise ValueError("The project changed during training")
+        if getattr(self, "_seg_starting", False) or self._is_running("Segmentation"):
+            raise ValueError("A segmentation run is active")
+        prep_key = "seg_microsam2_preprocess_mode" if backend == "microsam2" else "seg_preprocess_mode"
+        changes = {"seg_backend": backend, SEGMENTATION_CHECKPOINT_KEYS[backend]: model_path,
+                   prep_key: preprocess}
+        if backend == "cellpose":
+            changes["seg_cellpose_variant"] = "cpsam"
+        channels = self._configured_channels()
+        if per_channel_model_enabled(self.config, channels):
+            if channel not in channels:
+                raise ValueError(f"Add channel {channel} to Channels to predict in Step 3")
+            profiles = dict(self.config.get("seg_per_channel_models") or {})
+            profiles[str(channel)] = segmentation_model_profile({**self.config, **changes})
+            changes = {"seg_per_channel_models": profiles}
+        names = self._seg_step_runs()
+        if names and (self.config.get("seg_step_run") or not self.config.get("seg_new_run_name")):
+            changes["seg_new_run_name"] = numbered_run_name(next_run_number(names))
+        self._apply_seg_step_settings({**changes, "seg_step_run": "", "seg_resume": False})
+        self.config["seg_draft_settings"] = {
+            key: self.config[key] for key in (*SETTINGS_KEYS, "input_root_folder")
+        }
+
     def _build_retraining_step(self, parent) -> None:
         button_fg = "#1e1e2e" if sys.platform == "darwin" else FG
         self._section_header(
@@ -7441,7 +7503,10 @@ class CellMatchrLauncher:
         run_var = tk.StringVar(value=(self.config.get("seg_input_subfolder")
                                      if self.config.get("seg_input_subfolder") in variants
                                      else variants[-1] if variants else ""))
-        training_backends = ("microsam", "cellpose", "stardist")
+        from .training_models import (TRAINING_FAMILIES, brightfield_input_note, model_status, preset_recommendation,
+                                      project_preprocessing, saved_input_note, schedule_note,
+                                      training_input_choices, training_models)
+        training_backends = tuple(TRAINING_FAMILIES)
         segmentation_backend = self.config.get("seg_backend", "microsam")
         backend_var = tk.StringVar(value=(segmentation_backend
                                          if segmentation_backend in training_backends else "microsam"))
@@ -7458,9 +7523,6 @@ class CellMatchrLauncher:
         backend_var.trace_add("write", refresh_default_model_name)
         channel_var.trace_add("write", refresh_default_model_name)
         epochs_var = tk.StringVar()
-        from .training_models import (brightfield_input_note, model_status, preset_recommendation,
-                                      project_preprocessing, saved_input_note, schedule_note,
-                                      training_input_choices, training_models)
         brightfield = is_brightfield(self.config)
         preprocess_by_label = {}
         base_var = tk.StringVar()
@@ -7487,9 +7549,7 @@ class CellMatchrLauncher:
         starting_choice = tk.StringVar()
         starting_options = {}
         saved_inputs = {}
-        starting_keys = {"microsam": "seg_custom_model_path",
-                         "cellpose": "seg_cellpose_model_path",
-                         "stardist": "seg_stardist_model_path"}
+        starting_keys = SEGMENTATION_CHECKPOINT_KEYS
         selected_by_backend = {kind: str(self.config.get(key) or "")
                                for kind, key in starting_keys.items()}
         starting_box = ttk.Combobox(grid, textvariable=starting_choice,
@@ -7645,6 +7705,8 @@ class CellMatchrLauncher:
             if family == "microsam":
                 duration = "Up to " + duration
                 note = "Early stopping enabled"
+            elif family == "microsam2":
+                note = "Separate micro-SAM2 environment"
             elif family == "cellpose":
                 note = "Includes 10 warm-up epochs" if count >= 10 else "Ends during warm-up"
             else:
@@ -7714,8 +7776,8 @@ class CellMatchrLauncher:
         manual_entry.pack(side="left", fill="x", expand=True, padx=8)
         def browse_base():
             backend = backend_var.get()
-            if backend == "microsam":
-                selected = _browse_microsam_checkpoint(self.root)
+            if backend in ("microsam", "microsam2"):
+                selected = _browse_microsam_checkpoint(self.root, sam2=backend == "microsam2")
             elif backend == "stardist":
                 selected = filedialog.askdirectory(parent=self.root,
                                                    title="Choose a StarDist model folder")
@@ -7931,13 +7993,13 @@ class CellMatchrLauncher:
             variable=freeze_var, bg=CARD, fg=FG, selectcolor=BG,
             activebackground=CARD, font=FONT)
         tk.Label(advanced_card, text=("Loss selection is available for StarDist distance loss. "
-                                      "Cellpose and Micro-SAM use their built-in loss functions."),
+                                      "Cellpose, Micro-SAM and micro-SAM2 use their built-in loss functions."),
                  bg=CARD, fg=MUTED, font=("Segoe UI", 8),
                  wraplength=750, justify="left").pack(anchor="w", pady=(6, 0))
         def show_backend_advanced(*_):
             loss_row.pack_forget()
             freeze_row.pack_forget()
-            manual_entry.configure(state="readonly" if backend_var.get() == "microsam" else "normal")
+            manual_entry.configure(state="readonly" if backend_var.get() in ("microsam", "microsam2") else "normal")
             if backend_var.get() == "stardist":
                 loss_row.pack(anchor="w", pady=3)
             elif backend_var.get() == "microsam":
@@ -7972,7 +8034,8 @@ class CellMatchrLauncher:
                          f"{record['location']}, {record['record_folder'][-15:]})")
                 starting_options[label] = record["model_path"]
                 saved_inputs[record["model_path"]] = record.get("preprocess", "")
-            default = (self.config.get("seg_model_type") or "vit_b_lm") if backend == "microsam" else builtins[0]
+            default = {"microsam": self.config.get("seg_model_type"),
+                       "microsam2": self.config.get("seg_microsam2_model")}.get(backend)
             current = prefer_path or selected_by_backend[backend] or (default if default in builtins else builtins[0])
             label = next((text for text, path in starting_options.items()
                           if path == current), None)
@@ -8821,9 +8884,11 @@ class CellMatchrLauncher:
                             advanced[key] = var.get().strip()
                     if backend == "microsam" and base_var.get() not in training_models(backend):
                         _validate_microsam_checkpoint(base_var.get().strip())
+                    if backend == "microsam2" and base_var.get() not in training_models(backend):
+                        _validate_microsam2_checkpoint(base_var.get().strip())
                     if starting_choice.get() == "Other model from file/folder":
                         chosen = os.path.expanduser(manual_path_var.get().strip())
-                        if backend != "microsam":
+                        if backend not in ("microsam", "microsam2"):
                             valid = os.path.isdir(chosen) if backend == "stardist" else os.path.isfile(chosen)
                             if not valid:
                                 raise ValueError("Choose an existing starting model "
@@ -8927,18 +8992,7 @@ class CellMatchrLauncher:
                         setup_error = None
                         if proc.returncode == 0 and model_path and use_trained_model:
                             try:
-                                key = {"microsam": "seg_custom_model_path",
-                                       "cellpose": "seg_cellpose_model_path",
-                                       "stardist": "seg_stardist_model_path"}[backend]
-                                self.config[key] = model_path
-                                self._vars[key].set(model_path)
-                                if backend == "cellpose":
-                                    self.config["seg_cellpose_variant"] = "cpsam"
-                                    self._vars["seg_cellpose_variant"].set("cpsam")
-                                self.config["seg_backend"] = backend
-                                self._vars["seg_backend"].set(backend)
-                                self.config["seg_preprocess_mode"] = chosen_preprocess
-                                self._vars["seg_preprocess_mode"].set(chosen_preprocess)
+                                self._stage_retrained_model(project, backend, model_path, chosen_preprocess, channel)
                                 save_config(self.config)
                                 save_project_config(self.config)
                             except (OSError, ValueError, tk.TclError) as exc:
@@ -8959,7 +9013,7 @@ class CellMatchrLauncher:
                                     show_report(resolved_report_path)
                                 message = (f"Training complete: {model_name}. "
                                            + ("See Training result below the log. " if resolved_report_path else "")
-                                           + ("Open Step 3 to select it. " if not use_trained_model else
+                                           + ("Open Step 3 to select it. " if not use_trained_model or setup_error else
                                               "It is selected for future segmentation. ")
                                            + (f"Automatic selection failed: {setup_error}. "
                                               if setup_error else "")

@@ -57,6 +57,17 @@ class TrainingHistoryTests(unittest.TestCase):
         self.assertEqual(epoch_counts(self.folder, "microsam", 100),
                          dict(requested_epochs=100, completed_epochs=None, selected_epoch=None))
 
+    def test_microsam2_reads_only_isolated_worker_counts(self):
+        self.checkpoint(self.folder, 3, 1)
+        self.assertIsNone(epoch_counts(self.folder, "microsam2", 10)["completed_epochs"])
+        for done, selected, expected in ((4, 1, (4, 1)), (4, None, (4, None)), (5, 6, (5, None)),
+                                         (11, 1, (None, None)), ("3", 2, (None, None)), (1, True, (1, None))):
+            with self.subTest(completed=done, selected=selected):
+                (self.folder / "training_epochs.json").write_text(json.dumps(
+                    dict(completed_epochs=done, selected_epoch=selected)))
+                self.assertEqual(epoch_counts(self.folder, "microsam2", 10),
+                                 dict(requested_epochs=10, completed_epochs=expected[0], selected_epoch=expected[1]))
+
     def test_early_stopping_survives_follow_up_export_and_report_failure(self):
         for i, name in enumerate(("a", "b")):
             sample = self.folder / "Segmentation" / name

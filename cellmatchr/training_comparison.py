@@ -30,8 +30,8 @@ def make_trial(backend, base_model, preset, preprocess, *, epochs=None, base_lab
         raise ValueError("Choose a supported preprocessing method and 1–500 epochs.")
     if backend == "cellpose" and epochs < 2:
         raise ValueError("Cellpose starts at zero learning rate. Choose at least 2 epochs, preferably 11 or more.")
-    if preprocess == "native" and backend != "cellpose":
-        raise ValueError("Only Cellpose-SAM supports original values for retraining.")
+    if preprocess == "native" and backend not in ("cellpose", "microsam2"):
+        raise ValueError("Only Cellpose-SAM and Micro-SAM2 support original values for retraining.")
     base_model = base_model or training_models(backend)[0]
     if base_model not in training_models(backend):
         status = model_status(backend, base_model)
@@ -87,7 +87,7 @@ def _train_one(request):
     random.seed(seed)
     np.random.seed(seed)
     args = request["args"]
-    if args["backend"] == "stardist":
+    if args["backend"] in ("stardist", "microsam2"):
         os.environ["CELLMATCHR_TRAINING_SEED"] = str(seed)
     else:
         if sys.platform == "darwin":

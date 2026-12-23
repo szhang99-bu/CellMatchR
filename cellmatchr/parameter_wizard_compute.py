@@ -112,7 +112,8 @@ def _setup_backend(cfg: dict, resources):
     print(f"[parameter_wizard_compute] Using device: {device}")
 
     if cfg.get("seg_backend") == "microsam2":
-        model = cfg.get("seg_microsam2_model") or MICROSAM2_DEFAULT_MODEL
+        model = (str(cfg.get("seg_microsam2_model_path") or "").strip()
+                 or cfg.get("seg_microsam2_model") or MICROSAM2_DEFAULT_MODEL)
         return None, None, None, None, resources.enter_context(MicroSam2(model, device))
 
     if cfg.get("seg_backend") == "cellpose":

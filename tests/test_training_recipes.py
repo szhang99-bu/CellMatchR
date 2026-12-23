@@ -17,20 +17,21 @@ from cellmatchr import retraining, stardist_training
 
 class TrainingRecipeTests(unittest.TestCase):
     def test_every_backend_and_preset(self):
-        # Each row specifies Micro-SAM, Cellpose and StarDist epochs,
+        # Each row specifies Micro-SAM, Cellpose, StarDist and Micro-SAM2 epochs,
         # the transfer learning rate and the sampling policy.
         expected = {
-            "Default training": (20, 40, 2, 1e-5, "none"),
-            "High recall": (16, 50, 1, 1e-5, "missed_cells"),
-            "High precision": (3, 15, 5, 1e-5, "rejected_cells"),
-            "Gentle follow-up": (8, 11, 1, 3e-6, "none"),
-            "Recall follow-up": (8, 11, 1, 3e-6, "missed_cells"),
-            "Precision follow-up": (8, 11, 1, 3e-6, "rejected_cells"),
-            "Short trial": (5, 11, 1, 1e-5, "none"),
+            "Default training": (20, 40, 2, 2, 1e-5, "none"),
+            "High recall": (16, 50, 1, 2, 1e-5, "missed_cells"),
+            "High precision": (3, 15, 5, 2, 1e-5, "rejected_cells"),
+            "Gentle follow-up": (8, 11, 1, 1, 3e-6, "none"),
+            "Recall follow-up": (8, 11, 1, 1, 3e-6, "missed_cells"),
+            "Precision follow-up": (8, 11, 1, 1, 3e-6, "rejected_cells"),
+            "Short trial": (5, 11, 1, 1, 1e-5, "none"),
         }
         self.assertEqual(set(retraining.TRAINING_PRESETS), set(expected))
-        for name, (sam, cp, sd, rate, focus) in expected.items():
-            for backend, epochs in (("microsam", sam), ("cellpose", cp), ("stardist", sd)):
+        for name, (sam, cp, sd, sam2, rate, focus) in expected.items():
+            for backend, epochs in (("microsam", sam), ("cellpose", cp), ("stardist", sd),
+                                    ("microsam2", sam2)):
                 with self.subTest(backend=backend, preset=name):
                     recipe = retraining.training_recipe(backend, name)
                     self.assertEqual(recipe["epochs"], epochs)
@@ -77,7 +78,7 @@ class TrainingRecipeTests(unittest.TestCase):
 
     def test_comparison_uses_the_same_baseline_and_honours_manual_epochs(self):
         from cellmatchr.training_comparison import make_trial
-        for family, default in (("microsam", 20), ("cellpose", 40), ("stardist", 2)):
+        for family, default in (("microsam", 20), ("cellpose", 40), ("stardist", 2), ("microsam2", 2)):
             args = family, "", "Default training", "raw_percentile"
             trial = make_trial(*args)
             self.assertEqual(trial["epochs"], default)

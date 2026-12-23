@@ -9,19 +9,25 @@ from tkinter import ttk
 
 from .config import PREPROCESS_LABELS
 from .launcher import (ACCENT, ACTIVE, BG, CARD, FG, FONT, FONT_BOLD, FONT_CARD_TITLE,
-                       FONT_TITLE, GREEN, SECONDARY_FG, YELLOW, _validate_microsam_checkpoint)
+                       FONT_TITLE, GREEN, SECONDARY_FG, YELLOW, _validate_microsam_checkpoint,
+                       _validate_microsam2_checkpoint)
 from .retraining import TRAINING_PRESETS, list_trained_models, training_recipe
 from .training_comparison import make_trial
-from .training_models import (brightfield_input_note, model_status, saved_input_note, schedule_note,
-                              training_input_choices, training_models)
+from .training_models import (TRAINING_FAMILIES as _FAMILIES, brightfield_input_note, model_status,
+                              saved_input_note, schedule_note, training_input_choices, training_models)
 
 
-_FAMILIES = {"microsam": "Micro-SAM", "cellpose": "Cellpose", "stardist": "StarDist"}
 _VALIDATION = {"whole_image": "the same reserved image", "patch": "the same reserved patch",
                "automatic": "the same reserved images"}
 
 
 def _suggestion(backend, brightfield, choices):
+    if backend == "microsam2":
+        preferred = next(iter(choices))
+        alternative = "native" if preferred != "native" else "tile_clahe_mild"
+        return (f"Compare “{choices[preferred]}” with “{choices[alternative]}” using Short trial. "
+                "Repeat the better input with Default training and check held-out F1. "
+                "Micro-SAM2 scales each channel internally.")
     if brightfield:
         preferred = next(iter(choices))
         comparison = (("native", "raw_percentile") if backend == "cellpose"
@@ -308,6 +314,8 @@ class _TrialDialog(tk.Toplevel):
                     raise ValueError("The selected weights are missing or incompatible. Choose another model.")
                 if self.backend == "microsam":
                     _validate_microsam_checkpoint(base)
+                elif self.backend == "microsam2":
+                    _validate_microsam2_checkpoint(base)
             trials = [make_trial(self.backend, base, p, m, epochs=limit, base_label=label)
                       for p, m, limit in product(self.presets, self.modes, limits)
                       if self.presets[p].get() and self.modes[m].get()]

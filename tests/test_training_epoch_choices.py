@@ -79,6 +79,15 @@ class EpochComparisonTests(unittest.TestCase):
                 if not brightfield:
                     self.assertIn("mild background subtraction", _suggestion(backend, brightfield, choices))
 
+    def test_microsam2_compares_project_with_a_distinct_available_input(self):
+        for mode, bright in (("brightfield_invert", True), ("native", False), ("tile_clahe_mild", False)):
+            choices = training_input_choices(mode, "microsam2", bright)
+            suggestion = _suggestion("microsam2", bright, choices)
+            self.assertIn(choices[mode], suggestion)
+            other = "tile_clahe_mild" if mode == "native" else "native"
+            self.assertIn(choices[other], suggestion)
+            self.assertIn("F1", suggestion)
+
 
 if __name__ == "__main__":
     unittest.main()

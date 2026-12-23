@@ -73,6 +73,11 @@ def load(folder):
     if (data["version"] != 1 or not isinstance(data["models"], dict) or len(data["box"]) != 4
             or not isinstance(data["signature"], dict) or len(data["preview"]["source_path"]) != 3):
         raise ValueError("Unsupported model comparison record.")
+    # Old SAM2 previews always used built-in weights. Never reuse those masks
+    # for a new checkpoint or inherit a project checkpoint when restoring them.
+    for settings in (data["signature"], *data["models"].values()):
+        if isinstance(settings, dict) and settings.get("seg_backend") == "microsam2":
+            settings.setdefault("seg_microsam2_model_path", "")
     data["original"] = member(data["original"])
     for item in data["results"]:
         for key in ("overlay", "labels", "raw", "source_rgb", "log"):

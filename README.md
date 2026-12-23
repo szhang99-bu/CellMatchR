@@ -14,8 +14,8 @@ Already installed CellMatchR? Go to [Upgrade CellMatchR](#upgrade-cellmatchr).
 
 Allow **around 20 minutes for first-time setup**. A slower connection or
 computer can take longer. Fresh setup prepares the four default Model
-Selection Wizard models. micro-SAM2 sets up a separate Python environment and
-can take 10 minutes or longer on its own.
+Selection Wizard models. Setting up the separate Micro-SAM2 environment for
+segmentation and retraining can take 10 minutes or longer on its own.
 
 Leave the terminal open. Setup shows the current stage, elapsed time, and
 download progress and speed when available. On Windows, the detected GPU
@@ -247,6 +247,12 @@ project’s settings. Each run saves separate results and a log under
    **Open detailed retraining report** shows the learning curve, settings,
    overlays and how many manually added cells each model found. **Open report
    folder** gives you the overall and per-image scores in `validation_metrics.csv`.
+
+For **Micro-SAM2**, start with **hvit_b_cells** and **Default training**.
+Step 6 trains the automatic cell segmenter in the same isolated environment
+as Step 3. An existing installation checks for missing training dependencies
+on first use. Select the saved **.pt** model in Step 3 to segment new images
+or in Step 6 to continue training.
 
 To test several models, reserve an image or patch and choose **Compare training
 runs…**. Queue combinations of starting weights, family-specific presets and

@@ -253,7 +253,8 @@ def main():
                 print(f"{caption} - skipped because its runtime requires Apple Silicon.", flush=True)
                 outcomes[backend] = "unsupported"
                 continue
-            timing = (" · First-time setup of its separate Python environment takes around "
+            timing = (" · First-time setup of its separate Python environment for segmentation "
+                      "and retraining takes around "
                       "10 minutes. Model weights download afterward." if backend == "microsam2" else "")
             print(f"{caption} - starting{timing}", flush=True)
             log_path = logs / f"{backend}.log"

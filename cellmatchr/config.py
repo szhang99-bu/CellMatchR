@@ -52,6 +52,7 @@ DEFAULT_CONFIG: dict = {
     "seg_backend": "microsam",          # "microsam" | "microsam2" | "cellpose" | "stardist"
     "seg_model_type": "vit_b_lm",       # Micro-SAM model (when backend == microsam)
     "seg_microsam2_model": "hvit_b_cells",
+    "seg_microsam2_model_path": "",   # optional fine-tuned micro-SAM2 checkpoint
     "seg_microsam2_preprocess_mode": "native",
     "seg_custom_model_path": "",       # optional fine-tuned Micro-SAM checkpoint
     "seg_cellpose_model_path": "",     # optional fine-tuned Cellpose checkpoint
@@ -117,9 +118,16 @@ DEFAULT_CONFIG: dict = {
 }
 
 
+SEGMENTATION_CHECKPOINT_KEYS = {
+    "microsam": "seg_custom_model_path",
+    "microsam2": "seg_microsam2_model_path",
+    "cellpose": "seg_cellpose_model_path",
+    "stardist": "seg_stardist_model_path",
+}
+
 MODEL_PROFILE_KEYS = {
     "microsam": ("seg_model_type", "seg_custom_model_path", "seg_preprocess_mode"),
-    "microsam2": ("seg_microsam2_model", "seg_microsam2_preprocess_mode"),
+    "microsam2": ("seg_microsam2_model", "seg_microsam2_model_path", "seg_microsam2_preprocess_mode"),
     "cellpose": ("seg_cellpose_variant", "seg_cellpose_model_path", "seg_preprocess_mode",
                  "seg_cellpose_diameter", "seg_cellpose_flow_threshold", "seg_cellpose_cellprob_threshold"),
     "stardist": ("seg_stardist_model_path", "seg_preprocess_mode"),
@@ -127,7 +135,7 @@ MODEL_PROFILE_KEYS = {
 
 MODEL_CHECKPOINT_KEYS = {
     "microsam": ("seg_model_type", "seg_custom_model_path"),
-    "microsam2": ("seg_microsam2_model",),
+    "microsam2": ("seg_microsam2_model", "seg_microsam2_model_path"),
     "cellpose": ("seg_cellpose_variant", "seg_cellpose_model_path"),
     "stardist": ("seg_stardist_model_path",),
 }
@@ -175,10 +183,18 @@ def channel_model_passes(groups):
     return list(passes.values())
 
 
+def recorded_channel_models(profiles):
+    """Keep built-in SAM2 run identities readable across the introduction of custom weights."""
+    return {str(channel): {key: value for key, value in profile.items()
+                           if key != "seg_microsam2_model_path" or value}
+            for channel, profile in profiles.items()}
+
+
 def channel_model_run_identity(config, groups):
     channels = list(dict.fromkeys(int(part) for part in str(config["seg_channels"]).split(",") if part.strip()))
     return {"backend": "per_channel", "channels": channels,
-            "channel_models": {str(channel): profile for subset, profile in groups for channel in subset}}
+            "channel_models": recorded_channel_models(
+                {channel: profile for subset, profile in groups for channel in subset})}
 
 
 PROJECT_CONFIG_FILE = "cellmatchr_project.json"

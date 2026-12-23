@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .config import PREPROCESS_LABELS
 from .training_history import series_labels
+from .training_models import TRAINING_FAMILIES
 from .training_report import METRICS, compare_scores, epoch_settings
 
 
@@ -166,6 +167,12 @@ def _overview(report):
     roi_count = sum(bool(e.get("roi_applied")) for e in entries)
     filters = ("See Run details for the filters used." if report.get("evaluation_settings") else
                "CellMatchR scored both models without the Step 3 object filters.")
+    if report.get("backend") == "microsam2" and report.get("evaluation_settings"):
+        filters = "CellMatchR scored both models without Step 3 object filters."
+        if report["evaluation_settings"].get("Before") != report["evaluation_settings"].get("After"):
+            filters += (" For tiles larger than 768 px, the built-in model splits each tile again. "
+                        "The retrained model uses each project tile as one input, as during training. "
+                        "Scores reflect both the weights and how each model processes large tiles.")
     parts.append(f'<p>Drawn ROI applied to {roi_count} of {len(entries)} validation fields. {filters}</p>')
     if roi_count and region:
         parts.append('<p class="caption">ROI scores use only the parts of predictions and reference '
@@ -315,9 +322,8 @@ def _images(folder, entries):
 
 
 def _settings(report):
-    families = {"microsam": "Micro-SAM", "cellpose": "Cellpose", "stardist": "StarDist"}
     settings = {
-        "Model family": families.get(report["backend"], report["backend"]),
+        "Model family": TRAINING_FAMILIES.get(report["backend"], report["backend"]),
         "Starting model": report.get("starting_model"),
         **epoch_settings(report),
         "Preprocessing": PREPROCESS_LABELS.get(report.get("preprocess"), report.get("preprocess")),

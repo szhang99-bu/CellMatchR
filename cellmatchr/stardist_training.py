@@ -16,12 +16,14 @@ import tifffile
 
 if __package__:
     from . import stardist_runtime as runtime
+    from .training_worker import watch_parent
     from .file_paths import filesystem_path, read_tiff, write_json_atomically
     from .training_history import save_history
 else:
     # The isolated interpreter has StarDist and TensorFlow, without CellMatchR.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import stardist_runtime as runtime
+    from training_worker import watch_parent
     from file_paths import filesystem_path, read_tiff, write_json_atomically
     from training_history import save_history
 
@@ -45,26 +47,6 @@ def train_stardist(train_pairs, val_pairs, output, epochs, base_model, advanced)
     if code:
         raise RuntimeError(f"StarDist training exited with code {code}. Check the log above.")
     return str(output / "cellmatchr_stardist")
-
-
-def _watch_parent():
-    fd = sys.stdin.fileno()
-    if os.name == "nt":
-        # A blocking Windows pipe read can stall StarDist's imports when
-        # another thread checks stdin. Poll for a broken pipe without reading.
-        import _winapi
-        import msvcrt
-        import time
-
-        pipe = msvcrt.get_osfhandle(fd)
-        while True:
-            try:
-                _winapi.PeekNamedPipe(pipe, 0)
-            except OSError:
-                os._exit(1)
-            time.sleep(0.25)
-    elif not os.read(fd, 1):
-        os._exit(1)
 
 
 def _stardist_labels(path, patch_size, region):
@@ -159,7 +141,7 @@ def _train(StarDist2D, train_pairs, val_pairs, output, epochs, base_model, advan
 
 if __name__ == "__main__":
     train, val, output, epochs, base_model, advanced = json.loads(sys.stdin.buffer.readline())
-    threading.Thread(target=_watch_parent, daemon=True).start()
+    threading.Thread(target=watch_parent, daemon=True).start()
     from stardist.models import StarDist2D
 
     _train(StarDist2D, list(map(tuple, train)), list(map(tuple, val)),

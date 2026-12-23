@@ -4,7 +4,7 @@ import sys
 import unittest
 from unittest.mock import Mock, call, patch
 
-from cellmatchr import stardist_runtime, stardist_training
+from cellmatchr import stardist_runtime, training_worker
 
 
 class StarDistWorkerTests(unittest.TestCase):
@@ -22,12 +22,12 @@ class StarDistWorkerTests(unittest.TestCase):
         crt.get_osfhandle.return_value = 123
         kernel.PeekNamedPipe.side_effect = [(0, 0), BrokenPipeError()]
         with patch.dict(sys.modules, {"_winapi": kernel, "msvcrt": crt}), \
-             patch.object(stardist_training, "os") as system, \
+             patch.object(training_worker, "os") as system, \
              patch.object(sys, "stdin") as stdin, patch("time.sleep") as sleep:
             system.name = "nt"
             system._exit.side_effect = SystemExit(1)
             with self.assertRaises(SystemExit):
-                stardist_training._watch_parent()
+                training_worker.watch_parent()
             crt.get_osfhandle.assert_called_once_with(stdin.fileno())
             self.assertEqual(kernel.PeekNamedPipe.call_args_list, [call(123, 0)] * 2)
             sleep.assert_called_once()
@@ -35,9 +35,9 @@ class StarDistWorkerTests(unittest.TestCase):
             system._exit.assert_called_once_with(1)
 
     def test_posix_stops_on_pipe_eof(self):
-        with patch.object(stardist_training, "os") as system, patch.object(sys, "stdin") as stdin:
+        with patch.object(training_worker, "os") as system, patch.object(sys, "stdin") as stdin:
             system.name = "posix"
             system.read.return_value = b""
-            stardist_training._watch_parent()
+            training_worker.watch_parent()
             system.read.assert_called_once_with(stdin.fileno(), 1)
             system._exit.assert_called_once_with(1)

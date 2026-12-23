@@ -130,6 +130,12 @@ def epoch_counts(output: Path, backend: str, requested: int) -> dict:
     try:
         if backend == "microsam":
             completed, selected = _microsam_epochs(output)
+        elif backend == "microsam2":
+            # Read counters from the isolated trainer without importing its
+            # packages or deserializing a checkpoint in the main environment.
+            counts = json.loads((output / "training_epochs.json").read_text(encoding="utf-8"))
+            completed = counts.get("completed_epochs")
+            selected = counts.get("selected_epoch")
         elif backend == "cellpose":
             # train_seg always finishes its fixed loop and saves the final
             # weights on success. Validation is only sampled intermittently.
@@ -148,9 +154,9 @@ def epoch_counts(output: Path, backend: str, requested: int) -> dict:
     except Exception as exc:
         # A missing or unreadable history must not prevent saving the model.
         print(f"[WARNING] Could not read {backend} epoch history ({type(exc).__name__}).", flush=True)
-    if completed is None or not 1 <= completed <= requested:
+    if type(completed) is not int or not 1 <= completed <= requested:
         completed = selected = None
-    elif selected is not None and not 1 <= selected <= completed:
+    elif type(selected) is not int or not 1 <= selected <= completed:
         selected = None
     return {"requested_epochs": requested, "completed_epochs": completed, "selected_epoch": selected}
 

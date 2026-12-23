@@ -6,7 +6,7 @@ import os
 import re
 from uuid import uuid4
 
-from .config import DEFAULT_CONFIG, MODEL_PROFILE_KEYS
+from .config import DEFAULT_CONFIG, MODEL_PROFILE_KEYS, SEGMENTATION_CHECKPOINT_KEYS, recorded_channel_models
 from .file_paths import filesystem_path, write_json_atomically
 
 
@@ -46,6 +46,9 @@ def _settings_filename(group):
 
 def saved_run_settings(folder, group=None):
     record = _json_record(folder, _settings_filename(group))
+    # Older v1 records only supported built-in micro-SAM2 models.
+    if record and isinstance(record.get("settings"), dict):
+        record["settings"].setdefault("seg_microsam2_model_path", "")
     if record is not None and (record.get("version") != 1
                                or not isinstance(record.get("settings"), dict)
                                or set(SETTINGS_KEYS) - record["settings"].keys()):
@@ -73,7 +76,7 @@ def prediction_settings(config):
                                         if part.strip())
     settings["seg_per_channel_models"] = {
         str(channel): _model_settings(profile)
-        for channel, profile in settings["seg_per_channel_models"].items()
+        for channel, profile in recorded_channel_models(settings["seg_per_channel_models"]).items()
     }
     raw_filters = settings["seg_per_channel_filters"]
     if isinstance(raw_filters, str):
@@ -152,8 +155,7 @@ def legacy_model_settings(identity):
         settings[prep_key] = "native"
     model_key = {"microsam": "seg_model_type", "microsam2": "seg_microsam2_model",
                  "cellpose": "seg_cellpose_variant"}.get(backend)
-    path_key = {"microsam": "seg_custom_model_path", "cellpose": "seg_cellpose_model_path",
-                "stardist": "seg_stardist_model_path"}.get(backend)
+    path_key = SEGMENTATION_CHECKPOINT_KEYS.get(backend)
     if model_key:
         settings[model_key] = identity["model"]
     if path_key:

@@ -32,7 +32,7 @@ from .slide_roi_preview import is_drawn_slide_crop, slide_crop_mask, slide_roi_f
 from .training_history import epoch_counts
 from .validation_state import get_change_state, get_validation_tsv_path, repair_id_history
 
-BACKENDS = ("microsam", "cellpose", "stardist")
+BACKENDS = ("microsam", "cellpose", "stardist", "microsam2")
 DEFAULT_PATCH_TARGET_INCORRECT = 8
 PREPROCESS_MODES = ("local_bg_subtract", "local_bg_subtract_mild",
                     "raw_percentile", "tile_clahe_mild", "tile_clahe",
@@ -42,37 +42,37 @@ PREPROCESS_MODES = ("local_bg_subtract", "local_bg_subtract_mild",
 TRAINING_PRESETS = {
     "High recall": {
         "description": "Repeat tiles with manually added cells. Check for extra false positives.",
-        "epochs": {"microsam": 16, "cellpose": 50, "stardist": 1},
+        "epochs": {"microsam": 16, "cellpose": 50, "stardist": 1, "microsam2": 2},
         "learning_rate": 1e-5, "sampling_focus": "missed_cells",
     },
     "Default training": {
         "description": "Give training tiles equal weight. Compare held-out F1 with the starting model.",
-        "epochs": {"microsam": 20, "cellpose": 40, "stardist": 2},
+        "epochs": {"microsam": 20, "cellpose": 40, "stardist": 2, "microsam2": 2},
         "learning_rate": 1e-5, "sampling_focus": "none",
     },
     "High precision": {
         "description": "Repeat tiles with artifacts or located erasures. Check for missed cells.",
-        "epochs": {"microsam": 3, "cellpose": 15, "stardist": 5},
+        "epochs": {"microsam": 3, "cellpose": 15, "stardist": 5, "microsam2": 2},
         "learning_rate": 1e-5, "sampling_focus": "rejected_cells",
     },
     "Gentle follow-up": {
         "description": "Select saved weights above to continue at a lower learning rate.",
-        "epochs": {"microsam": 8, "cellpose": 11, "stardist": 1},
+        "epochs": {"microsam": 8, "cellpose": 11, "stardist": 1, "microsam2": 1},
         "learning_rate": 3e-6, "sampling_focus": "none",
     },
     "Recall follow-up": {
         "description": "Select saved weights above. Use a lower rate and repeat tiles with manually added cells.",
-        "epochs": {"microsam": 8, "cellpose": 11, "stardist": 1},
+        "epochs": {"microsam": 8, "cellpose": 11, "stardist": 1, "microsam2": 1},
         "learning_rate": 3e-6, "sampling_focus": "missed_cells",
     },
     "Precision follow-up": {
         "description": "Select saved weights above. Use a lower rate and repeat tiles with rejected objects.",
-        "epochs": {"microsam": 8, "cellpose": 11, "stardist": 1},
+        "epochs": {"microsam": 8, "cellpose": 11, "stardist": 1, "microsam2": 1},
         "learning_rate": 3e-6, "sampling_focus": "rejected_cells",
     },
     "Short trial": {
         "description": "Check that training runs and inspect the predicted masks.",
-        "epochs": {"microsam": 5, "cellpose": 11, "stardist": 1},
+        "epochs": {"microsam": 5, "cellpose": 11, "stardist": 1, "microsam2": 1},
         "learning_rate": 1e-5, "sampling_focus": "none",
     },
 }
@@ -902,8 +902,8 @@ def _prepare_tiles(example: dict, destination: Path, index: int,
             if not tile_roi.any():
                 continue
             curated = np.where(tile_roi, curated, 0)
-        if backend == "microsam":
-            # Avoid repeatedly sampling tiles that cannot supply an interactive prompt.
+        if backend in ("microsam", "microsam2"):
+            # Skip empty or tiny fragments that cannot supply a training target.
             ids, counts = np.unique(curated, return_counts=True)
             if not np.any((ids > 0) & (counts >= 5)):
                 continue
@@ -1055,6 +1055,12 @@ def _train_microsam(train_pairs, val_pairs, output: Path, epochs: int,
     return str(exported)
 
 
+def _train_microsam2(train_pairs, val_pairs, output: Path, epochs: int,
+                     base_model: str, advanced: dict | None = None) -> str:
+    from .microsam2_training import train_microsam2
+    return train_microsam2(train_pairs, val_pairs, output, epochs, base_model, advanced or {})
+
+
 def _train_stardist(train_pairs, val_pairs, output: Path, epochs: int,
                     base_model: str, advanced: dict | None = None) -> str:
     from .stardist_training import train_stardist
@@ -1067,7 +1073,7 @@ def _train_stardist(train_pairs, val_pairs, output: Path, epochs: int,
 
 
 TRAINERS = {"microsam": _train_microsam, "cellpose": _train_cellpose,
-            "stardist": _train_stardist}
+            "stardist": _train_stardist, "microsam2": _train_microsam2}
 
 
 def train_model(project: str, seg_run: str, channel: int, backend: str,
@@ -1091,9 +1097,14 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
         raise ValueError("Channel must be 0 or higher")
     if preprocess_mode not in PREPROCESS_MODES:
         raise ValueError(f"Choose a preprocessing mode: {', '.join(PREPROCESS_MODES)}")
-    if preprocess_mode == "native" and (backend != "cellpose" or
+    if backend == "microsam2":
+        from .microsam2 import DEFAULT_MODEL, TRAINABLE_MODELS, validated_model_name
+        base_model = validated_model_name(base_model or DEFAULT_MODEL)
+        if base_model not in TRAINABLE_MODELS and not Path(base_model).is_absolute():
+            raise ValueError("Choose a Micro-SAM2 cell model or a trained .pt checkpoint.")
+    elif preprocess_mode == "native" and (backend != "cellpose" or
             (base_model and base_model != "cpsam" and not Path(base_model).expanduser().is_file())):
-        raise ValueError("Only Cellpose-SAM supports training on original values.")
+        raise ValueError("Only Cellpose-SAM and Micro-SAM2 support training on original values.")
     model_name = model_name.strip()
     if len(model_name) > 60 or any(ch in model_name for ch in "/\\\n\r\t"):
         raise ValueError("Model name must be at most 60 characters with no slashes or line breaks")
@@ -1220,8 +1231,9 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
         train_tile_count = sum(map(len, train_groups))
         if not train_tile_count or not val_pairs:
             split_name = "training" if not train_tile_count else "validation"
-            raise ValueError(f"No usable {split_name} tiles. Micro-SAM needs at least "
-                             "one reviewed cell of 5 pixels or more in a tile.")
+            hint = (" Micro-SAM and Micro-SAM2 need at least one reviewed cell of "
+                    "5 pixels or more in a tile." if backend in ("microsam", "microsam2") else "")
+            raise ValueError(f"No usable {split_name} tiles.{hint}")
         train_pairs = [pair for group in train_groups for pair in group]
         if focus != "none" and len(focused) in (0, train_tile_count):
             print(f"[TRAINING] {len(focused)}/{train_tile_count} tiles match {focus}. "

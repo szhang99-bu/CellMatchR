@@ -1,4 +1,4 @@
-"""Check the pixels delivered to Cellpose-SAM training and both validation runs."""
+"""Check the pixels delivered to training and both validation runs."""
 
 import json
 from pathlib import Path
@@ -11,6 +11,7 @@ import tifffile
 
 from cellmatchr import retraining as rt
 from cellmatchr import segmentation as seg
+from cellmatchr.training_report import _predict_mask
 
 
 class NativeTrainingTest(unittest.TestCase):
@@ -101,6 +102,41 @@ class NativeTrainingTest(unittest.TestCase):
 
     def test_brightfield_original_rgb_before_and_after(self):
         self.check_pipeline(self.rgb, True)
+
+    def test_microsam2_validation_uses_staged_input_and_restores_settings(self):
+        self.sample("first", self.rgb, True)
+        self.record(True)
+        item = self.example()
+        raw = tifffile.imread(item["raw"])
+        geometry = dict(tile_shape=raw.shape, halo=(0, 0))
+        for mode in ("native", "brightfield_invert", "tile_clahe_mild"):
+            staged, = rt._prepare_tiles(item, self.project, 0, mode, backend="microsam2", **geometry)
+            expected = tifffile.imread(staged[0])
+            native = self.rgb if mode == "native" else None
+            with self.subTest(mode=mode), patch.object(seg, "MICROSAM2_PREPROCESS_MODE", "tile_clahe"), \
+                 patch("cellmatchr.training_report.MicroSam2") as worker:
+                model = worker.return_value.__enter__.return_value
+                model.predict.return_value = self.mask
+                for name in ("", "trained_model.pt"):
+                    result = _predict_mask(raw, "microsam2", name, mode, native_brightfield=native, **geometry)
+                    self.assertEqual(worker.call_args.args[0], name or "hvit_b_cells")
+                    given, = model.predict.call_args.args
+                    self.assertEqual(given.dtype, expected.dtype)
+                    np.testing.assert_array_equal(given, expected)
+                    np.testing.assert_array_equal(result, self.mask)
+                    self.assertEqual(seg.MICROSAM2_PREPROCESS_MODE, "tile_clahe")
+                self.assertEqual(worker.return_value.__exit__.call_count, 2)
+
+    def test_microsam2_prediction_error_restores_input_and_exits_worker(self):
+        with patch.object(seg, "MICROSAM2_PREPROCESS_MODE", "native"), \
+             patch("cellmatchr.training_report.MicroSam2") as worker:
+            model = worker.return_value.__enter__.return_value
+            model.predict.side_effect = RuntimeError("bad weights")
+            with self.assertRaisesRegex(RuntimeError, "bad weights"):
+                _predict_mask(self.plane, "microsam2", "skip.pt", "raw_percentile",
+                              tile_shape=self.plane.shape, halo=(0, 0))
+            self.assertEqual(seg.MICROSAM2_PREPROCESS_MODE, "native")
+            worker.return_value.__exit__.assert_called_once()
 
     def test_native_brightfield_gray_is_supported(self):
         self.sample("sample", self.plane, True)

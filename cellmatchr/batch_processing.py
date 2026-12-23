@@ -11,7 +11,7 @@ import tempfile
 
 from .analysis_measurements import (default_measurements, load_iou_reports, load_measurements,
                                     measurement_plan_problem)
-from .config import PROJECT_CONFIG_FILE, channel_model_groups
+from .config import PROJECT_CONFIG_FILE, SEGMENTATION_CHECKPOINT_KEYS, channel_model_groups
 from .file_paths import filesystem_path, scan_image_files
 from .legacy_cellpose import segmentation_command
 from .roi_mask_matching import SLIDE_MASK_SUFFIXES, roi_mask_files
@@ -100,31 +100,15 @@ def batch_settings_issue(config):
     except ValueError as exc:
         return 2, str(exc)
 
-    checkpoint_key = {"microsam": "seg_custom_model_path", "cellpose": "seg_cellpose_model_path",
-                      "stardist": "seg_stardist_model_path", "microsam2": None}
     try:
         model_groups = channel_model_groups(config) or [(channels, config)]
     except (TypeError, ValueError, KeyError):
         return 2, "Choose a segmentation backend and model."
     for _, profile in model_groups:
         backend = profile.get("seg_backend")
-        if backend not in checkpoint_key:
+        if backend not in SEGMENTATION_CHECKPOINT_KEYS:
             return 2, "Choose a segmentation backend and model."
-        key = checkpoint_key[backend]
-        checkpoint = str(profile.get(key) or "").strip() if key else ""
-        if checkpoint and not Path(checkpoint).expanduser().exists():
-            return 2, "Locate the trained model or choose a built-in model."
-
-    try:
-        model_groups = channel_model_groups(config) or [(channels, config)]
-    except (TypeError, ValueError, KeyError):
-        return 2, "Choose a segmentation backend and model."
-    for _, profile in model_groups:
-        backend = profile.get("seg_backend")
-        if backend not in checkpoint_key:
-            return 2, "Choose a segmentation backend and model."
-        key = checkpoint_key[backend]
-        checkpoint = str(profile.get(key) or "").strip() if key else ""
+        checkpoint = str(profile.get(SEGMENTATION_CHECKPOINT_KEYS[backend]) or "").strip()
         if checkpoint and not Path(checkpoint).expanduser().exists():
             return 2, "Locate the trained model or choose a built-in model."
 
@@ -246,7 +230,7 @@ def run_batch(config, targets, folder, *, run_stage, stopped, on_update, log,
                 job.update(ana_red_channel="0", ana_coloc_enabled=False)
             elif len({int(x.strip()) for x in job["seg_channels"].split(",") if x.strip()}) == 1:
                 job["ana_coloc_enabled"] = False
-            for key in ("seg_custom_model_path", "seg_cellpose_model_path", "seg_stardist_model_path"):
+            for key in SEGMENTATION_CHECKPOINT_KEYS.values():
                 if job.get(key):
                     job[key] = str(Path(job[key]).expanduser().resolve())
             _write_json(output / PROJECT_CONFIG_FILE, job)

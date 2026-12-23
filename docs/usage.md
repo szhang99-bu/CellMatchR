@@ -205,7 +205,8 @@ Allow **around 20 minutes for first-time setup**. The time depends on your
 connection and computer. Setup attempts the four defaults used by the Model Selection Wizard.
 These are Micro-SAM `vit_b_lm`, micro-SAM2 `hvit_b_cells`, Cellpose-SAM
 `cpsam`, and StarDist `2D_versatile_fluo`. The micro-SAM2 step also builds
-its separate Python environment and can take 10 minutes or longer. Leave
+and checks its separate Python environment for segmentation and retraining.
+This can take 10 minutes or longer. Leave
 the terminal open until **Setup complete**. The current model and elapsed
 time appear next to download progress and speed when available. Captured
 terminal output shows periodic progress lines.
@@ -621,9 +622,9 @@ measures brightness in the saved channel.
 Fresh setup prepares the separate Python environment and the default
 `hvit_b_cells` weights. Segmentation and the wizards fetch any missing
 weights and prepare the runtime if needed. The runtime and built-in model cache live
-in `~/CellMatchR/MicroSAM2` and are reused across projects. Saved fine-tuned
-Micro-SAM models are still selected under **Micro-SAM**. Corrected micro-SAM2
-masks can be used in Step 6 to train the existing model families.
+in `~/CellMatchR/MicroSAM2` and are reused across projects. Select saved Micro-SAM2 **.pt** weights
+under **Micro-SAM2** and Micro-SAM **.pth** weights under **Micro-SAM**.
+Both can use corrected masks from any family in Step 6.
 
 Use a new output run when comparing the two versions. On a small comparison of
 published 20× Nissl fields, micro-SAM2 Base found more annotated objects with
@@ -1234,7 +1235,7 @@ also makes it the current choice after training.
 | **Masks to train from** | Select the current project's segmentation run whose masks you corrected in Step 4 or verified cell by cell. This supplies training targets; it does not choose the model whose weights will be changed. |
 | **Channel to train** | Choose one channel found in that run. Step 6 trains one channel at a time; train channels 0, 1, and 2 separately if you need all three. The menu updates when the reviewed run changes. |
 | **Cell labels to train** | Leave every box unchecked (the default) to use all cells in a saved corrected or fully verified mask. After completing individual review, check any saved label, including **MAYBE**, to train on those cells. Other cell labels become background in that training run. Erased predictions and ARTIFACT remain background. |
-| **Model family to train** | Pick **Micro-SAM**, **Cellpose**, or **StarDist**. This controls the training software, compatible starting weights, and later Step 3 model choice. Reviewed masks can come from a different family. |
+| **Model family to train** | Pick **Micro-SAM**, **Micro-SAM2**, **Cellpose**, or **StarDist**. This controls the training software, compatible starting weights, and later Step 3 model choice. Reviewed masks can come from a different family. |
 | **Initialize weights from** | Choose a built-in model or a previously saved fine-tuned model **of the selected family**. Continuing a fine-tuned model creates a *new* model; the prior checkpoint stays available. Use **Other starting model** under advanced settings only for a compatible checkpoint that is not listed. |
 | **Save new model as** | Give the result a recognizable name. The suggested name includes family, channel, and date; you can replace it. The field accepts 1–60 characters without slashes, backslashes, tabs, or line breaks. Each run creates a separate folder, even if you reuse a display name. |
 | **Open Model Library** | Open `~/CellMatchR/Models` in Finder or your file manager. You do not need to choose a save path: this shared library is used by every project on this computer. |
@@ -1402,7 +1403,7 @@ or training objectives are on different scales.
   this lower than requested.
 - **Selected** is the epoch that supplied the saved weights, counting from 1.
   Micro-SAM uses its best validation metric, Cellpose-SAM saves the last epoch,
-  and standard StarDist checkpoints use the lowest validation loss.
+  and Micro-SAM2 and standard StarDist checkpoints use the lowest validation loss.
   For example, a run could request 100 epochs, finish 19 and save epoch 8.
   The checkpoint criterion can differ from object F1. A blank or dash means
   the trainer or an older model record could not verify that value.
@@ -1429,6 +1430,27 @@ The starting weights list shows **Downloaded**, **Not downloaded** or
 Opening the list does not download anything. Training fetches missing weights
 on first use. StarDist can use its separate CellMatchR runtime and may need
 extra setup time. Saved models appear alongside the built-in choices.
+
+**Micro-SAM2** supports the Tiny, Small, Base and Large cell models
+(`hvit_t_cells`, `hvit_s_cells`, `hvit_b_cells` and `hvit_l_cells`).
+Start with Base. The download indicator checks for both the encoder and the
+automatic decoder. On first retraining, older installations check the
+isolated environment and install missing packages there. If setup fails,
+retry after resolving the reported problem. Training never switches to the
+main CellMatchR environment.
+
+The automatic trainer updates the image encoder and the automatic decoder.
+One epoch presents each eligible project tile once plus any repeats requested
+by the preset. Validation uses the same reserved tiles every epoch. The
+export includes the weights needed for another round or for prediction.
+Compare object F1 on a held-out image before adopting the new model. A lower
+validation loss can still give poorer object counts or outlines.
+
+Use the same project tile size for training and prediction. For a trained
+Micro-SAM2 model, Step 3 sends each project tile to the model intact.
+Built-in models retain their original automatic subdivision of large tiles.
+On large images, a comparison against a built-in model can therefore reflect
+both the new weights and the change in the field seen by the model.
 
 1. Choose the images, channel, labels and ROI scope as for a single run.
    Reserve a whole image, or reserve a patch when data are scarce. A comparison
@@ -1482,6 +1504,7 @@ check on your own images.
 |---|---|---|---|
 | Micro-SAM | Project setting and percentile scaling at 5 epochs | Mild background subtraction and percentile scaling at 5 epochs | 5, 20 and 100 |
 | Cellpose-SAM | Project setting and original RGB at 40 epochs | Original values and mild background subtraction at 40 epochs | 30, 40 and 100 |
+| Micro-SAM2 | Project setting and original RGB, or mild CLAHE if the project already uses RGB | Project setting and original values or mild CLAHE | 1, 2 and 4 |
 | StarDist | Project setting and percentile scaling at 1 epoch | Percentile scaling and mild background subtraction at 1 epoch | 1, 2 and 5 if the outlines and recall look plausible |
 
 Cellpose-SAM ramps up the learning rate over the first 10 epochs. The
@@ -1528,27 +1551,27 @@ not been validated on reviewed confocal images. Each channel retains its
 own compatible Step 3 input. Changing preprocessing does not change the
 epoch limit.
 
-| Preset | Micro-SAM | Cellpose-SAM | StarDist (experimental) | Target learning rate |
-|---|---:|---:|---:|---:|
-| **Default training** | 20 | 40 | 2 | `1e-5` |
-| **High recall** | 16 | 50 | 1 | `1e-5` |
-| **High precision** | 3 | 15 | 5 | `1e-5` |
-| **Gentle follow-up** | 8 | 11 | 1 | `3e-6` |
-| **Recall follow-up** | 8 | 11 | 1 | `3e-6` |
-| **Precision follow-up** | 8 | 11 | 1 | `3e-6` |
-| **Short trial** | 5 | 11 | 1 | `1e-5` |
+| Preset | Micro-SAM | Cellpose-SAM | StarDist (experimental) | Micro-SAM2 | Target learning rate |
+|---|---:|---:|---:|---:|---:|
+| **Default training** | 20 | 40 | 2 | 2 | `1e-5` |
+| **High recall** | 16 | 50 | 1 | 2 | `1e-5` |
+| **High precision** | 3 | 15 | 5 | 2 | `1e-5` |
+| **Gentle follow-up** | 8 | 11 | 1 | 1 | `3e-6` |
+| **Recall follow-up** | 8 | 11 | 1 | 1 | `3e-6` |
+| **Precision follow-up** | 8 | 11 | 1 | 1 | `3e-6` |
+| **Short trial** | 5 | 11 | 1 | 1 | `1e-5` |
 
 - **Default training** gives each training tile equal weight. Compare F1
   and mask quality with the starting model. A shorter run can do better.
 - **High recall** aims to miss fewer cells. Check the number of false
   positives too. **High precision** aims to reduce false positives.
-  Check the number of missed cells. For Micro-SAM and StarDist these
+  Check the number of missed cells. For Micro-SAM, Micro-SAM2 and StarDist these
   options also repeat tiles with added cells or rejected objects,
   respectively. Cellpose-SAM uses equal weights for these two initial
   schedules because the pilot compared checkpoints at equal weight.
 - **Follow-up** runs use a lower rate. Select the earlier saved model
   yourself. Recall and precision follow-ups repeat the relevant tiles in
-  all three families. Try these after new corrections and compare the
+  all four families. Try these after new corrections and compare the
   result against the previous model before replacing it.
 - **Short trial** checks the setup. The comparison queue skips duplicate
   combinations with identical settings.
@@ -1561,6 +1584,15 @@ epoch limit.
   The selected checkpoint depends on the trainer's validation metric, which
   may peak at a different epoch from object F1. CellMatchR freezes the
   encoder by default and uses four objects per batch and two prompt iterations.
+- [Micro-SAM2's automatic training API](https://computational-cell-analytics.github.io/micro-sam/micro_sam/v2/training/training.html)
+  defaults to 100 epochs and a learning rate of `1e-5`. CellMatchR uses
+  the same automatic segmentation loss and optimizer settings with shorter
+  limits for reviewed tiles. The initial comparison used Base on six
+  brightfield training images, one validation image and a separate test
+  image. Of the first four epochs, epoch 2 gave the lowest validation loss.
+  The focused and follow-up limits are starting points for comparison.
+  The trainer keeps the lowest-loss checkpoint. Use **Compare training runs…**
+  to check object F1, which can peak at a different epoch.
 - [Cellpose-SAM's fine-tuning guide](https://cellpose.readthedocs.io/en/latest/train.html)
   recommends 100 epochs, batch size 1, learning rate `1e-5` and weight decay
   0.1. The pilot's 40-epoch checkpoint scored better on both reserved fields
@@ -1615,6 +1647,13 @@ keep their native pixels. StarDist pads tiles as needed for its network and
 Cellpose-SAM takes its fixed 256 × 256 network crops within the project tiles.
 The before/after report also uses the project tile geometry.
 
+For **Micro-SAM2**, the built-in predictor automatically subdivides tiles
+[larger than 768 px](https://computational-cell-analytics.github.io/micro-sam/micro_sam/v2/util.html).
+Fine-tuned weights receive each project tile in one piece, as in training.
+When comparing a built-in model to trained weights on large tiles, the
+before/after scores reflect both the weight update and this difference in
+image scale. Use the same Step 3 tile size when applying the trained model.
+
 **Limit training to the drawn slide ROI** is enabled by default. It blanks
 pixels outside the saved outline in training tiles and measures validation
 scores inside that outline. With this option on, a missing or ambiguous
@@ -1633,19 +1672,19 @@ cells. You can also re-enable the limit to use the completed ROI labels.
 
 | Setting | Meaning and practical effect |
 |---|---|
-| **Training epochs** | Number of passes through the training routine, from **1–500** for Micro-SAM and StarDist or **2–500** for Cellpose. More epochs take longer and may help or overfit. The preset sets this first. A **Short trial** is a way to check the setup before committing to a longer run. |
+| **Training epochs** | Number of passes through the training routine, from **1–500** for Micro-SAM, Micro-SAM2 and StarDist or **2–500** for Cellpose. More epochs take longer and may help or overfit. The preset sets this first. A **Short trial** is a way to check the setup before committing to a longer run. |
 | **Preprocessing** | Image transformation used to prepare training inputs and recorded with the new model for later segmentation. Keep it consistent with the images and segmentation runs you intend to use. The initial value follows the current project's Step 3 preprocessing choice. See the mode table below. |
 | **Learning rate** | Size of each weight update. Larger values can change a model faster but may destabilize training; smaller values usually need more time. Enter a value greater than 0 and at most 1, such as `1e-5`. Each preset fills this in automatically. A blank field uses the selected preset's rate. |
 | **Batch size** | Number of image patches presented together for a training update. Leave blank for **1**, or enter **1–64**. Larger batches may use more GPU or unified memory. |
 | **Training sample focus** | `none` samples tiles without extra weighting. `missed_cells` gives extra weight to tiles containing manually added target cells. `rejected_cells` gives extra weight to tiles containing ARTIFACT or located erasures. This setting applies to training tiles. |
-| **Other starting model** / **Browse** | Select a compatible checkpoint outside the dropdown: a **file** for Cellpose or Micro-SAM, a **model folder** for StarDist. This becomes the starting weight source, not the output location. The dropdown is easier for built-in and previously saved models. |
-| **StarDist distance loss** | **Model default** keeps the selected model's distance loss. `mae` and `mse` are alternate losses for predicted object distances. This control appears only for StarDist; Cellpose and Micro-SAM use their built-in training losses. |
+| **Other starting model** / **Browse** | Select a compatible checkpoint outside the dropdown: a **file** for Cellpose, Micro-SAM or Micro-SAM2, a **model folder** for StarDist. This becomes the starting weight source, not the output location. The dropdown is easier for built-in and previously saved models. |
+| **StarDist distance loss** | **Model default** keeps the selected model's distance loss. `mae` and `mse` are alternate losses for predicted object distances. This control appears only for StarDist; Cellpose, Micro-SAM and Micro-SAM2 use their built-in training losses. |
 | **Micro-SAM: keep image encoder frozen** | On by default. It trains the remaining trainable parts while keeping the image encoder weights fixed. Turning it off also updates the encoder, which can use more memory and may need more varied examples. This control appears only for Micro-SAM. |
 | **Model Manager** | Opens the saved-model list and its training history; see [Manage saved models](#manage-saved-models). |
 
 | Preprocessing mode | What it does | Typical reason to choose it |
 |---|---|---|
-| `native` | Cellpose-SAM receives the original channel values or the matched brightfield TIFF, including RGB. | Preserve color and allow the model to apply its own normalization. Restore the original converter export if it is missing or does not match. |
+| `native` | Cellpose-SAM or Micro-SAM2 receives the original channel values or the matched brightfield TIFF, including RGB. | Preserve color and allow the model to apply its own normalization. Restore the original converter export if it is missing or does not match. |
 | `local_bg_subtract` | Removes a blurred local background, clips negative values, then rescales intensity. | Fluorescence with uneven background; stronger background removal. |
 | `local_bg_subtract_mild` | Uses a broader background estimate before rescaling. | A gentler local background correction. |
 | `raw_percentile` | Rescales the original intensity range without local background subtraction. | Preserve image structure when background removal harms it. |
@@ -1669,6 +1708,7 @@ short run first rather than assuming a model will fit.
 |---|---|
 | Cellpose-SAM | NVIDIA GPU if PyTorch detects CUDA; otherwise CPU. |
 | Micro-SAM | NVIDIA GPU if PyTorch detects CUDA; otherwise CPU. |
+| Micro-SAM2 | Uses the isolated Micro-SAM2 environment on the selected NVIDIA GPU or CPU. |
 | StarDist | CPU with the separate TensorFlow 2.16.2 runtime. |
 
 The Windows workflow was smoke-tested from the CLI and GUI: Cellpose-SAM and
@@ -1693,7 +1733,8 @@ is accessible. The export contains the checkpoint and the metadata needed
 to list and reuse it. To use the export elsewhere, copy the whole exported
 folder into that computer's model library and select it in Step 3.
 When browsing to a Micro-SAM export manually in Step 3 or Step 6, select
-`trained_model.pth` and keep `model.json` alongside it.
+`trained_model.pth`. For Micro-SAM2, select `trained_model.pt`.
+Keep `model.json` beside the weights so the preprocessing choice is available.
 
 Deletion requires two confirmations: answer the
 warning and then type the exact model name. Deleting a model does not remove
@@ -2027,7 +2068,7 @@ inspect these fields before running:
 
 | Module | Settings to check in the copied config |
 |---|---|
-| Segmentation | `input_type`, `input_root_folder`, `output_root_folder` (the chosen segmentation run folder), `seg_channels` (such as `"0,1"`), `seg_backend`, `seg_model_type` for Micro-SAM or `seg_microsam2_model` for micro-SAM2, `seg_preprocess_mode`, `seg_resume`, `seg_dry_run`, and `seg_test_run`. For a custom checkpoint use `seg_custom_model_path`, `seg_cellpose_model_path`, or `seg_stardist_model_path` for its corresponding backend. |
+| Segmentation | `input_type`, `input_root_folder`, `output_root_folder` (the chosen segmentation run folder), `seg_channels` (such as `"0,1"`), `seg_backend`, `seg_model_type` for Micro-SAM or `seg_microsam2_model` for micro-SAM2, `seg_preprocess_mode`, `seg_resume`, `seg_dry_run`, and `seg_test_run`. For a custom checkpoint use `seg_custom_model_path`, `seg_microsam2_model_path`, `seg_cellpose_model_path`, or `seg_stardist_model_path` for its corresponding backend. |
 | Analysis | `ana_microsam_output_root` (the segmentation run to read), `output_root_folder` (the analysis folder to write), `ana_red_channel`, and `ana_pv_channel`. Pass `--use-saved-reviews` to match app analysis and use saved individual decisions per image, including partial reviews. Existing commands keep their previous `apply_partial_validation` behavior. |
 
 On macOS/Linux, one way to prepare a config is:
@@ -2048,7 +2089,10 @@ The dry run lists the planned samples and channels without making masks.
 For micro-SAM2, set `"seg_backend": "microsam2"` and
 `"seg_microsam2_model": "hvit_b_cells"`. Brightfield uses `"input_type": "vsi"`,
 `"slide_signal_type": "brightfield"`, and `"seg_channels": "0"` with the
-converted TIFFs as input.
+converted TIFFs as input. To use a fine-tuned Micro-SAM2 model, set
+`seg_microsam2_model_path` to the full path of the trained `.pt` and
+`seg_microsam2_preprocess_mode` to its training input. Clear the path
+to return to the built-in model.
 When the plan is correct, set `"seg_dry_run": false` in the copied config
 and run the command again. Use a new output folder for a new segmentation
 run; `seg_resume` is for continuing the same run. To analyze that run, set

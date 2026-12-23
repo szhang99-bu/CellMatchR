@@ -12,9 +12,14 @@ from zipfile import is_zipfile
 from .file_paths import filesystem_path
 from .config import (PREPROCESS_LABELS, channel_model_profile, per_channel_model_enabled,
                      segmentation_preprocessing_modes)
+from . import microsam2
 from .model_download import (MICROSAM_BASE_MODELS, MICROSAM_MODELS, STARDIST_MODEL,
                              cellpose_cache_dir)
 from .slide_signal import is_brightfield
+
+
+TRAINING_FAMILIES = {"microsam": "Micro-SAM", "cellpose": "Cellpose",
+                     "stardist": "StarDist", "microsam2": "Micro-SAM2"}
 
 
 def project_preprocessing(config: dict, channel) -> str:
@@ -75,7 +80,7 @@ def brightfield_input_note(choices: dict[str, str], selected: str = "") -> str:
 
 def preset_recommendation(backend: str, brightfield: bool) -> str:
     """Identify a starting point within the selected family, without ranking models."""
-    family = {"microsam": "Micro-SAM", "cellpose": "Cellpose-SAM", "stardist": "StarDist"}[backend]
+    family = "Cellpose-SAM" if backend == "cellpose" else TRAINING_FAMILIES[backend]
     modality = "brightfield" if brightfield else "fluorescence / confocal"
     return f"★ Recommended start for {family} · {modality}"
 
@@ -94,6 +99,7 @@ def schedule_note(backend: str, brightfield: bool) -> str:
     """Explain the scope of the pilot without implying transfer to another modality."""
     detail = {
         "microsam": "Micro-SAM exports the checkpoint selected by its validation metric.",
+        "microsam2": "Micro-SAM2 runs in its own environment and selects weights by validation loss.",
         "cellpose": "Cellpose-SAM normalizes inputs internally. Match preprocessing when segmenting.",
         "stardist": "Experimental. Check for missed cells even when validation loss falls.",
     }[backend]
@@ -107,6 +113,8 @@ def training_models(backend: str) -> list[str]:
     if backend == "microsam":
         # Tiny requires MobileSAM and is not supported by our checkpoint exporter.
         return [name for name in MICROSAM_MODELS if name.startswith(("vit_b", "vit_l", "vit_h"))]
+    if backend == "microsam2":
+        return list(microsam2.TRAINABLE_MODELS)
     if backend == "cellpose":
         return ["cpsam"]  # Legacy Cellpose models have an inference-only runtime.
     if backend == "stardist":
@@ -126,6 +134,9 @@ def _cached_files(backend: str, name: str) -> list[Path]:
         if name not in MICROSAM_BASE_MODELS:
             files.append(cache / f"{name}_decoder")
         return files
+    if backend == "microsam2":
+        cache = microsam2.model_cache_dir()
+        return [cache / name, cache / f"{name}_decoder"]
     if backend == "cellpose":
         return [cellpose_cache_dir() / name]
     cache = Path(os.environ.get("KERAS_HOME") or Path.home() / ".keras")
@@ -143,6 +154,8 @@ def _nonempty_file(path: Path) -> bool | None:
 
 def _local_status(backend: str, base: str) -> str:
     path = Path(filesystem_path(Path(base).expanduser()))
+    if backend == "microsam2" and path.suffix.lower() != ".pt":
+        return "Incompatible"
     if backend != "stardist":
         present = _nonempty_file(path)
         if present is None:

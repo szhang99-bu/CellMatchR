@@ -7568,7 +7568,9 @@ class CellMatchrLauncher:
         preprocess_box.bind("<<ComboboxSelected>>", update_input_note)
         base_var.trace_add("write", lambda *_: reset_training_input(preserve=True))
         backend_var.trace_add("write", reset_training_input)
-        channel_var.trace_add("write", reset_training_input)
+        # An empty scan clears the channel field but can still leave imported
+        # training projects. Preserve the user's compatible input in that case.
+        channel_var.trace_add("write", lambda *_: reset_training_input(preserve=not channel_var.get()))
         reset_training_input()
         advanced_vars = {key: tk.StringVar(value="") for key in
                          ("learning_rate", "batch_size")}
@@ -8672,7 +8674,7 @@ class CellMatchrLauncher:
 
             library_job.start(lambda cancelled: read_library(specs, limit, cancelled), finished, failed)
 
-        def refresh_channels(*_, reset_preprocess=True):
+        def refresh_channels(*_):
             from .retraining import available_channels
             run = run_var.get()
             folder = os.path.join(self.config.get("project_output_folder", ""), run)
@@ -8687,10 +8689,10 @@ class CellMatchrLauncher:
 
             def found(values):
                 channel_box.configure(values=values, state="readonly" if values else "disabled")
+                # Only a real channel change needs new defaults. A delayed
+                # response must not undo a choice made while scanning.
                 if channel_var.get() not in values:
                     channel_var.set(values[0] if values else "")
-                if reset_preprocess:
-                    reset_training_input()
                 gallery_state["checking_channels"] = False
                 refresh_gallery()
 
@@ -8974,7 +8976,7 @@ class CellMatchrLauncher:
             threading.Thread(target=worker, daemon=True).start()
 
         check_btn = tk.Button(actions, text="Refresh image library",
-                              command=lambda: refresh_channels(reset_preprocess=False),
+                              command=refresh_channels,
                               bg=ACTIVE, fg=button_fg, font=FONT_BOLD, relief="flat",
                               padx=12, pady=7,
                               state="normal")

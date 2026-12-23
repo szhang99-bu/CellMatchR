@@ -148,7 +148,7 @@ class _LossLog:
         self.steps = self.total = 0
 
 
-def _fit(arch, checkpoint, train, val, epochs, lr, device, scratch):
+def _fit(arch, checkpoint, train, val, epochs, lr, device, scratch, *, freeze_encoder=False):
     """Use micro-sam 2.0.1's train_automatic recipe with torch-em's logger and save hooks."""
     import torch
     import torch_em
@@ -168,6 +168,9 @@ def _fit(arch, checkpoint, train, val, epochs, lr, device, scratch):
 
     device = torch.device(device)
     model = _build_unisam2_model(arch, device, output_channels=5, checkpoint_path=checkpoint)
+    if freeze_encoder:
+        model.encoder.requires_grad_(False)
+        print("[TRAINING] Image encoder frozen. Training the automatic decoder only.", flush=True)
     loss = DirectedDistanceLoss(mask_distances_in_bg=True, with_boundaries=True, boundary_dice_weight=1.0)
     trainer = torch_em.default_segmentation_trainer(
         name="cells", model=model, train_loader=train, val_loader=val, device=device,
@@ -224,7 +227,8 @@ def _train(train_pairs, val_pairs, output, epochs, base, settings, device, scrat
         train = _loader(train_pairs, settings, True)
         val = _loader(val_pairs, settings, False)
         weights, history, selected = _fit(
-            arch, checkpoint, train, val, epochs, settings.get("learning_rate", 1e-5), device, scratch)
+            arch, checkpoint, train, val, epochs, settings.get("learning_rate", 1e-5), device, scratch,
+            freeze_encoder=settings.get("freeze_encoder", False))
         path = checkpoint or util.get_model_cache_directory() / arch
         _, original, _ = util._read_sam2_checkpoint(str(path))
         _export(output, original, weights, history, selected)

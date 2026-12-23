@@ -7640,8 +7640,10 @@ class CellMatchrLauncher:
                          ("learning_rate", "batch_size")}
         sampling_focus_var = tk.StringVar(value="none")
         loss_var = tk.StringVar(value="Model default")
-        freeze_var = tk.BooleanVar(value=True)
-        from .retraining import MISSING_TRAINING_ROI, TRAINING_PRESETS, preset_label, training_recipe
+        from .retraining import (ENCODER_FREEZE_DEFAULTS, MISSING_TRAINING_ROI, TRAINING_PRESETS,
+                                 preset_label, training_recipe)
+        freeze_vars = {family: tk.BooleanVar(value=default)
+                       for family, default in ENCODER_FREEZE_DEFAULTS.items()}
         preset_var = tk.StringVar(value="Default training")
         preset_card = tk.Frame(card, bg=CARD)
         tk.Label(preset_card, text="Training preset", bg=CARD, fg=FG,
@@ -7692,8 +7694,8 @@ class CellMatchrLauncher:
                 schedule.config(text="Check the epochs, learning rate and batch size in Advanced settings.", fg=YELLOW)
                 return
             overrides = dict(batch_size=batch, learning_rate=target, sampling_focus=sampling_focus_var.get())
-            if family == "microsam":
-                overrides["freeze_encoder"] = freeze_var.get()
+            if family in freeze_vars:
+                overrides["freeze_encoder"] = freeze_vars[family].get()
             elif family == "stardist" and loss_var.get() != "Model default":
                 overrides["loss"] = loss_var.get()
             label = preset_label(family, preset_var.get(), count, overrides)
@@ -7735,7 +7737,7 @@ class CellMatchrLauncher:
 
         schedule = tk.Label(preset_card, bg=CARD, fg=ACCENT, font=FONT_BOLD, wraplength=730, justify="left")
         schedule.pack(anchor="w", pady=(4, 0))
-        for setting in (epochs_var, *advanced_vars.values(), sampling_focus_var, loss_var, freeze_var,
+        for setting in (epochs_var, *advanced_vars.values(), sampling_focus_var, loss_var, *freeze_vars.values(),
                         preprocess_var):
             setting.trace_add("write", show_schedule)
         backend_var.trace_add("write", apply_preset)
@@ -7988,10 +7990,8 @@ class CellMatchrLauncher:
         ttk.Combobox(loss_row, textvariable=loss_var,
                      values=("Model default", "mae", "mse"),
                      state="readonly", width=18).pack(side="left", padx=8)
-        freeze_row = tk.Checkbutton(
-            advanced_card, text="Micro-SAM: keep image encoder frozen (current default)",
-            variable=freeze_var, bg=CARD, fg=FG, selectcolor=BG,
-            activebackground=CARD, font=FONT)
+        freeze_row = tk.Checkbutton(advanced_card, bg=CARD, fg=FG, selectcolor=BG,
+                                    activebackground=CARD, font=FONT)
         tk.Label(advanced_card, text=("Loss selection is available for StarDist distance loss. "
                                       "Cellpose, Micro-SAM and micro-SAM2 use their built-in loss functions."),
                  bg=CARD, fg=MUTED, font=("Segoe UI", 8),
@@ -8002,7 +8002,11 @@ class CellMatchrLauncher:
             manual_entry.configure(state="readonly" if backend_var.get() in ("microsam", "microsam2") else "normal")
             if backend_var.get() == "stardist":
                 loss_row.pack(anchor="w", pady=3)
-            elif backend_var.get() == "microsam":
+            elif backend_var.get() in freeze_vars:
+                family = backend_var.get()
+                default = "on" if ENCODER_FREEZE_DEFAULTS[family] else "off"
+                freeze_row.configure(variable=freeze_vars[family],
+                                     text=f"Keep image encoder frozen ({TRAINING_FAMILIES[family]} default {default})")
                 freeze_row.pack(anchor="w", pady=3)
         backend_var.trace_add("write", show_backend_advanced)
         show_backend_advanced()
@@ -8896,8 +8900,8 @@ class CellMatchrLauncher:
                         base_var.set(os.path.abspath(chosen))
                     if backend == "stardist" and loss_var.get() != "Model default":
                         advanced["loss"] = loss_var.get()
-                    if backend == "microsam" and not freeze_var.get():
-                        advanced["freeze_encoder"] = False
+                    if backend in freeze_vars:
+                        advanced["freeze_encoder"] = freeze_vars[backend].get()
                     advanced["sampling_focus"] = sampling_focus_var.get()
                     advanced = validate_advanced(backend, advanced)
                 project_tile_geometry(self.config)

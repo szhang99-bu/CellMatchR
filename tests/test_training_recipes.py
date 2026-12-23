@@ -16,6 +16,34 @@ from cellmatchr import retraining, stardist_training
 
 
 class TrainingRecipeTests(unittest.TestCase):
+    def test_sam_encoder_settings_are_independent_of_the_epoch_limits(self):
+        from cellmatchr.training_comparison import make_trial
+
+        for family, default in (("microsam", True), ("microsam2", False)):
+            for name in retraining.TRAINING_PRESETS:
+                with self.subTest(family=family, preset=name):
+                    trial = make_trial(family, "", name, "raw_percentile")
+                    self.assertIs(trial["advanced"]["freeze_encoder"], default)
+                    self.assertEqual(trial["preset"], name)
+                    custom = dict(trial["advanced"], freeze_encoder=not default)
+                    self.assertEqual(retraining.preset_label(family, name, trial["epochs"], custom),
+                                     f"Custom · {name}")
+            self.assertEqual(make_trial(family, "", "Default training", "raw_percentile",
+                                        epochs=40)["epochs"], 40)
+        for family, flag in (("microsam2", "no"), ("cellpose", True), ("stardist", False)):
+            with self.subTest(family=family, flag=flag), self.assertRaises(ValueError):
+                retraining.validate_advanced(family, {"freeze_encoder": flag})
+
+    def test_microsam2_cli_can_freeze_encoder_and_override_limit(self):
+        argv = ["train", "--project", "test", "--seg-run", "Segmentation", "--channel", "0",
+                "--backend", "microsam2", "--epochs", "40", "--preprocess", "native",
+                "--freeze-encoder", "yes"]
+        with patch.object(sys, "argv", argv), patch.object(retraining, "train_model") as train:
+            retraining.main()
+        self.assertEqual(train.call_args.args[4], 40)
+        self.assertIs(train.call_args.args[8]["freeze_encoder"], True)
+        self.assertEqual(train.call_args.kwargs["preset"], "Custom · Default training")
+
     def test_every_backend_and_preset(self):
         # Each row specifies Micro-SAM, Cellpose, StarDist and Micro-SAM2 epochs,
         # the transfer learning rate and the sampling policy.

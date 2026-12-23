@@ -33,6 +33,7 @@ from .training_history import epoch_counts
 from .validation_state import get_change_state, get_validation_tsv_path, repair_id_history
 
 BACKENDS = ("microsam", "cellpose", "stardist", "microsam2")
+ENCODER_FREEZE_DEFAULTS = {"microsam": True, "microsam2": False}
 DEFAULT_PATCH_TARGET_INCORRECT = 8
 PREPROCESS_MODES = ("local_bg_subtract", "local_bg_subtract_mild",
                     "raw_percentile", "tile_clahe_mild", "tile_clahe",
@@ -100,7 +101,9 @@ def preset_label(backend: str, preset: str, epochs: int, advanced: dict) -> str:
     """Identify manual training overrides without mislabelling a run as a stock preset."""
     recipe = training_recipe(backend, preset)
     defaults = {"batch_size": 1, "learning_rate": recipe["learning_rate"],
-                "sampling_focus": recipe["sampling_focus"], "freeze_encoder": True, "loss": None}
+                "sampling_focus": recipe["sampling_focus"], "loss": None}
+    if backend in ENCODER_FREEZE_DEFAULTS:
+        defaults["freeze_encoder"] = ENCODER_FREEZE_DEFAULTS[backend]
     if epochs != recipe["epochs"] or any(advanced.get(k, v) != v for k, v in defaults.items()):
         return f"Custom · {preset}"
     return preset
@@ -255,9 +258,11 @@ def validate_advanced(backend: str, advanced: dict | None) -> dict:
     if "loss" in settings:
         if backend != "stardist" or settings["loss"] not in ("mae", "mse"):
             raise ValueError("Only StarDist supports choosing MAE or MSE distance loss")
+    if backend in ENCODER_FREEZE_DEFAULTS:
+        settings.setdefault("freeze_encoder", ENCODER_FREEZE_DEFAULTS[backend])
     if "freeze_encoder" in settings:
-        if backend != "microsam" or not isinstance(settings["freeze_encoder"], bool):
-            raise ValueError("Freeze image encoder is only available for Micro-SAM")
+        if backend not in ENCODER_FREEZE_DEFAULTS or not isinstance(settings["freeze_encoder"], bool):
+            raise ValueError("Freeze image encoder requires a yes or no choice for Micro-SAM or Micro-SAM2")
     if "sampling_focus" in settings and settings["sampling_focus"] not in (
             "none", "missed_cells", "rejected_cells"):
         raise ValueError("Sampling focus must be none, missed cells, or rejected cells")
@@ -1041,7 +1046,7 @@ def _train_microsam(train_pairs, val_pairs, output: Path, epochs: int,
         val_loader=loader(val_pairs, False),
         n_epochs=epochs, early_stopping=10, n_sub_iteration=2, n_objects_per_batch=4,
         checkpoint_path=checkpoint, with_segmentation_decoder=True,
-        freeze=["image_encoder"] if settings.get("freeze_encoder", True) else [],
+        freeze=["image_encoder"] if settings.get("freeze_encoder", ENCODER_FREEZE_DEFAULTS["microsam"]) else [],
         lr=settings.get("learning_rate", 1e-5), save_root=str(output),
         verify_n_labels_in_loader=4,
     )
@@ -1345,7 +1350,8 @@ def main() -> None:
     parser.add_argument("--patch-size", type=int, help="Deprecated. Training uses the project's segmentation tiles.")
     parser.add_argument("--validation-percent", type=int)
     parser.add_argument("--loss", choices=("mae", "mse"))
-    parser.add_argument("--freeze-encoder", choices=("yes", "no"))
+    parser.add_argument("--freeze-encoder", choices=("yes", "no"),
+                        help="Keep the image encoder fixed. Defaults to yes for Micro-SAM and no for Micro-SAM2.")
     parser.add_argument("--sampling-focus", choices=("none", "missed_cells", "rejected_cells"))
     parser.add_argument("--sources-json", help="JSON list of project/run/channel sources")
     parser.add_argument("--exclude-key", action="append", default=[])

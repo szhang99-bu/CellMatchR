@@ -1439,7 +1439,9 @@ isolated environment and install missing packages there. If setup fails,
 retry after resolving the reported problem. Training never switches to the
 main CellMatchR environment.
 
-The automatic trainer updates the image encoder and the automatic decoder.
+By default the automatic trainer updates the image encoder and the automatic
+decoder. In **Advanced settings**, check **Keep image encoder frozen** to
+train just the automatic decoder.
 One epoch presents each eligible project tile once plus any repeats requested
 by the preset. Validation uses the same reserved tiles every epoch. The
 export includes the weights needed for another round or for prediction.
@@ -1464,7 +1466,8 @@ both the new weights and the change in the field seen by the model.
    selected weights. Two inputs and three limits give six separate runs.
 3. Click **Add to queue**. Change the weights or family and add more combinations.
    Identical settings enter the queue once. The queue uses the settings it shows,
-   batch size 1, a frozen Micro-SAM image encoder and the starting StarDist loss.
+   batch size 1 and the starting StarDist loss. Comparisons freeze the
+   Micro-SAM encoder and train the Micro-SAM2 encoder.
    Single-run advanced overrides do not carry over.
 4. Keep **Save only the best model and keep every report** checked to retain only
    the highest-scoring new weights. Clear it to save every successfully trained
@@ -1679,7 +1682,7 @@ cells. You can also re-enable the limit to use the completed ROI labels.
 | **Training sample focus** | `none` samples tiles without extra weighting. `missed_cells` gives extra weight to tiles containing manually added target cells. `rejected_cells` gives extra weight to tiles containing ARTIFACT or located erasures. This setting applies to training tiles. |
 | **Other starting model** / **Browse** | Select a compatible checkpoint outside the dropdown: a **file** for Cellpose, Micro-SAM or Micro-SAM2, a **model folder** for StarDist. This becomes the starting weight source, not the output location. The dropdown is easier for built-in and previously saved models. |
 | **StarDist distance loss** | **Model default** keeps the selected model's distance loss. `mae` and `mse` are alternate losses for predicted object distances. This control appears only for StarDist; Cellpose, Micro-SAM and Micro-SAM2 use their built-in training losses. |
-| **Micro-SAM: keep image encoder frozen** | On by default. It trains the remaining trainable parts while keeping the image encoder weights fixed. Turning it off also updates the encoder, which can use more memory and may need more varied examples. This control appears only for Micro-SAM. |
+| **Keep image encoder frozen** | On by default for Micro-SAM and off for Micro-SAM2. Check it to keep the image encoder weights fixed. Uncheck it to update the encoder too, which can use more memory and may need more varied examples. The page remembers each family's choice separately while you switch models. |
 | **Model Manager** | Opens the saved-model list and its training history; see [Manage saved models](#manage-saved-models). |
 
 | Preprocessing mode | What it does | Typical reason to choose it |

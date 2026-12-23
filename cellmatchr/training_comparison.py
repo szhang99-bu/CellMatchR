@@ -40,8 +40,6 @@ def make_trial(backend, base_model, preset, preprocess, *, epochs=None, base_lab
     settings = {"sampling_focus": recipe["sampling_focus"], "batch_size": 1}
     if recipe["learning_rate"] is not None:
         settings["learning_rate"] = recipe["learning_rate"]
-    if backend == "microsam":
-        settings["freeze_encoder"] = True
     return dict(backend=backend, base_model=base_model, base=base_label or Path(base_model).name,
                 preset=preset_label(backend, preset, epochs, settings), preprocess=preprocess, epochs=epochs,
                 advanced=validate_advanced(backend, settings))

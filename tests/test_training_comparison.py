@@ -131,7 +131,7 @@ class TrainingComparisonTests(unittest.TestCase):
         ]
         rows = self.run_trials(3, 4)
         self.assertEqual([r["args"]["base_model"] for r in self.requests], ["hvit_b_cells", str(saved)])
-        self.assertTrue(all("freeze_encoder" not in r["args"]["advanced"] for r in self.requests))
+        self.assertTrue(all(r["args"]["advanced"]["freeze_encoder"] is False for r in self.requests))
         self.assertEqual(Path(rows[1]["model_path"]).name, "model.pt")
         self.assertEqual(saved.read_bytes(), b"starting model")
         summary = Path(rows[1]["report_path"]).with_suffix(".html").read_text(encoding="utf-8")

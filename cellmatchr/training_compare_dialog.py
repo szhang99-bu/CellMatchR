@@ -31,8 +31,8 @@ def _suggestion(backend, brightfield, choices):
         inputs = f"{first} with “{choices[alternative]}”"
     else:
         inputs = {
-            "microsam": "background subtraction with percentile scaling",
-            "cellpose": "original values with percentile scaling",
+            "microsam": "mild background subtraction with percentile scaling",
+            "cellpose": "original values with mild background subtraction",
             "stardist": "percentile scaling with mild background subtraction",
         }[backend]
     if backend == "microsam":

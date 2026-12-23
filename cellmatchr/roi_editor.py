@@ -33,6 +33,7 @@ import os
 import shutil
 import sys
 import tempfile
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -392,6 +393,8 @@ class RoiEditorApp:
         self._erase_lyr = None
         self._base_display_mask = None
         self._erase_ids = set()
+        self._undo_steps = deque()
+        self._redo_steps = deque()
 
         # Qt widgets (set in _build_dock)
         self._prog_lbl   = None
@@ -441,6 +444,11 @@ class RoiEditorApp:
         viewer = self.viewer
         canvas = viewer.window._qt_viewer.canvas.native
         cycle_colour = self._cycle_brush_colour
+        editor = self
+        # Qt normally maps Command to Control on macOS. Accept the physical
+        # Control key there too. Leave unrelated modifiers to the viewer.
+        controls = (Qt.ControlModifier, Qt.MetaModifier) if sys.platform == "darwin" else (Qt.ControlModifier,)
+        shifted = tuple(mod | Qt.ShiftModifier for mod in controls)
 
         class CanvasPanFilter(QObject):
             # Consume the whole gesture before napari's brush or camera receives
@@ -449,6 +457,18 @@ class RoiEditorApp:
 
             def eventFilter(self, watched, event):
                 kind = event.type()
+                if kind in (QEvent.ShortcutOverride, QEvent.KeyPress):
+                    key, mods = event.key(), event.modifiers()
+                    undo = key == Qt.Key_Z and mods in controls
+                    redo = (key == Qt.Key_Z and mods in shifted) or (key == Qt.Key_Y and mods in controls)
+                    if undo or redo:
+                        event.accept()
+                        if kind == QEvent.KeyPress and not event.isAutoRepeat():
+                            if redo:
+                                editor._redo_edit()
+                            else:
+                                editor._undo_edit()
+                        return True
                 # Qt normally consumes Tab for focus traversal before napari
                 # sees it. Intercept only plain Tab on the drawing canvas.
                 if (kind in (QEvent.ShortcutOverride, QEvent.KeyPress)
@@ -529,8 +549,8 @@ class RoiEditorApp:
             ("P", "Paint mode"),
             ("[  /  ]", "Smaller / larger brush"),
             ("H", "Show or hide predictions"),
-            (f"{mod}+Z", "Undo last stroke"),
-            (f"{mod}+Shift+Z", "Redo removal"),
+            (f"{mod}+Z", "Undo add / remove"),
+            (f"{mod}+Shift+Z", "Redo add / remove"),
             ("Right-drag\nShift + drag", "Pan the image"),
         ])
         if sys.platform == "darwin":
@@ -869,17 +889,20 @@ class RoiEditorApp:
                 layer.mode = "paint"
             self._add_lyr.color = {lv: name for lv, name, _, _ in BRUSH_COLOURS}
             self._erase_lyr.color = {1:"red"}
+            self._erase_lyr.paintable = self._removable_pixels
             self._erase_lyr.on_edit = self._update_erasure_preview
             self._erase_lyr.events.history_replayed.connect(lambda event: self._update_erasure_preview())
-            self._erase_lyr.bind_key("Control-Z", self._undo_eraser, overwrite=True)
-            self._erase_lyr.bind_key("Control-Y", self._redo_eraser, overwrite=True)
-            self._erase_lyr.bind_key("Control-Shift-Z", self._redo_eraser, overwrite=True)
-            self._add_lyr.bind_key("Control-Z", self._undo_addition, overwrite=True)
+            # Keep only the order of the two native histories, never mask copies.
+            self._undo_steps = deque(maxlen=self._add_lyr._undo_history.maxlen)
+            for layer in (self._add_lyr, self._erase_lyr):
+                layer.events.paint.connect(self._record_edit)
+                layer.bind_key("Control-Z", self._undo_edit, overwrite=True)
+                layer.bind_key("Control-Y", self._redo_edit, overwrite=True)
+                layer.bind_key("Control-Shift-Z", self._redo_edit, overwrite=True)
             self.viewer.layers.selection.events.changed.connect(self._sync_tool_buttons)
         else:
             self._mask_lyr.data = msk_d
-            for layer in (self._add_lyr, self._erase_lyr):
-                layer.reset_canvas((h,w))
+            self._reset_brushes((h, w))
         self._mask_lyr.scale = (self._scale,) * 2
         self._add_lyr.existing_labels = msk
         self._set_brush_colour(BRUSH_COLOURS[0][0])
@@ -1013,14 +1036,38 @@ class RoiEditorApp:
         self._mask_lyr.data = preview
         self._set_status(f"{len(ids)} saved object(s) marked for removal.")
 
-    def _undo_eraser(self, layer=None):
-        self._erase_lyr.undo()
+    def _removable_pixels(self, indices):
+        # A background hit or another pass over a removed cell must not
+        # consume an Undo step or keep that ID deleted after its stroke is undone.
+        targets = self._active_mask[indices]
+        valid = targets != 0
+        if self._erase_ids:
+            valid &= ~np.isin(targets, list(self._erase_ids))
+        return valid
 
-    def _redo_eraser(self, layer=None):
-        self._erase_lyr.redo()
+    def _record_edit(self, event):
+        self._undo_steps.append(event.source)
+        self._redo_steps.clear()
+        other = self._add_lyr if event.source is self._erase_lyr else self._erase_lyr
+        other._redo_history.clear()
 
-    def _undo_addition(self, layer=None) -> None:
-        self._add_lyr.undo()
+    def _undo_edit(self, layer=None):
+        if self._undo_steps:
+            brush = self._undo_steps.pop()
+            brush.undo()
+            self._redo_steps.append(brush)
+
+    def _redo_edit(self, layer=None):
+        if self._redo_steps:
+            brush = self._redo_steps.pop()
+            brush.redo()
+            self._undo_steps.append(brush)
+
+    def _reset_brushes(self, shape):
+        self._undo_steps.clear()
+        self._redo_steps.clear()
+        for layer in (self._add_lyr, self._erase_lyr):
+            layer.reset_canvas(shape)
 
     def _save_and_next(self) -> None:
         saved = self._save_current()
@@ -1226,8 +1273,7 @@ class RoiEditorApp:
         self._erase_ids = set()
         self._base_display_mask = _downsample(mask, self._scale).copy()
         self._mask_lyr.data = self._base_display_mask
-        for layer in (self._add_lyr, self._erase_lyr):
-            layer.reset_canvas(mask.shape)
+        self._reset_brushes(mask.shape)
 
     def _test_save(self, s: dict, existing: np.ndarray,
                    new_mask: np.ndarray, new_ids: set[int], n_added: int,

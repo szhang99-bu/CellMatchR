@@ -90,7 +90,9 @@ class WholeObjectEraserTests(unittest.TestCase):
             app._erase_lyr.native[2, 2] = 0
             app._update_erasure_preview()
         app._erase_lyr.undo.side_effect = undo
-        app._undo_eraser()
+        app._undo_steps = [app._erase_lyr]
+        app._redo_steps = []
+        app._undo_edit()
         np.testing.assert_array_equal(app._mask_lyr.data, original)
 
 
@@ -347,8 +349,7 @@ class ReviewedTrainingDataTests(unittest.TestCase):
         sample = self.sample("edited")
         mask_path = sample / "edited_predict_original_ch1_method.tif"
         original_bytes = mask_path.read_bytes()
-        app = object.__new__(RoiEditorApp)
-        app.channel = 1
+        app = RoiEditorApp(str(self.run), 1)
         app._scale = 1
         app._orig_h = app._orig_w = 8
         app.idx = 0
@@ -454,7 +455,7 @@ class ReviewedTrainingDataTests(unittest.TestCase):
         app._erase_lyr.brush_size = 1
         app._erase_lyr.paint((5, 5), 1)
         self.assertFalse(np.any(app._mask_lyr.data == 2))
-        app._undo_eraser()
+        app._undo_edit()
         self.assertTrue(np.any(app._mask_lyr.data == 2))
 
     def test_erasing_rejected_cell_preserves_completed_legacy_review(self):
@@ -465,8 +466,7 @@ class ReviewedTrainingDataTests(unittest.TestCase):
         stroke[5, 5] = 1
         edited, removed = _remove_touched_objects(original, original, stroke)
         self.assertEqual(removed, {2})
-        app = object.__new__(RoiEditorApp)
-        app.channel = 1
+        app = RoiEditorApp(str(self.run), 1)
         app._scale = 1
         app._mask_lyr = Mock()
         app._add_lyr = Mock()

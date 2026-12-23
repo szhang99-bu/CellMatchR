@@ -135,6 +135,7 @@ class NativeBrushLabels(NativeGridLabels):
         self.removed_ids = set()
         self._covered_edits = {}
         self.on_edit = None
+        self.paintable = None
         self._blocked_outline = None
         self._outline_label = None
         self._thin_path = None
@@ -267,6 +268,8 @@ class NativeBrushLabels(NativeGridLabels):
     def data_setitem(self, indices, value, refresh=True):
         before = self.native[indices]
         changed = before != value
+        if self.paintable is not None and np.any(value):
+            changed &= self.paintable(indices)
         if self.existing_labels is not None and np.any(value):
             blocked = (np.asarray(value) != 0) & (self._occupied(indices) | (before != 0))
             if self._blocked_outline is not None and np.any(blocked & changed):

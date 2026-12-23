@@ -772,8 +772,8 @@ overview. Brush edits are always saved on the original image's pixel grid.
 | Switch brush colour | With the image in focus, press **Tab** to cycle yellow → cyan → magenta → yellow. This selects the Add brush. Use different colours for touching cells to keep them separate. |
 | Check coverage | Enable **Show dotted grid**. Set **X · Columns** and **Y · Rows** independently from 2 to 100. Both start at 5. For a wide image, try 8 columns and 3 rows. The grid follows the image as you pan or zoom and never appears in saved masks. |
 | Hide or show predicted ROIs | Press **H** to toggle the **Existing ROIs** layer. Your current brush marks stay visible. |
-| Undo a stroke | Press **Cmd+Z** on Mac or **Ctrl+Z** on Windows and Linux before saving. |
-| Redo a removal | Press **Cmd+Shift+Z** on Mac or **Ctrl+Shift+Z** on Windows and Linux. |
+| Undo an addition or removal | With the image in focus, press **Cmd+Z** on Mac or **Ctrl+Z** before saving. This reverses the last edit even after switching tools. If one stroke removed several objects, one undo restores them together. |
+| Redo an edit | Press **Cmd+Shift+Z** on Mac or **Ctrl+Shift+Z** on Windows and Linux. A new edit clears redo. Saving or changing images clears the edit history. |
 | Paint or navigate | Right-drag, or hold **Shift** and left-drag, to pan. Your next plain left-drag uses the same tool. Press **P** for paint mode and use `[` and `]` to change brush size. |
 | Save changes | Click **Save & Next** to move forward, **Skip** to leave the current image untouched, or **Previous** to go back. **Finish** becomes available on the last image. |
 
@@ -1480,8 +1480,8 @@ check on your own images.
 
 | Family | Brightfield | Fluorescence and confocal | Then compare epoch limits |
 |---|---|---|---|
-| Micro-SAM | Project setting and percentile scaling at 5 epochs | Background subtraction and percentile scaling at 5 epochs | 5, 20 and 100 |
-| Cellpose-SAM | Project setting and original RGB at 40 epochs | Original values and percentile scaling at 40 epochs | 30, 40 and 100 |
+| Micro-SAM | Project setting and percentile scaling at 5 epochs | Mild background subtraction and percentile scaling at 5 epochs | 5, 20 and 100 |
+| Cellpose-SAM | Project setting and original RGB at 40 epochs | Original values and mild background subtraction at 40 epochs | 30, 40 and 100 |
 | StarDist | Project setting and percentile scaling at 1 epoch | Percentile scaling and mild background subtraction at 1 epoch | 1, 2 and 5 if the outlines and recall look plausible |
 
 Cellpose-SAM ramps up the learning rate over the first 10 epochs. The
@@ -1601,7 +1601,9 @@ choice and segmentation thresholds stay unchanged.
 
 ### Advanced settings and devices
 
-Open **Show advanced settings** only when you need to adjust the recipe.
+Open **Show advanced settings & training comparisons** to adjust a single
+training recipe. Use **Compare training runs…** next to **Start Retraining**
+to queue multiple settings and compare their F1 scores on the same validation data.
 These values affect training, not the masks you have already reviewed.
 
 **Project training tiles** shows the active project's Step 3 tile height, width,

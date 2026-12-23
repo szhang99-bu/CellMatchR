@@ -76,6 +76,8 @@ class EpochComparisonTests(unittest.TestCase):
                 mode = "brightfield_invert" if brightfield else "raw_percentile"
                 choices = training_input_choices(mode, backend, brightfield)
                 self.assertIn(limits, _suggestion(backend, brightfield, choices))
+                if not brightfield:
+                    self.assertIn("mild background subtraction", _suggestion(backend, brightfield, choices))
 
 
 if __name__ == "__main__":

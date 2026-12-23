@@ -1,6 +1,7 @@
 """Regressions for the same physical stroke across display sizes and history."""
 
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,89 @@ from cellmatchr.roi_editor import RoiEditorApp, _display_scale, _grid_segments, 
 
 
 class NativeBrushTests(unittest.TestCase):
+    def edit_session(self):
+        from qtpy.QtCore import QObject
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name) / "Segmentation"
+        folder = root / "image"
+        folder.mkdir(parents=True)
+        mask = np.zeros((113, 121), np.uint32)
+        mask[15:30, 15:30] = 1
+        mask[15:30, 50:65] = 2
+        tifffile.imwrite(folder / "image_split_ch0.tif", mask.astype(np.uint16))
+        tifffile.imwrite(folder / "image_predict_original_ch0_method.tif", mask)
+        editor = RoiEditorApp(str(root), 0)
+        editor.viewer = Mock()
+        editor.viewer.add_image.return_value.rgb = False
+        editor.viewer.window._qt_viewer.canvas.native = QObject()
+        editor.viewer.add_labels.return_value.data = mask
+        editor._load_sample(0)
+        editor._setup_canvas_pan()
+        editor._select_eraser()
+        return editor
+
+    def test_undo_and_redo_follow_real_strokes_across_tools(self):
+        from qtpy.QtCore import Qt, QEvent
+        from qtpy.QtGui import QKeyEvent
+
+        editor = self.edit_session()
+        canvas = editor.viewer.window._qt_viewer.canvas.native
+
+        def send(modifiers, key=Qt.Key_Z, kind=QEvent.KeyPress):
+            event = QKeyEvent(kind, key, modifiers)
+            return editor._canvas_pan_filter.eventFilter(canvas, event)
+
+        self.stroke(editor._erase_lyr, [(20, 20)])
+        self.stroke(editor._erase_lyr, [(25, 25)])
+        self.stroke(editor._erase_lyr, [(70, 70)])
+        self.assertEqual(editor._erase_ids, {1})
+        self.assertEqual(len(editor._undo_steps), 1)
+        editor._select_add_brush()
+        self.assertFalse(send(Qt.AltModifier))
+        self.assertTrue(send(Qt.ControlModifier, kind=QEvent.ShortcutOverride))
+        self.assertEqual(editor._erase_ids, {1})
+        self.assertTrue(send(Qt.ControlModifier))
+        self.assertEqual(editor._erase_ids, set())
+        np.testing.assert_array_equal(editor._mask_lyr.data, editor._active_mask)
+        self.assertTrue(send(Qt.ControlModifier | Qt.ShiftModifier))
+        self.assertEqual(editor._erase_ids, {1})
+        self.stroke(editor._add_lyr, [(21, 21)])
+        editor._select_eraser()
+        self.assertTrue(send(Qt.ControlModifier))
+        self.assertFalse(editor._add_lyr.native.any())
+        self.assertEqual(editor._erase_ids, {1})
+        self.assertTrue(send(Qt.MetaModifier if sys.platform == "darwin" else Qt.ControlModifier))
+        self.assertEqual(editor._erase_ids, set())
+        self.assertTrue(send(Qt.ControlModifier, Qt.Key_Y))
+        self.assertTrue(send(Qt.ControlModifier, Qt.Key_Y))
+        self.assertTrue(editor._add_lyr.native[21, 21])
+        self.assertTrue(send(Qt.ControlModifier))
+        self.stroke(editor._erase_lyr, [(21, 55)])
+        editor._redo_edit()
+        self.assertFalse(editor._add_lyr.native.any())
+        self.assertEqual(editor._erase_ids, {1, 2})
+
+    def test_removal_undo_is_per_drag_and_cannot_escape_save_or_image_change(self):
+        editor = self.edit_session()
+        self.stroke(editor._erase_lyr, [(20, 20), (20, 55)])
+        self.assertEqual(editor._erase_ids, {1, 2})
+        editor._undo_edit()
+        self.assertFalse(editor._erase_ids)
+        self.assertTrue(editor._save_current())
+        folder = Path(editor.samples[0]["mask"]).parent
+        self.assertFalse((folder / "_manual_deletions_ch0.tsv").exists())
+        editor._load_sample(0)
+        editor._redo_edit()
+        self.assertFalse(editor._erase_ids)
+        self.stroke(editor._erase_lyr, [(20, 20)])
+        self.assertTrue(editor._save_current())
+        self.assertFalse(editor._undo_steps)
+        editor._undo_edit()
+        self.assertEqual(set(np.unique(editor._mask_lyr.data)), {0, 2})
+        self.assertEqual(len((folder / "_manual_deletions_ch0.tsv").read_text().splitlines()), 2)
+
     def test_plain_tab_cycles_the_bulk_palette_on_the_canvas(self):
         from qtpy.QtCore import QEvent, QObject, Qt
         from qtpy.QtGui import QKeyEvent

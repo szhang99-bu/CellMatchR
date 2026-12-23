@@ -7528,6 +7528,10 @@ class CellMatchrLauncher:
                   font=FONT, relief="flat", padx=8).pack(side="right")
 
         advanced_card = tk.Frame(card, bg=CARD)
+        tk.Label(advanced_card, text="Use Compare training runs… below to queue multiple models or settings "
+                 "and compare their F1 scores on the same validation data.",
+                 bg=CARD, fg=SECONDARY_FG, font=FONT, wraplength=540, justify="left").pack(
+                     anchor="w", pady=(2, 6))
         advanced_grid = tk.Frame(advanced_card, bg=CARD)
         advanced_grid.pack(fill="x")
         advanced_grid.grid_columnconfigure(1, weight=1)
@@ -7940,14 +7944,16 @@ class CellMatchrLauncher:
                 freeze_row.pack(anchor="w", pady=3)
         backend_var.trace_add("write", show_backend_advanced)
         show_backend_advanced()
+        advanced_title = "advanced settings & training comparisons"
+
         def toggle_advanced():
             if advanced_card.winfo_manager():
                 advanced_card.pack_forget()
-                advanced_button.config(text="Show advanced settings ▸")
+                advanced_button.config(text=f"Show {advanced_title} ▸")
             else:
                 advanced_card.pack(fill="x", pady=(4, 10), after=advanced_button)
-                advanced_button.config(text="Hide advanced settings ▾")
-        advanced_button = tk.Button(card, text="Show advanced settings ▸",
+                advanced_button.config(text=f"Hide {advanced_title} ▾")
+        advanced_button = tk.Button(card, text=f"Show {advanced_title} ▸",
                                     command=toggle_advanced, bg=ACTIVE, fg=button_fg,
                                     font=FONT, relief="flat", padx=10, pady=5)
         advanced_button.pack(anchor="w", pady=(7, 0))

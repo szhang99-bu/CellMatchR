@@ -13,6 +13,39 @@ from .training_report import METRICS, epoch_settings
 from .training_summary import _CSS, _EPOCH_NOTE, _change, _pairs, _table, _text, _value
 
 
+_REGIONS = {"roi": "Drawn ROI", "whole": "Whole field", "mixed": "Mixed review regions"}
+
+
+def _epoch_comparison(ordered):
+    """Compare requested limits only within runs with the same effective recipe."""
+    groups = {}
+    for row in ordered:
+        if row.get("rank") is None:
+            continue
+        key = (row["backend"], row.get("base_model", row["base"]), row["preprocess"],
+               json.dumps(row.get("advanced") or {}, sort_keys=True))
+        groups.setdefault(key, []).append(row)
+    results = []
+    for group in groups.values():
+        if len({r["epochs"] for r in group}) < 2:
+            continue
+        best = group[0]
+        peak = best["comparison"]["after"]["f1"]
+        near = min((r for r in group if peak - r["comparison"]["after"]["f1"] <= .005 + 1e-12),
+                   key=lambda r: r["epochs"])
+        results.append((", ".join(str(r["number"]) for r in sorted(group, key=lambda r: r["epochs"])),
+                        best["number"], best["epochs"], _value(peak, True),
+                        near["epochs"], _value(near["comparison"]["after"]["f1"], True)))
+    if not results:
+        return ""
+    return ("<h2>Comparing epoch limits</h2><p>Each row holds the starting weights, input and "
+            "other training settings fixed. The shortest qualifying limit is the smallest tested "
+            "limit within 0.5 percentage points of the best retrained F1. This practical tolerance "
+            "does not establish statistical significance. Early stopping can select an earlier epoch.</p>" +
+            _table(("Run numbers by limit", "Best run", "Best limit", "Best F1",
+                    "Shortest qualifying limit", "F1 at that limit"), results))
+
+
 def _report_link(folder, path):
     """Only link to local HTML reports within the same Training_Reports tree."""
     if not path:
@@ -55,6 +88,13 @@ def _csv_row(row, mode, link):
     result["Report"] = link
     result["Error"] = row.get("error")
     result.update(epochs)
+    result["Primary scoring region"] = row.get("score_scope")
+    for key, label in (("roi_comparison", "ROI"), ("whole_comparison", "Whole field")):
+        for stage in ("before", "after"):
+            result[f"{label} F1 {stage}"] = (row.get(key) or {}).get(stage, {}).get("f1")
+    result["Scoring warnings"] = " | ".join(row.get("scoring_warnings") or [])
+    result["Training tiles"] = row.get("training_tiles")
+    result["Repeated training tiles"] = row.get("repeated_training_tiles")
     return result
 
 
@@ -76,6 +116,11 @@ def _run_details(row, link):
         parts.append(f'<a href="{_text(link)}">Open individual report</a>')
     if row.get("error"):
         parts.append(f'<p class="notice">{_text(row["error"])}</p>')
+    for warning in row.get("scoring_warnings") or []:
+        parts.append(f'<p class="notice">{_text(warning)}</p>')
+    if row.get("training_tiles") is not None:
+        settings["Training tiles"] = row["training_tiles"]
+        settings["Repeated training tiles"] = row.get("repeated_training_tiles")
     parts.append(_pairs(settings))
     return "".join(parts)
 
@@ -84,7 +129,7 @@ def write_ranking(folder: Path, rows: list[dict], *, keep_all: bool, validation_
     """Keep the scheduler's ranking, including failed and unscored runs in queue order."""
     folder.mkdir(parents=True, exist_ok=True)
     ordered = sorted(rows, key=lambda r: (r.get("rank") is None, r.get("rank")))
-    scores, details, records = [], [], []
+    scores, details, records, regions = [], [], [], []
     for row in ordered:
         comparison = row.get("comparison") or {}
         before, after = comparison.get("before", {}), comparison.get("after", {})
@@ -97,6 +142,11 @@ def write_ranking(folder: Path, rows: list[dict], *, keep_all: bool, validation_
         link = _report_link(folder, row.get("report_path"))
         details.append(_run_details(row, link))
         records.append(_csv_row(row, validation_mode, link))
+        if row.get("score_scope"):
+            regions.append((row["name"], _REGIONS.get(row["score_scope"]),
+                            *(_value((row.get(key) or {}).get(stage, {}).get("f1"), True)
+                              for key in ("roi_comparison", "whole_comparison")
+                              for stage in ("before", "after"))))
 
     retention = ("You chose to keep all trained models." if keep_all else
                  "You chose to keep only the highest-ranked model.")
@@ -116,13 +166,25 @@ def write_ranking(folder: Path, rows: list[dict], *, keep_all: bool, validation_
 </style></head><body><main><header><strong>CellMatchR · Retraining</strong>
 <nav><a href="#details">Run settings and reports</a></nav></header>
 <section><h1>Retraining comparison</h1>"""]
-    if any(row.get("rank") is not None for row in ordered):
-        parts.append("<p>Runs are ranked by F1 after training. Compare each run with its own "
-                     "starting model to see whether retraining helped.</p>")
+    ranked = [r for r in ordered if r.get("rank") is not None]
+    if ranked:
+        region = _REGIONS.get(ranked[0].get("score_scope"), "Validation")
+        parts.append(f"<p><strong>{region}</strong> · Runs are ranked by F1 after training. "
+                     "Compare each run with its own starting model to see whether retraining helped.</p>")
+        base = max(ranked, key=lambda r: r["comparison"]["before"]["f1"])
+        baseline = base["comparison"]["before"]["f1"]
+        if baseline >= ranked[0]["comparison"]["after"]["f1"]:
+            parts.append(f'<p class="notice">No retrained model beat the best starting F1 '
+                         f'of {baseline:.2%} (run {base["number"]}, {_text(base["base"])}). '
+                         'Consider using those starting weights.</p>')
     else:
         parts.append('<p class="notice">No runs could be ranked. Check the run details below.</p>')
     if scores:
         parts.append(_table(columns, scores, "ranking"))
+    if regions and any(r.get("roi_comparison") and r.get("whole_comparison") for r in ordered):
+        parts.append("<h2>F1 by region</h2>" + _table(
+            ("Model", "Ranked on", "ROI before", "ROI after", "Whole field before", "Whole field after"), regions))
+    parts.append(_epoch_comparison(ordered))
     parts.append(f"""<p class="caption">F1 change is in percentage points (pp). The remaining metrics show
 results after training. A dash means a value is unavailable or undefined.</p>
 <p>{retention} <strong>Saved</strong> identifies weights retained in the model library.

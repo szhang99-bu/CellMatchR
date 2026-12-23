@@ -135,14 +135,25 @@ def _additions(record):
             f'<strong>{_value(added["before"])}</strong> before · <strong>{_value(added["after"])}</strong> after</p>')
 
 
+def _other_scores(label, comparison):
+    before, after = comparison["before"], comparison["after"]
+    return (f'<details><summary>{_text(label)} · F1 {_value(before["f1"], True)} → '
+            f'{_value(after["f1"], True)}</summary>'
+            f'<p>{_value(before["reference_count"])} reference cells</p>'
+            + _additions(comparison) + _scores(comparison) + '</details>')
+
+
 def _overview(report):
     entries = report["validation"]
     if not entries:
         return "<p>No validation images were scored.</p>"
     comparison = report.get("comparison") or compare_scores(entries)
     before, after = comparison["before"], comparison["after"]
+    region = report.get("score_scope")
+    scope_label = {"roi": " · Inside drawn ROIs", "whole": " · Whole validation fields",
+                   "mixed": " · Mixed scoring regions"}.get(region, "")
     counts = [
-        ("F1 before → after", f'{_value(before["f1"], True)} → {_value(after["f1"], True)}'),
+        (f"F1 before → after{scope_label}", f'{_value(before["f1"], True)} → {_value(after["f1"], True)}'),
         ("Reference cells", _value(before["reference_count"])),
         ("Validated cells", _value(comparison.get("validated_cell_count"))),
         ("Artifacts", _value(comparison.get("artifact_count"))),
@@ -156,6 +167,11 @@ def _overview(report):
     filters = ("See Run details for the filters used." if report.get("evaluation_settings") else
                "CellMatchR scored both models without the Step 3 object filters.")
     parts.append(f'<p>Drawn ROI applied to {roi_count} of {len(entries)} validation fields. {filters}</p>')
+    if roi_count and region:
+        parts.append('<p class="caption">ROI scores use only the parts of predictions and reference '
+                     'cells inside the drawn boundary.</p>')
+    for warning in report.get("scoring_warnings", []):
+        parts.append(f'<p class="notice">{_text(warning)}</p>')
     scope = _scope(report)
     if scope:
         parts.append(f'<p class="notice">{_text(scope)}</p>')
@@ -165,6 +181,9 @@ def _overview(report):
     parts.append(_scores(comparison, explain=True))
     parts.append('<p class="caption">Changes show percentage points (pp) or object counts. '
                  'A dash means the value is unavailable or undefined.</p>')
+    if region == "roi" and report.get("whole_comparison"):
+        parts.append(_other_scores("Whole validation fields including pixels outside the ROI",
+                                   report["whole_comparison"]))
     parts.append(f'<p>CellMatchR matched predictions and reference cells one to one within each image '
                  f'at an intersection over union (IoU) of at least {_value(before["iou_threshold"], True)}. '
                  'It pooled the counts across images before calculating scores.</p>')
@@ -279,9 +298,15 @@ def _images(folder, entries):
             parts.append(_preview(folder, f"image_{i}_{suffix}.png", label))
         parts.append('</div>')
         parts.append(_scores(compare_scores([entry])))
-        if entry.get("whole"):
-            parts.append('<details><summary>Whole image including pixels outside the ROI</summary>'
-                         + _scores(compare_scores([entry["whole"]])) + '</details>')
+        if entry.get("roi_applied") or entry.get("whole"):
+            extra = entry.get("whole_scores") or entry.get("whole")
+            label = "Whole patch" if entry.get("crop") else "Whole image"
+            label += " including pixels outside the ROI"
+        else:
+            extra = entry.get("roi_scores")
+            label = "Inside the drawn ROI"
+        if extra:
+            parts.append(_other_scores(label, compare_scores([extra])))
         if entry.get("project"):
             parts.append(f'<p class="caption">Project · {_text(entry["project"])}</p>')
         parts.append("</details>")
@@ -302,11 +327,15 @@ def _settings(report):
         settings["Completed"] = report["completed_at"].replace("T", " ")
     if report.get("preset"):
         settings["Training preset"] = report["preset"]
-    if report.get("repeated_training_tiles") is not None:
-        settings["Repeated training tiles"] = _value(report["repeated_training_tiles"])
+    tiling = report.get("training_tiling") or {}
+    repeated = report.get("repeated_training_tiles")
+    if repeated is not None:
+        count = _value(repeated)
+        if tiling.get("training_tiles") is not None:
+            count += f' of {_value(tiling["training_tiles"])}'
+        settings["Repeated training tiles"] = count
     if report.get("limit_training_to_roi") is not None:
         settings["Training area"] = "Drawn ROIs where available" if report["limit_training_to_roi"] else "Whole images"
-    tiling = report.get("training_tiling") or {}
     for key, label in (("tile_shape", "Tile size (height × width)"), ("halo", "Halo per edge (Y × X)")):
         if tiling.get(key):
             settings[label] = " × ".join(map(str, tiling[key])) + " px"
@@ -317,6 +346,12 @@ def _settings(report):
         label = key.replace("_", " ").capitalize()
         settings[label] = ("Yes" if value else "No") if isinstance(value, bool) else value
     parts = ['<section id="settings"><h2>Run details</h2>', _pairs(settings)]
+    if (report.get("advanced") or {}).get("sampling_focus") in ("missed_cells", "rejected_cells"):
+        if repeated == 0:
+            parts.append('<p>Sampling focus did not change the relative weight of any training tile.</p>')
+        elif repeated:
+            parts.append('<p>Sampling focus adds a second copy of each matching training tile. '
+                         'Validation tiles keep their original weight.</p>')
     if report.get("evaluation_settings"):
         parts.extend(["<h3>Segmentation settings used for scoring</h3>", _pairs(report["evaluation_settings"])])
     if report.get("model_path"):

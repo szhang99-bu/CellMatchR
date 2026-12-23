@@ -804,6 +804,9 @@ def _training_comparison(parent, report):
     scope = {"training_image": "Training image", "patch": "Reserved patch",
              "whole_image": "Held-out image", "automatic": "Held-out images"}.get(
                  mode, "Validation")
+    scoring_region = {"roi": "drawn ROI", "whole": "whole field", "mixed": "mixed regions"}
+    if report.get("score_scope") in scoring_region:
+        scope += f" · {scoring_region[report['score_scope']]}"
     if delta["f1"] is None or not before["reference_count"]:
         headline = "No reference cells to compare F1"
     else:
@@ -8664,11 +8667,19 @@ class CellMatchrLauncher:
                 result_photos.clear()
                 result_card.pack(fill="x", pady=(10, 6))
                 scored = sum("rank" in row for row in rows)
-                result = (f"Highest held-out F1  {best['score']:.3f}  ·  {best['name']}" if best
-                          else "No models could be ranked. See the comparison for details.")
+                result = "No models could be ranked. See the comparison for details."
+                result_color = FG
+                if best:
+                    region = {"roi": "ROI", "whole": "whole field", "mixed": "mixed regions"}.get(
+                        best.get("score_scope"), "held-out")
+                    result = f"Best retrained {region} F1  {best['score']:.3f}  ·  {best['name']}"
+                    baseline = max(row["comparison"]["before"]["f1"] for row in rows if "rank" in row)
+                    if baseline >= best["score"]:
+                        result += f"  ·  A starting model matched or beat this score ({baseline:.3f})."
+                        result_color = YELLOW
                 status.config(text=f"{scored} of {len(trials)} runs scored. Step 3 settings are unchanged.",
                               fg=GREEN if scored == len(trials) else YELLOW)
-                tk.Label(result_card, text=result, bg=CARD, fg=FG, font=FONT_BOLD,
+                tk.Label(result_card, text=result, bg=CARD, fg=result_color, font=FONT_BOLD,
                          wraplength=720, justify="left").pack(anchor="w")
                 report = folder / "comparison.html"
                 tk.Button(result_card, text="Open training comparison ↗",

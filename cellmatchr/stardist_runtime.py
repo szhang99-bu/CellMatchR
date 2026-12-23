@@ -18,6 +18,15 @@ BUILTIN_MODEL = "2D_versatile_fluo"
 RUNTIME_VERSION = "0.9.1"
 
 
+def _worker_environment():
+    env = _environment()
+    if os.name == "nt":
+        # The isolated Windows CPU build can spend minutes on a single
+        # 2048² convolution with oneDNN. Apply before importing TensorFlow.
+        env.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+    return env
+
+
 def _runtime():
     from filelock import FileLock
 
@@ -94,7 +103,7 @@ class StarDistRuntime:
                 args.append("--check-device")
             self.process = subprocess.Popen(
                 args,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=_environment())
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=_worker_environment())
             try:
                 self._result()
             except BaseException:

@@ -37,7 +37,7 @@ class TrainingComparisonTests(unittest.TestCase):
         self.job = ComparisonJob()
         self.requests = []
 
-    def run_trials(self, *outcomes, keep_all=False):
+    def run_trials(self, *outcomes, keep_all=False, scopes=None):
         """An integer represents matched cells out of four. None means no reference."""
         def launch(request, log):
             self.requests.append(request)
@@ -75,6 +75,12 @@ class TrainingComparisonTests(unittest.TestCase):
             data = dict(model=args["model_name"], backend=args["backend"], validation=[entry],
                         validation_plan={"mode": args["validation_mode"]},
                         comparison=comparison, model_path=record["model_path"], **epochs)
+            if scopes:
+                region = scopes[number - 1]
+                entry["roi_applied"] = region == "roi"
+                data.update(score_scope=region, whole_comparison=comparison)
+                if region == "roi":
+                    data["roi_comparison"] = comparison
             report.write_text(json.dumps(data), encoding="utf-8")
 
         with patch.object(self.job, "_launch", side_effect=launch):
@@ -128,6 +134,28 @@ class TrainingComparisonTests(unittest.TestCase):
             if weights.is_dir():
                 weights /= "weights.h5"
             self.assertEqual(weights.read_text(encoding="ascii"), str(row["number"]))
+
+    def test_changed_roi_cannot_beat_the_best_compatible_run(self):
+        rows = self.run_trials(1, 4, 3, scopes=["roi", "whole", "roi"])
+        self.assertEqual([r.get("rank") for r in rows], [2, None, 1])
+        self.assertEqual(rows[1]["status"], "Unscored")
+        self.assertIn("boundaries", rows[1]["error"])
+        self.assertEqual(rows[2]["score_scope"], "roi")
+        self.assertEqual(rows[2]["roi_comparison"], rows[2]["comparison"])
+        self.assertIn("whole_comparison", rows[2])
+
+    def test_scoring_mask_is_locked_for_copied_patch(self):
+        mask = self.root / "drawn_roi.tif"
+        mask.write_bytes(b"original")
+        image = dict(key="A")
+        patch = dict(image, crop=[0, 10, 20, 30], scoring_roi_path=str(mask))
+        def check():
+            _check_split(self.root / "split", ["A"], [image], [image], [patch],
+                         (256, 256), (32, 32))
+        check()
+        mask.write_bytes(b"updated")
+        with self.assertRaisesRegex(ValueError, "data changed"):
+            check()
 
     def test_failed_and_empty_reference_trials_do_not_win_or_block_next_run(self):
         rows = self.run_trials(RuntimeError("No GPU memory"), None, 0)

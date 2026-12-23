@@ -94,3 +94,22 @@ class TrainingRankingTests(unittest.TestCase):
         page, data = self.render([])
         self.assertEqual(data, [])
         self.assertIn("No runs could be ranked", page)
+
+    def test_epoch_limits_scope_and_best_starting_model_warning(self):
+        def run(rank, limit, tp, mode="brightfield_invert"):
+            scores = compare_scores([{
+                "before": dict(true_positive=900, false_positive=100, missed_cell=100),
+                "after": dict(true_positive=tp, false_positive=1000-tp, missed_cell=1000-tp),
+            }])
+            return dict(self.run, rank=rank, number=rank, epochs=limit, preprocess=mode,
+                        comparison=scores, roi_comparison=scores, whole_comparison=self.run["comparison"],
+                        score_scope="roi", scoring_warnings=["Check <mask>"])
+        page, rows = self.render([run(1, 100, 895), run(2, 40, 890), run(3, 30, 889),
+                                  run(4, 5, 889, "raw_percentile")])
+        self.assertIn("No retrained model beat", page)
+        self.assertIn("Check &lt;mask&gt;", page)
+        self.assertIn("F1 by region", page)
+        self.assertIn("3, 2, 1</th><td>1</td><td>100</td><td>89.50%</td><td>40</td>", page)
+        self.assertEqual(rows[0]["ROI F1 after"], "0.895")
+        self.assertEqual(rows[0]["Whole field F1 after"], "0.8")
+        self.assertEqual(rows[0]["Primary scoring region"], "roi")

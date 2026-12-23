@@ -37,7 +37,7 @@ def train_stardist(train_pairs, val_pairs, output, epochs, base_model, advanced)
     python = runtime._runtime()
     request = [train_pairs, val_pairs, output, epochs, base_model, advanced]
     with subprocess.Popen([str(python), "-I", "-u", str(Path(__file__).resolve())],
-                          stdin=subprocess.PIPE, env=runtime._environment()) as child:
+                          stdin=subprocess.PIPE, env=runtime._worker_environment()) as child:
         child.stdin.write((json.dumps(request, default=str) + "\n").encode("utf-8"))
         child.stdin.flush()
         # Keep the pipe open so even a forcibly terminated parent stops training.

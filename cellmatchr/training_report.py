@@ -212,51 +212,118 @@ def _write_comparison_csv(path: Path, report: dict) -> None:
                          "Reference cells", "Metric", "Before", "After", "Change",
                          "Change unit", "Validated cells", "Artifacts",
                          "Manual additions in reference", "Additions matched before",
-                         "Additions matched after", *epochs])
+                         "Additions matched after", *epochs, "Primary scoring region",
+                         "Whole field reference cells", "Whole field before", "Whole field after",
+                         "Whole field change", "ROI reference cells", "ROI before", "ROI after", "ROI change"])
 
-        def write_rows(scope, entry, comparison):
+        def write_rows(scope, entry, comparison, region, whole, roi):
             added = comparison.get("manual_additions", {})
             for key, label, _, _, percent in METRICS:
-                values = [comparison[stage][key] for stage in ("before", "after", "change")]
+                def values(scores):
+                    if not scores:
+                        return [None] * 4
+                    numbers = [scores[stage][key] for stage in ("before", "after", "change")]
+                    if percent:
+                        numbers = [round(v * 100, 6) if v is not None else None for v in numbers]
+                    return [scores["before"]["reference_count"], *numbers]
+
                 if percent:
                     label += " (%)"
-                    values = [round(v * 100, 6) if v is not None else "" for v in values]
+                reference, *primary = values(comparison)
                 writer.writerow([scope, entry.get("project"), entry.get("sample"),
                                  entry.get("channel"), report["validation_plan"]["mode"],
                                  report["starting_model"], report["model"],
                                  entry.get("review_level"), entry.get("roi_applied"),
-                                 comparison["before"]["reference_count"], label, *values,
+                                 reference, label, *primary,
                                  "percentage points" if percent else "objects",
                                  comparison.get("validated_cell_count"), comparison.get("artifact_count"),
                                  added.get("reference_count"), added.get("before"), added.get("after"),
-                                 *epochs.values()])
+                                 *epochs.values(), region, *values(whole), *values(roi)])
 
-        write_rows("Overall", {}, report["comparison"])
+        write_rows("Overall", {}, report["comparison"], report.get("score_scope"),
+                   report.get("whole_comparison"), report.get("roi_comparison"))
         for entry in report["validation"]:
-            write_rows("Image", entry, compare_scores([entry]))
+            write_rows("Image", entry, compare_scores([entry]), "roi" if entry["roi_applied"] else "whole",
+                       compare_scores([entry["whole_scores"]]) if "whole_scores" in entry else None,
+                       compare_scores([entry["roi_scores"]]) if "roi_scores" in entry else None)
 
 
 def validation_overlay(raw: np.ndarray, mask: np.ndarray,
-                       destination: Path) -> None:
+                       destination: Path, *, roi: np.ndarray | None = None) -> None:
     from PIL import Image
     from scipy.ndimage import binary_erosion
 
     stride = max(1, int(np.ceil(max(raw.shape) / 1100)))
     image = np.asarray(raw[::stride, ::stride], dtype=np.float32)
+    labels = mask[::stride, ::stride]
+    if roi is not None:
+        visible = roi[::stride, ::stride]
+        image = np.where(visible, image, 0)
+        labels = np.where(visible, labels, 0)
     lo, hi = np.percentile(image, (1, 99.7))
     gray = np.uint8(np.clip((image - lo) / max(hi - lo, 1), 0, 1) * 255)
     rgb = np.repeat(gray[..., None], 3, axis=-1)
-    labels = mask[::stride, ::stride]
     edges = (labels > 0) & ~binary_erosion(labels > 0)
     rgb[edges] = (255, 222, 68)
     Image.fromarray(rgb).save(destination)
+
+
+def _validation_roi(example, shape, warnings):
+    """An optional scoring boundary must never expand a partial review."""
+    from .retraining import training_roi_mask
+
+    required = example.get("training_roi_path")
+    if required:
+        return training_roi_mask(required, shape)
+    if example.get("roi_only"):
+        raise ValueError(f"{example['sample']} requires its reviewed ROI to compute validation scores")
+    path = example.get("scoring_roi_path")
+    if not path:
+        if example.get("scoring_roi_warning"):
+            warnings.append(f"{example['sample']} · {example['scoring_roi_warning']}")
+        return None, ""
+    try:
+        return training_roi_mask(path, shape)
+    except (OSError, ValueError) as exc:
+        warnings.append(f"{example['sample']} · Cannot score the drawn ROI. {exc}")
+        return None, ""
+
+
+def _select_scores(folder, records, warnings):
+    """Choose one common scope after all fields have been checked."""
+    all_roi = bool(records) and all("roi_scores" in row for row in records)
+    all_whole = bool(records) and all("whole_scores" in row for row in records)
+    scope = "roi" if all_roi else "whole" if all_whole else "mixed"
+    if scope == "whole" and any("roi_scores" in row for row in records):
+        warnings.append("Only some validation fields have usable drawn ROIs. The comparison uses "
+                        "whole fields for every image. Available ROI scores are listed separately.")
+    elif scope == "mixed" and records:
+        warnings.append("Some references cover only the reviewed ROI. Other fields use the entire "
+                        "validation image or patch. The combined score includes both scopes.")
+    for row in records:
+        use_roi = all_roi or "whole_scores" not in row
+        row.update(row["roi_scores" if use_roi else "whole_scores"], roi_applied=use_roi)
+    # A late missing boundary can change the primary scope of earlier previews.
+    # Only small rendered previews need to be staged, never full slide arrays.
+    for preview in folder.glob("roi_image_*.png"):
+        if all_roi:
+            preview.replace(folder / preview.name.removeprefix("roi_"))
+        else:
+            preview.unlink()
+    result = {"comparison": compare_scores(records), "score_scope": scope,
+              "scoring_warnings": warnings}
+    if all_whole:
+        result["whole_comparison"] = compare_scores([row["whole_scores"] for row in records])
+    if all_roi:
+        result["roi_comparison"] = result["comparison"]
+    return result
 
 
 def build_report(project: Path, output: Path, result: dict,
                  validation_examples: list[dict], base_model: str,
                  preprocess: str) -> Path:
     """Write a project-local report and return its JSON path."""
-    from .retraining import _native_brightfield, training_roi_mask
+    from .retraining import _native_brightfield
 
     folder = project / "Training_Reports" / output.name
     folder.mkdir(parents=True, exist_ok=False)
@@ -276,20 +343,23 @@ def build_report(project: Path, output: Path, result: dict,
         tile_shape, halo = tuple(tiling["tile_shape"]), tuple(tiling["halo"])
     else:
         tile_shape, halo = project_tile_geometry(load_project_config(str(project)) or {})
-    records = []
+    records, scoring_warnings = [], []
     for index, example in enumerate(validation_examples):
         raw = read_tiff(example["raw"])
         labels = read_tiff(example["mask"])
-        roi, _ = training_roi_mask(example.get("training_roi_path"), labels.shape)
+        roi, alignment = _validation_roi(example, labels.shape, scoring_warnings)
+        restricted = bool(example.get("training_roi_path"))
         native = _native_brightfield(example, raw) if preprocess == "native" else None
         if example.get("crop"):
             y0, y1, x0, x1 = example["crop"]
             raw, labels = raw[y0:y1, x0:x1], labels[y0:y1, x0:x1]
             if roi is not None:
                 roi = roi[y0:y1, x0:x1]
+                if not restricted and not roi.any():
+                    scoring_warnings.append(f"{example['sample']} · The validation patch lies outside the drawn ROI.")
+                    roi, alignment = None, ""
             if native is not None:
                 native = native[y0:y1, x0:x1]
-        counts = _review_counts(example, labels, roi)
         truth = np.where(np.isin(labels, example["accepted_ids"]), labels, 0)
         options = dict(tile_shape=tile_shape, halo=halo)
         if native is not None:
@@ -300,26 +370,31 @@ def build_report(project: Path, output: Path, result: dict,
         if architecture:
             options["architecture"] = architecture
         trained = _predict_mask(raw, result["backend"], result["model_path"], preprocess, **options)
+        row = {"project": example["project"], "sample": example["sample"],
+               "channel": example.get("channel", result.get("channel")),
+               "review_level": example.get("review_level", "cell_labels"),
+               "crop": example.get("crop"), "scoring_roi_alignment": alignment,
+               "training_roi_alignment": example.get("training_roi_alignment", "")}
+        manual = example.get("manual_added_ids")
+        if not restricted:
+            row["whole_scores"] = {**_review_counts(example, labels, None),
+                                   **_score_field(original, trained, truth, manual)}
         if roi is not None:
-            raw, truth, original, trained = (np.where(roi, image, 0)
-                                             for image in (raw, truth, original, trained))
-        scores = _score_field(original, trained, truth, example.get("manual_added_ids"))
-        validation_overlay(raw, truth, folder / f"image_{index+1}_reviewed.png")
-        validation_overlay(raw, original, folder / f"image_{index+1}_before.png")
-        validation_overlay(raw, trained, folder / f"image_{index+1}_after.png")
-        records.append({"project": example["project"], "sample": example["sample"],
-                        "channel": example.get("channel", result.get("channel")),
-                        **counts,
-                        "roi_applied": roi is not None,
-                        "review_level": example.get("review_level", "cell_labels"),
-                        "crop": example.get("crop"), **scores,
-                        "training_roi_alignment": example.get("training_roi_alignment", "")})
+            # Recompute one-to-one IoU on the clipped areas of boundary objects.
+            row["roi_scores"] = {**_review_counts(example, labels, roi),
+                                 **_score_field(original[roi], trained[roi], truth[roi], manual)}
+        for suffix, mask in (("reviewed", truth), ("before", original), ("after", trained)):
+            filename = f"image_{index+1}_{suffix}.png"
+            validation_overlay(raw, mask, folder / filename, roi=roi if restricted else None)
+            if not restricted and roi is not None:
+                validation_overlay(raw, mask, folder / ("roi_" + filename), roi=roi)
+        records.append(row)
     report = {**warnings, "model": result["name"], "backend": result["backend"],
               "channel": result.get("channel"), "completed_at": result.get("completed_at"),
               "segmentation_run": result.get("segmentation_run"),
               "starting_model": (result.get("starting_model_name") or base_model or
                                  _DEFAULT_MODELS.get(result["backend"], "")),
-              "comparison": compare_scores(records),
+              **_select_scores(folder, records, scoring_warnings),
               "model_path": result["model_path"], "validation_plan":
               result["validation_plan"], "history": history,
               "validation": records, "training_sources": result["training_sources"],

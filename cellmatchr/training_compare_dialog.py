@@ -41,17 +41,36 @@ def _suggestion(backend, brightfield, choices):
             "stardist": "percentile scaling with mild background subtraction",
         }[backend]
     if backend == "microsam":
-        epochs = 2 if brightfield else 5
-        longer = 4 if brightfield else 20
-        return f"Compare {inputs} at {epochs} epochs. Then try {longer} epochs with the better input."
+        if brightfield:
+            return (f"Compare {inputs} at 5 epochs. With the better input, try limits of 5, 12, 100. "
+                    "Check whether any run beats the starting model.")
+        return f"Compare {inputs} at 5 epochs. Then try 20 epochs with the better input."
     if backend == "cellpose":
+        if brightfield:
+            return (f"Use 11 epochs to check setup only. Compare {inputs} at 30 epochs. "
+                    "With the better input, try 30, 40, 100 and compare validation F1.")
         return f"Compare {inputs} at 11 epochs. Then compare 20, 50 and 100 epochs with the better input."
     return f"Compare {inputs} at 5 epochs. Check the outlines before trying 20 epochs."
 
 
-def _same_run(a, b):
+def _epoch_choices(raw, backend):
+    """A blank entry keeps the preset. Every distinct limit starts a separate run."""
+    if not raw.strip():
+        return [None]
+    minimum = 2 if backend == "cellpose" else 1
+    choices = []
+    for part in raw.split(","):
+        value = part.strip()
+        if not value.isdecimal() or len(value) > 3 or not minimum <= int(value) <= 500:
+            raise ValueError(f"Enter whole numbers from {minimum} to 500 separated by commas, or leave blank.")
+        choices.append(int(value))
+    return list(dict.fromkeys(choices))
+
+
+def _run_key(trial):
     """Preset names can differ even when the effective training settings coincide."""
-    return all(a[key] == b[key] for key in ("backend", "base_model", "epochs", "preprocess", "advanced"))
+    return (trial["backend"], trial["base_model"], trial["epochs"], trial["preprocess"],
+            frozenset(trial["advanced"].items()))
 
 
 def _label(parent, text, *, font=FONT, color=FG, **kw):
@@ -99,7 +118,8 @@ class _TrialDialog(tk.Toplevel):
             inner, width=e.width, height=max(e.height, body.winfo_reqheight())))
         body.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
         _label(body, "Compare training runs", font=FONT_TITLE).pack(anchor="w")
-        scope = (f"Rank by F1 on {_VALIDATION[validation]}. Step 3 size, shape and intensity filters are off."
+        scope = (f"Rank by F1 on {_VALIDATION[validation]}. Scoring uses drawn ROIs when every field has one. "
+                 "Step 3 size, shape and intensity filters are off."
                  if self.can_validate else
                  "Choose a reserved image or patch on the retraining page before running a comparison.")
         _label(body, scope + " Step 3 settings stay unchanged.",
@@ -158,7 +178,7 @@ class _TrialDialog(tk.Toplevel):
         self.remove.pack(side="right")
         self._build_table(body)
         self._load_family()
-        self.epoch_value.trace_add("write", self._epoch_labels)
+        self.epoch_value.trace_add("write", self._count)
         self.update_idletasks()
         width = min(max(940, body.winfo_reqwidth()), self.winfo_screenwidth() - 40)
         height = min(body.winfo_reqheight() + footer.winfo_reqheight() + 25, self.winfo_screenheight() - 100)
@@ -235,14 +255,7 @@ class _TrialDialog(tk.Toplevel):
         self.weights.set("")
         if options and (not selected or selected in options):
             self.weights.current(list(options).index(selected) if selected else 0)
-        self._epoch_labels()
         self._choose_weight()
-
-    def _epoch_labels(self, *_):
-        override = self.epoch_value.get().strip()
-        for name, check in self.preset_checks.items():
-            count = override if override.isdecimal() else str(training_recipe(self.backend, name)["epochs"])
-            check.configure(text=f"{name}   ·   {count} {'epoch' if count == '1' else 'epochs'}")
 
     def _choose_weight(self, _event=None):
         index = self.weights.current()
@@ -254,35 +267,50 @@ class _TrialDialog(tk.Toplevel):
             self.note.configure(text=_NOTES[self.backend] + " Missing weights download only when you run.", fg=SECONDARY_FG)
         self._count()
 
-    def _count(self):
-        count = sum(v.get() for v in self.presets.values()) * sum(v.get() for v in self.modes.values())
+    def _count(self, *_):
+        try:
+            limits = _epoch_choices(self.epoch_value.get(), self.backend)
+        except ValueError as error:
+            for name, check in self.preset_checks.items():
+                check.configure(text=name)
+            self.add.configure(state="disabled")
+            self.message.configure(text=str(error), fg=YELLOW)
+            return
+        for name, check in self.preset_checks.items():
+            limit = limits[0] or training_recipe(self.backend, name)["epochs"]
+            detail = (f"{len(limits)} limits" if len(limits) > 1 else
+                      f"{limit} {'epoch' if limit == 1 else 'epochs'}")
+            check.configure(text=f"{name}   ·   {detail}")
+        count = len(limits) * sum(v.get() for v in self.presets.values()) * sum(v.get() for v in self.modes.values())
         self.add.configure(state="normal" if self.weights.current() >= 0 and count else "disabled")
         selected = "1 combination" if count == 1 else f"{count} combinations"
-        self.message.configure(text=f"{selected} selected. Leave epochs blank to use each preset.", fg=SECONDARY_FG)
+        self.message.configure(text=f"{selected} selected. Leave epochs blank for presets or separate limits with commas.",
+                               fg=SECONDARY_FG)
 
     def _add(self):
         if self.weights.current() < 0:
             return
         base, (label, _) = self.options[self.weights.current()]
         try:
-            raw = self.epochs.get().strip()
-            if raw and (not raw.isdecimal() or not 1 <= int(raw) <= 500):
-                raise ValueError("Enter 1–500 epochs or leave the field blank.")
+            limits = _epoch_choices(self.epoch_value.get(), self.backend)
             if Path(base).is_absolute():
                 if model_status(self.backend, base) not in ("Local file", "Local folder"):
                     raise ValueError("The selected weights are missing or incompatible. Choose another model.")
                 if self.backend == "microsam":
                     _validate_microsam_checkpoint(base)
-            trials = [make_trial(self.backend, base, p, m, epochs=int(raw) if raw else None, base_label=label)
-                      for p, m in product(self.presets, self.modes)
+            trials = [make_trial(self.backend, base, p, m, epochs=limit, base_label=label)
+                      for p, m, limit in product(self.presets, self.modes, limits)
                       if self.presets[p].get() and self.modes[m].get()]
         except ValueError as error:
             self.message.configure(text=str(error), fg=YELLOW)
             return
         old = len(self.queue)
+        seen = {_run_key(existing) for existing in self.queue}
         for trial in trials:
-            if any(_same_run(trial, existing) for existing in self.queue):
+            key = _run_key(trial)
+            if key in seen:
                 continue
+            seen.add(key)
             self.queue.append(trial)
             rate = trial["advanced"].get("learning_rate")
             item = self.table.insert("", "end", values=(

@@ -4,10 +4,19 @@ import sys
 import unittest
 from unittest.mock import Mock, call, patch
 
-from cellmatchr import stardist_training
+from cellmatchr import stardist_runtime, stardist_training
 
 
 class StarDistWorkerTests(unittest.TestCase):
+    def test_windows_worker_defaults_to_standard_cpu_kernels_only_when_unset(self):
+        with patch.object(stardist_runtime, "os") as system, \
+             patch.object(stardist_runtime, "_environment", side_effect=[{}, {"TF_ENABLE_ONEDNN_OPTS": "1"}, {}]):
+            system.name = "nt"
+            self.assertEqual(stardist_runtime._worker_environment()["TF_ENABLE_ONEDNN_OPTS"], "0")
+            self.assertEqual(stardist_runtime._worker_environment()["TF_ENABLE_ONEDNN_OPTS"], "1")
+            system.name = "posix"
+            self.assertNotIn("TF_ENABLE_ONEDNN_OPTS", stardist_runtime._worker_environment())
+
     def test_windows_polls_until_pipe_closes_without_blocking_stdin(self):
         kernel, crt = Mock(), Mock()
         crt.get_osfhandle.return_value = 123

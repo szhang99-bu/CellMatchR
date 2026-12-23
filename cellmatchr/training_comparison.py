@@ -58,7 +58,18 @@ def _check_split(path, expected, examples, training, validation, tile_shape, hal
             if source:
                 stat = os.stat(source)
                 files[str(source)] = (stat.st_size, stat.st_mtime_ns)
-    split = [[(item["key"], item.get("crop")) for item in group] for group in (training, validation)]
+    # A validation patch may be a separate copy with its own scoring mask.
+    for item in validation:
+        source = item.get("scoring_roi_path")
+        if source:
+            try:
+                stat = os.stat(source)
+                files[str(source)] = (stat.st_size, stat.st_mtime_ns)
+            except OSError:
+                # An optional boundary may be unavailable for every trial.
+                files[str(source)] = None
+    split = [[(item["key"], item.get("crop"), item.get("scoring_roi_path"))
+              for item in group] for group in (training, validation)]
     data = json.dumps([examples, files, split, tile_shape, halo], sort_keys=True, default=str)
     digest = hashlib.sha256(data.encode()).hexdigest()
     if not path.exists():
@@ -213,6 +224,7 @@ class ComparisonJob:
         folder.mkdir(parents=True)
         rows = []
         best_work = None
+        scoring_region = None
         mode = common["validation_mode"]
         for number, trial in enumerate(trials, 1):
             if self._cancel.is_set():
@@ -237,6 +249,11 @@ class ComparisonJob:
                            completed_epochs=result.get("completed_epochs"),
                            selected_epoch=result.get("selected_epoch"))
                 report = _read(row["report_path"])
+                for key in ("comparison", "score_scope", "roi_comparison", "whole_comparison",
+                            "scoring_warnings", "repeated_training_tiles"):
+                    if key in report:
+                        row[key] = report[key]
+                row["training_tiles"] = (report.get("training_tiling") or {}).get("training_tiles")
                 if keep_all:
                     _save_model(work, row, root.parent)
                 else:
@@ -244,7 +261,13 @@ class ComparisonJob:
                 if result.get("report_error"):
                     raise ValueError(result["report_error"])
                 score = _score(report)
-                row.update(comparison=report["comparison"], score=score)
+                region = (report.get("score_scope"), tuple(
+                    (item.get("roi_applied"), item["before"]["reference_count"])
+                    for item in report["validation"]))
+                if scoring_region is not None and region != scoring_region:
+                    raise ValueError("Validation boundaries or reference counts changed. Check the ROI masks.")
+                scoring_region = region
+                row["score"] = score
                 if not keep_all:
                     row["status"] = "Report only"
                 log(f"[VALIDATION] {name} · F1 {score:.4f}")

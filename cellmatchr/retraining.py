@@ -412,6 +412,19 @@ def training_roi_mask(path, shape):
     return mask, alignment
 
 
+def _attach_scoring_roi(example):
+    """Use a held-out slide boundary for scoring without clipping the training tiles."""
+    if example.get("training_roi_warning"):
+        example.update(scoring_roi_path=None, scoring_roi_warning=example["training_roi_warning"])
+        return
+    run = Path(example["project"]) / example["seg_run"]
+    try:
+        path, warning = _training_roi_path(run / example["sample"], run, True)
+    except (OSError, ValueError) as exc:
+        path, warning = None, f"Cannot score the drawn ROI. {exc}"
+    example.update(scoring_roi_path=path, scoring_roi_warning=warning)
+
+
 def collect_examples(seg_folder: str, channel: int, *, with_review_status: bool = False,
                      limit_training_to_roi: bool = True):
     """Find verified masks or masks saved after correction in the editor."""
@@ -1135,6 +1148,9 @@ def train_model(project: str, seg_run: str, channel: int, backend: str,
     train_examples, val_examples, split = plan_examples(
         examples, validation_mode, validation_key, patch_target_incorrect,
         advanced.get("validation_percent", 20), patch_seed=patch_seed)
+    if generate_report and not limit_training_to_roi:
+        for example in val_examples:
+            _attach_scoring_roi(example)
     if check_split is not None:
         check_split(examples, train_examples, val_examples, tile_shape, halo)
     print(f"Training targets: {sum(len(e['accepted_ids']) for e in examples)} cells; "

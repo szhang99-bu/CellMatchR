@@ -1437,7 +1437,9 @@ extra setup time. Saved models appear alongside the built-in choices.
 2. Open **Compare training runs…** beside **Start Retraining**. Choose the
    family and starting weights, then check the presets and preprocessing methods
    to try. Two presets and two methods add four runs. Leave **Epochs** blank to
-   use each schedule, or enter one value for the next set of runs.
+   use each schedule. You can also enter a single limit or a comma-separated
+   list such as `30, 40, 100`. CellMatchR starts each run from the same
+   selected weights. Two inputs and three limits give six separate runs.
 3. Click **Add to queue**. Change the weights or family and add more combinations.
    Identical settings enter the queue once. The queue uses the settings it shows,
    batch size 1, a frozen Micro-SAM image encoder and the starting StarDist loss.
@@ -1476,14 +1478,17 @@ optimized settings for your tissue.
 
 | Family | Brightfield | Fluorescence | Then compare epochs |
 |---|---|---|---|
-| Micro-SAM | Project setting and percentile scaling at 2 epochs | Background subtraction and percentile scaling at 5 epochs | 2 and 4 for brightfield, 5 and 20 for fluorescence |
-| Cellpose-SAM | Project setting and original RGB at 11 epochs | Original values and percentile scaling at 11 epochs | 20, 50 and 100 |
+| Micro-SAM | Project setting and percentile scaling at 5 epochs | Background subtraction and percentile scaling at 5 epochs | 5, 12 and 100 for brightfield, 5 and 20 for fluorescence |
+| Cellpose-SAM | Project setting and original RGB at 30 epochs | Original values and percentile scaling at 11 epochs | 30, 40 and 100 for brightfield, 20, 50 and 100 for fluorescence |
 | StarDist | Project setting and percentile scaling at 5 epochs | Percentile scaling and mild background subtraction at 5 epochs | 5 and 20 if the outlines look plausible |
 
 Cellpose-SAM ramps up the learning rate over the first 10 epochs. The
-11-epoch short trial checks the setup. To compare longer schedules, enter
-**20** in **Epochs**, click **Add to queue**, then repeat with **50** or
-**100** using the same starting weights, inputs and reserved images.
+11-epoch short trial checks the setup. In **Comparing epoch limits**, the
+report shows the highest F1 and the shortest tested limit within 0.5 percentage
+points of that score for each otherwise identical set of runs. This tolerance
+helps compare training costs. It does not affect ranking or model selection.
+Check the completed and selected epochs as well. Early stopping can result in
+the same selected epoch for different limits.
 
 The ranking uses **F1 after training** on the same held-out image or patch.
 It matches objects one to one at IoU ≥ 0.5 with Step 3 object filters disabled.
@@ -1492,6 +1497,16 @@ Check the change from each starting model, too. Even the highest-ranked
 retrained model can be worse than its starting point. Generic Micro-SAM
 backbones start with automatic mask generation and gain an automatic decoder
 during training. That comparison includes a change in the prediction method.
+
+**Training area and scoring area** can differ. If you train on whole crops
+and every validation field has a usable drawn ROI, the primary score uses
+only pixels inside those boundaries. The report also gives whole-field F1
+from the same predictions. A field means the reserved image or just the
+reserved patch, depending on the validation choice. If some boundaries are
+missing, the comparison uses whole fields wherever complete references are
+available for all images and lists any available ROI scores by image.
+ROI-restricted references never supply scores for pixels outside the ROI.
+The report identifies mixed review areas and warns about missing slide masks.
 
 Use a separate, fully reviewed image from another subject to check the winner.
 Repeatedly choosing settings on the same holdout can overstate performance.
